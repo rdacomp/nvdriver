@@ -31,6 +31,7 @@ FIXTURE = r"""
 #include <stdint.h>
 
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef int atomic_t;
 
 struct nv_rs_pci {
@@ -138,6 +139,38 @@ static void nv_rs_pci_put(struct nv_rs_pci *pci)
 {
     assert(pci != NULL);
     pci_put_calls++;
+}
+
+static u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { (void)pci; return 0; }
+static bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
+static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    (void)owner;
+    (void)gpu_id;
+    return false;
+}
+static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
+                                               unsigned int timeout_ms, bool wait_forever,
+                                               unsigned long deadline, bool *out_retired)
+{
+    (void)owner;
+    (void)timeout_ms;
+    (void)wait_forever;
+    (void)deadline;
+    if (out_retired)
+        *out_retired = true;
+    return 0;
+}
+static void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
+{
+    (void)gpu_id;
+    (void)verified_pm_resume;
+}
+static u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return 0; }
+static void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 seq)
+{
+    (void)gpu_id;
+    (void)seq;
 }
 
 static int nv_rs_pci_power_get(struct nv_rs_pci *pci)
