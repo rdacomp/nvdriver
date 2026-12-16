@@ -675,6 +675,22 @@ impl ChipProfile {
             || (matches!(self.family, ArchFamily::Blackwell2)
                 && matches!(self.boot42_impl, 0xb | 0xc))
     }
+
+    /// LibOS2 OS carveout + min (Turing and GA100).
+    pub const fn libos2(self) -> bool {
+        matches!(self.family, ArchFamily::Turing) || self.is_ga100()
+    }
+
+    /// GH100+ base RM size (`fwHeapParamBaseSize` Hopper+ arm).
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self.family,
+            ArchFamily::Hopper
+                | ArchFamily::Blackwell1
+                | ArchFamily::Blackwell2
+                | ArchFamily::Rubin
+        )
+    }
 }
 
 /// Exact `_nv000100rm` GPFIFO channel class recognition for NVIDIA 580.178.04.
