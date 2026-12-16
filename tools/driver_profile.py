@@ -1028,6 +1028,46 @@ def review_closes(version: str, it: dict) -> bool:
     return True
 
 
+# The profile modules `generate` may alias to an earlier profile's: the generated file, the JSON it comes from, and
+# the statics the profile reads from it.
+ALIASABLE = {"keys": ("keys.json", ("KEYS",)),
+             "tables": ("rmapi-tables-open.json", ("ANCESTORS", "METHODS", "RESOURCES")),
+             "class_db": ("class-db.json", ("CHIPS",))}
+
+
+def code_of(text: str) -> str:
+    """A rendered profile file without its leading comment lines (the release's name and the digest of its RM
+    object are in those), so two releases' files compare equal when their tables are."""
+    lines = text.splitlines()
+    first = next((i for i, line in enumerate(lines) if line.strip() and not line.startswith("//")), len(lines))
+    return "\n".join(lines[first:])
+
+
+def render_alias(version: str, kind: str, target: str) -> str:
+    """The file of `kind` for `version` when its tables are those of `target` (an earlier release): the same
+    statics under the profile's own module path, so the object keeps one copy."""
+    json_name, names = ALIASABLE[kind]
+    return "\n".join([
+        GENERATED.format(version) + f" ({json_name})",
+        f"//! The {kind.replace('_', '-')} of {version} equal those of {target} entry for entry: its statics, not a copy.",
+        "",
+        f"pub use crate::profile::{module(target)}::{kind}::{{{', '.join(names)}}};", ""])
+
+
+def alias_equal_tables(files: list) -> dict:
+    """(release, kind) -> the file to write, for `files` = [(release, kind, rendered text)] oldest release first: a
+    file whose tables equal an older release's (`code_of`) becomes an alias of the oldest such release's file."""
+    out, first_with = {}, {}  # (kind, body) -> the oldest release whose file has that body
+    for v, kind, text in files:
+        target = first_with.setdefault((kind, code_of(text)), v)
+        if target != v:
+            print(f"  {module(v)}/{kind}.rs aliases {module(target)}/{kind}.rs "
+                  f"(its {len(code_of(text))} source bytes of tables are not a second copy in the object)")
+            text = render_alias(v, kind, target)
+        out[(v, kind)] = text
+    return out
+
+
 def render_profile(version: str) -> str:
     facts = load(version, "facts.json")
     uvm = load(version, "uvm.json")
@@ -1040,10 +1080,10 @@ def render_profile(version: str) -> str:
         GENERATED.format(version),
         f"//! Driver profile of NVIDIA {version} (`crate::profile`, `docs/DRIVER_PROFILES.md`).",
         "",
-        "mod class_db;",
-        "mod keys;",
+        "pub(super) mod class_db;",
+        "pub(super) mod keys;",
         "mod rpc;",
-        "mod tables;",
+        "pub(super) mod tables;",
         "",
         "use crate::profile::*;",
         "use crate::uvm::ioctl::{route, Route};",
@@ -1200,13 +1240,16 @@ def generate_locked(check: bool) -> int:
             if lost:
                 die(f"{v} lacks NVKV keys nvdriver uses ({g}: {', '.join(lost)}): port the change first")
     outputs = {KEYS_TYPE: render_keys_type(union)}
+    files = []
     for v in versions:
-        d = PROFILE_DIR / module(v)
         outputs[PROFILE_DIR / f"{module(v)}.rs"] = render_profile(v)
-        outputs[d / "keys.rs"] = render_keys(v, all_keys[v], union)
-        outputs[d / "tables.rs"] = render_tables(v, load(v, "rmapi-tables-open.json"))
-        outputs[d / "class_db.rs"] = render_class_db(v, load(v, "class-db.json"))
-        outputs[d / "rpc.rs"] = render_rpc(v, load(v, "rpc.json"))
+        files += [(v, "keys", render_keys(v, all_keys[v], union)),
+                  (v, "tables", render_tables(v, load(v, "rmapi-tables-open.json"))),
+                  (v, "class_db", render_class_db(v, load(v, "class-db.json")))]
+    for (v, kind), text in alias_equal_tables(files).items():
+        outputs[PROFILE_DIR / module(v) / f"{kind}.rs"] = text
+    for v in versions:
+        outputs[PROFILE_DIR / module(v) / "rpc.rs"] = render_rpc(v, load(v, "rpc.json"))
     text = PROFILE_RS.read_text()
     a, b = text.index(BEGIN), text.index(END) + len(END)
     outputs[PROFILE_RS] = text[:a] + render_registry(versions) + text[b:]  # formatted like the rest
