@@ -32,6 +32,10 @@ use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, kchan, msgq_gmc};
 
+// `gsp_boot_dump=1` lines; a child module for the private state of `Ga10xGsp`
+#[path = "gsp_boot_dump.rs"]
+mod gsp_boot_dump;
+
 unsafe extern "C" {
     fn nv_rs_gsp_strict_enabled() -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -1088,6 +1092,9 @@ pub(crate) struct Ga10xGsp {
     /// `gsp_strict=1` (read once when the boot starts) on the GMCAPI path: failures stock RM only logs are fatal
     /// (an OOMRPT region that cannot be set up, a failed or refused GMCAPI falcon request).
     strict: bool,
+    /// `gsp_boot_dump=1` (read once when the boot starts) on the GMCAPI path: `NVRS-OURDUMP` lines, see
+    /// [`gsp_boot_dump`].
+    boot_dump: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: Radix3,
     ucodes_len: u64,
@@ -4376,6 +4383,7 @@ impl Ga10xGsp {
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
         // SAFETY: no arguments; reads a module parameter.
         self.strict = self.gmc && unsafe { nv_rs_gsp_strict_enabled() };
+        self.boot_dump = self.gmc && gsp_boot_dump::param_enabled();
         if self.gmc {
             // GMCAPI: Booters follow the profile's [`BooterSet`]. GSP-RM still comes from the
             // profile's FirmwareSet paths.
@@ -5055,6 +5063,7 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
+        self.boot_dump_start();
         if !self.turing() {
             self.setup_sysmem_flush()?;
         }
@@ -5299,6 +5308,7 @@ impl Ga10xGsp {
         } else {
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
+            self.boot_dump_pre_booter(meta_dma);
             self.launch_reached = true;
             self.reset_riscv().map_err(|e| {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
@@ -5307,6 +5317,7 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
+            self.boot_dump_booter_result(m0, m1);
             if m0 != 0 {
                 self.error(
                     b"booter-load: mailbox (mbox0, mbox1)\0",
@@ -6674,6 +6685,8 @@ impl Ga10xGsp {
         let (_, stat) = Self::stat_queue_offset_gmc();
         let end = now_ns() + STATUS_LINK_TIMEOUT_US * 1000;
         let mut hdr = [0u8; msgq_gmc::TX_HEADER_BYTES];
+        // once a second from here: a slow pre-Booter phase must not show as time spent waiting
+        let mut last_wait_dump = now_ns();
         loop {
             self.shm.read(&mut self.dma, stat, &mut hdr)?;
             let their = msgq_gmc::TxHeader::from_bytes(&hdr).unwrap_or_default();
@@ -6688,7 +6701,12 @@ impl Ga10xGsp {
             if r == 0 {
                 break;
             }
-            if now_ns() > end {
+            let now = now_ns();
+            if now.saturating_sub(last_wait_dump) >= NS_PER_S {
+                self.boot_dump_initdone(t0, gsp_boot_dump::InitDone::Waiting);
+                last_wait_dump = now;
+            }
+            if now > end {
                 self.error(
                     b"gmc: status queue not linked within 4 s (msgqRxLink, version, size, msgCount)\0",
                     r as u64,
@@ -6703,6 +6721,7 @@ impl Ga10xGsp {
             }
             sleep_us(10);
         }
+        self.boot_dump_initdone(t0, gsp_boot_dump::InitDone::Linked);
         self.note(
             b"gmc: status queue linked (ms after booter-load, msgCount)\0",
             (now_ns() - t0) / 1_000_000,
