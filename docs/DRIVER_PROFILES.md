@@ -206,4 +206,8 @@ they change anything. Build the bridge for the release first
 python3 tools/driver_profile.py generate            # re-render every profile from analysis/driver-profiles/*
 python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (also run by make check)
 python3 tools/driver_profile.py report <release> [--base <release>]
+python3 tools/driver_profile.py r580-heap --ogkm <ogkm-580.178.04> [--check]
 ```
+
+`r580-heap` writes `analysis/r580_fw_heap.json`, the 580.178.04 `gsp_fw_heap.h` inputs of the no-profile heap
+(`R580_FW_HEAP`), compiled from that header alone: 580 has no GMCAPI headers for a full `add`.
