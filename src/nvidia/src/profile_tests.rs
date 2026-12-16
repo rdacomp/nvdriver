@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::chip_arch::BootId;
 
 #[test]
 fn profiles_are_ordered_and_selectable() {
@@ -232,6 +233,10 @@ fn the_615_profile_equals_the_former_constants() {
     assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
 }
 
+/// `PMC_BOOT_42` of a GB202 and a GR100 (architecture `0x1b`/`0x1c`, implementation 2/0).
+const GB202: BootId = BootId::decode(0, 0x1b2 << 20);
+const GR100: BootId = BootId::decode(0, 0x1c0 << 20);
+
 /// GB20x boots only under a profile with GB20x FMC names and a usable FMC layout (ga10x_gsp.rs `init`): starting
 /// from the admitted 620.73.04 firmware and layout, clearing any one of the three refuses it.
 #[test]
@@ -245,7 +250,10 @@ fn gb20x_admission_needs_fmc_names_and_layout() {
             .expect("compiled-in profile")
     };
     let p620 = of("620.73.04");
-    assert!(p620.boots(F::Gb20x));
+    assert!(p620.boots(&GB202));
+    // GR100 shares the GB20x firmware family but not its heap base: refused
+    assert_eq!(F::from_boot_id(&GR100), F::Gb20x);
+    assert!(!p620.boots(&GR100));
     let fw = &p620.firmware;
     let names = |fmc: &'static [u8], bootloader: &'static [u8]| Firmware {
         gsp_ga10x: fw.gsp_ga10x,
@@ -261,6 +269,6 @@ fn gb20x_admission_needs_fmc_names_and_layout() {
     assert!(!fw.admits(F::Gb20x, &no_layout));
     assert!(fw.admits(F::Ad10x, &no_layout));
     let p615 = of("615.71.09");
-    assert!(!p615.boots(F::Gb20x));
-    assert!(p615.boots(F::Ad10x));
+    assert!(!p615.boots(&GB202));
+    assert!(p615.boots(&BootId::decode(0, 0x192 << 20))); // AD102
 }
