@@ -625,6 +625,22 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
 - **Status:** open.
 
+### SD-13: GSP logs go to a host mirror, not to the kernel log
+- **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
+- **nvdriver:** copies the raw rings at the same points into a fixed 128-ring host mirror, read out by tools; nothing
+  at frame rate reaches dmesg.
+- **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_decode.py`,
+  `tools/gsp_log_sites.tsv`).
+- **Not mirrored:** a GMC profile (`LOGS_GMC`, eight rings, would cost 64 MiB of mirrors per GPU) and a ring
+  whose mirror could not be allocated. There debugfs serves the live ring: only the last ring's worth (64 KiB,
+  4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten, and nothing is left once GSP-RM is torn
+  down.
+- **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
+  `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`).
+- **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
