@@ -8008,6 +8008,28 @@ mod tests {
         assert!(fake.wait_stale.is_empty());
     }
 
+    /// 620.73.04 `_issueRpcLarge`: a split `GSP_RM_CONTROL` GSP-RM could not reassemble is answered with the header
+    /// alone and `rpc_result` `NV_ERR_NO_MEMORY`; stock returns `NV_ERR_NO_MEMORY` without waiting for the
+    /// continuation records. The short-record rule does the same: the control fails with that status.
+    #[test]
+    fn ga10x_large_rpc_reassembly_failure_returns_no_memory() {
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let tx_len = max_rpc_payload(abi) + 1;
+        let mut buf = vec![0u8; 2 * MAX_ELEMENT_BYTES];
+        let no_memory = crate::rmapi::status::NO_MEMORY.0;
+        let mut fake = Fake::new(10, None, vec![(no_memory, 0)]);
+
+        let reply = rpc_large(&mut fake, function::GSP_RM_CONTROL, &mut buf, tx_len, abi);
+        assert_eq!(reply, Ok((no_memory, 0)));
+        assert_eq!(fake.waits, vec![(function::GSP_RM_CONTROL, 10)]);
+        assert_eq!(fake.stale, vec![(C, 11)]);
+        assert_eq!(
+            route_control_copyback(Ok((no_memory, false)), tx_len),
+            Some(Err(no_memory))
+        );
+    }
+
     #[test]
     fn ga10x_large_rpc_short_record_ends_it() {
         const F: u32 = 0x2080_0001;
