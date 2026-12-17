@@ -423,7 +423,7 @@ pub const GB20X_NON_WPR_HEAP_R620: u64 = 0x135_0000;
 /// `7 MiB (OS carveout) + 18 MiB (base RM) + 55 MiB (ucode reclaim)` = `80 MiB`.
 pub const GB20X_HEAP_EXTRA_R620: u32 = 0x500_0000;
 
-/// Returns the WPR2 & boot parameters for `profile`, adjusting `Blackwell2` and GMCAPI releases (`gmc`).
+/// Returns the WPR2 & boot parameters for `profile`, adjusting `Blackwell2` GMCAPI FMC boots (`gmc`).
 pub const fn wpr_params_for_boot(
     profile: &super::chip_arch::ChipProfile,
     vgpu_host: bool,
@@ -431,19 +431,10 @@ pub const fn wpr_params_for_boot(
 ) -> GspFamilyWprParams {
     use super::chip_arch::ArchFamily;
     let mut p = wpr_params_for_profile(profile, vgpu_host);
-    if !gmc {
-        return p;
-    }
-    let is_gb_tegra = (matches!(profile.family, ArchFamily::Blackwell1)
-        && profile.boot42_impl == 0xb)
-        || (matches!(profile.family, ArchFamily::Blackwell2)
-            && matches!(profile.boot42_impl, 0xb | 0xc));
-    if matches!(profile.family, ArchFamily::Blackwell2) && !is_gb_tegra {
+    if gmc && matches!(profile.family, ArchFamily::Blackwell2) && !profile.is_gb_tegra() {
         p.heap_extra_bytes = GB20X_HEAP_EXTRA_R620;
         p.non_wpr_heap_size = GB20X_NON_WPR_HEAP_R620;
         p.pmu_reserved_size = GB20X_PMU_RESERVED_R620;
-    } else {
-        p.heap_extra_bytes = p.heap_extra_bytes.saturating_add(0x40_0000);
     }
     p
 }
@@ -454,11 +445,8 @@ pub const fn wpr_params_for_profile(
     vgpu_host: bool,
 ) -> GspFamilyWprParams {
     use super::chip_arch::ArchFamily;
-    let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
-    let is_gb_tegra = (matches!(profile.family, ArchFamily::Blackwell1)
-        && profile.boot42_impl == 0xb)
-        || (matches!(profile.family, ArchFamily::Blackwell2)
-            && matches!(profile.boot42_impl, 0xb | 0xc));
+    let is_ga100 = profile.is_ga100();
+    let is_gb_tegra = profile.is_gb_tegra();
 
     match profile.family {
         ArchFamily::Turing => GspFamilyWprParams {
@@ -582,7 +570,7 @@ pub const fn gsp_classes_for_profile(
     profile: &super::chip_arch::ChipProfile,
 ) -> Option<GspArchClasses> {
     use super::chip_arch::ArchFamily;
-    let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
+    let is_ga100 = profile.is_ga100();
     match profile.family {
         ArchFamily::Turing => Some(GspArchClasses {
             gpfifo: 0xc46f,
@@ -1630,6 +1618,11 @@ mod tests {
                 0
             ),
             178 << 20
+        );
+        // Non-GB20x GMC leaves the profile WPR params alone (no unsourced +4 MiB).
+        assert_eq!(
+            wpr_params_for_boot(&ad102, false, true),
+            wpr_params_for_profile(&ad102, false)
         );
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);
