@@ -45,6 +45,8 @@ pub static PROFILE: DriverProfile = DriverProfile {
     firmware: Firmware {
         gsp_ga10x: b"nvidia/620.73.04/gsp_ga10x.bin\0",
         ucodes_ga10x: b"nvidia/620.73.04/ucodes_ga10x.bin\0",
+        gsp_fmc_gb20x: b"nvidia/gb202/gsp/fmc-620.73.04.bin\0",
+        gsp_bootloader_gb20x: b"nvidia/gb202/gsp/bootloader-620.73.04.bin\0",
     },
     layout: Layout {
         fmc: FmcLayout {
@@ -211,5 +213,5 @@ pub static PROFILE: DriverProfile = DriverProfile {
     uvm_faults: UvmFaults {
         prefetch_fatal: false,
     },
-    open_items: 43,
+    open_items: 0,
 };
