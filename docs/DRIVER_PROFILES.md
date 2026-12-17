@@ -203,10 +203,11 @@ only: a kernel panic still restarts the host after 30 seconds, through the `pani
 kernel command line. The script knows `GSP_RM=580` and `615` (615.71.09) only: its
 firmware and userspace checks are per release, so a new release needs them added first.
 
-The Stage 1 desktop scripts (`tools/install_desktop_boot.sh` and `tools/reload_stage1.sh`, through
+The desktop scripts (`tools/install_desktop_boot.sh` and `tools/reload_stage1.sh`, through
 `tools/desktop_release.sh`) need no change for a new profile: they accept the installed release (or
 `NV_RS_DRIVER_VERSION`) when it is 580.x or exactly the release of a profile compiled into the tree, and refuse any
-other, naming the profiles they know. A profile counts as compiled in when its file
+other, naming the profiles they know. Every profile form has Stage 1 (stock modules through a bridge built for that
+release). Form 620 also has Stage 2 (`nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko`), which serves 620 userspace. A profile counts as compiled in when its file
 (`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`) exists and the registry (`src/nvidia/src/profile.rs`, written
 by `tools/driver_profile.py generate`) compiles it in. The scripts take that list from
 `python3 tools/driver_profile.py registry`, which prints the releases of the registry's generated profile block and
@@ -222,6 +223,8 @@ reload refuse a staged `nvidia_rs.ko` that does not list the release, or not thi
 change anything. Build the bridge for the release first
 (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
 (`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
+The GSP image may instead live under `/lib/firmware/nvdriver/<release>/`, which the kernel loads when the stock
+path is absent; the ucodes stay mandatory under `nvidia/<release>/`.
 
 ## Regenerating
 

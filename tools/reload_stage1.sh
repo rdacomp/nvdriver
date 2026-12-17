@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Safely reload Stage 1 live desktop stack:
-#   nvidia_rs.ko + nvidia_rs_modeset_bridge.ko + stock nvidia-modeset.ko + stock nvidia-drm.ko
-# for the installed driver release (tools/desktop_release.sh: 580.x or a compiled-in driver profile's release such as
-# 615.71.09; NV_RS_DRIVER_VERSION overrides). For a driver profile build the bridge with
-# `make modeset-bridge NV_RS_MODESET_RELEASE=<release>`.
-# Run from an SSH session (stopping the display manager ends any active graphical session): gdm3 under systemd,
-# the enabled display manager service under runit (tools/desktop_release.sh, nv_rs_dm_service).
+# Safely reload the live desktop stack of the installed driver release (tools/desktop_release.sh: 580.x or a
+# compiled-in driver profile's release such as 615.71.09; NV_RS_DRIVER_VERSION overrides):
+#   Stage 1 (every form): nvidia_rs.ko + nvidia_rs_modeset_bridge.ko + stock nvidia-modeset.ko + stock nvidia-drm.ko.
+#     For a driver profile build the bridge with `make modeset-bridge NV_RS_MODESET_RELEASE=<release>`.
+#   Stage 2 (580 and form 620, when that stack is the one running): nvidia_rs.ko + nvidia_rs_modeset.ko +
+#     nvidia_rs_drm.ko, no stock module. A 580 reload stays on Stage 1 even when Stage 2 is running, as before.
+# The teardown runs with udev's exec queue stopped, so nothing loads a stock module while the GPU is unbound, and
+# every rmmod is timed (NV_RS_RMMOD_TIMEOUT, default 30 s): one that hangs stops the reload without a rollback.
+# NV_RS_RELEASE_RETAINED=1 lets a pinned nvidia_rs (GSP teardown kept its DMA memory) be freed by an FLR of the unbound
+# GPU (debugfs release_retained, a driver change not upstream yet) instead of rolling back. Never set it on geodd03 (AGENTS.md section 2).
+# Run from an SSH session (stopping the display manager ends any active graphical session): the unit
+# display-manager.service names under systemd (gdm3, sddm), the enabled one under runit (nv_rs_dm_service).
 # The replacements must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh).
 # On a machine without Secure Boot, module.sig_enforce or lockdown, NV_RS_ALLOW_UNSIGNED=1 accepts unsigned modules,
 # unless a published boot entry that loads the installed modules enforces signatures on its command line.
@@ -36,6 +41,19 @@ PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 . "${REPO_ROOT}/tools/desktop_release.sh"
 nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
+# lsmod, not /sys/module: nvidia_rs and nvidia_rs_modeset present nvidia, nvidia_uvm and nvidia_modeset there as
+# compat links
+module_loaded() { # module_loaded MODULE
+    lsmod | awk '{print $1}' | grep -qx "$1"
+}
+# Stage 1 is the default, including a 580 reload while Stage 2 is running. Form 620 reloads Stage 2 when that stack
+# is the one loaded: a Stage 1 reload could not restore nvidia_rs_modeset after a failed teardown.
+RELOAD_STAGE=1
+if [ "${NV_RS_FORM}" != 580 ] && nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
+    if module_loaded nvidia_rs_modeset || module_loaded nvidia_rs_drm; then
+        RELOAD_STAGE=2
+    fi
+fi
 if [ "${NV_RS_FORM}" = 580 ]; then
     STOCK_MODESET="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-modeset)"
     STOCK_DRM="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-drm)"
@@ -44,19 +62,22 @@ if [ "${NV_RS_FORM}" = 580 ]; then
     # the dependencies are read from the canonical files this reload loads
     DEPS_MODESET="${STOCK_MODESET}"
     DEPS_DRM="${STOCK_DRM}"
-else
+elif [ "${RELOAD_STAGE}" = 1 ]; then
     # Loaded by path (insmod; modprobe would pull in the stock nvidia.ko through `depends: video,nvidia`).
     # Refuse before any teardown unless both are this release.
     DRIVER_VER="${NV_RS_RELEASE}"
     STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
     STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
+else
+    DRIVER_VER="${NV_RS_RELEASE}"
 fi
 # Everything this reload checks, signs, installs and loads is a private copy made here, before any check: the desktop
 # lock keeps the other desktop scripts out, not the package manager or a build, and a file replaced or removed after
 # this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
+UDEV_STOPPED=0
+trap 'rm -rf -- "${STAGE}"; [ "${UDEV_STOPPED}" = 0 ] || udevadm control --start-exec-queue; nv_rs_show_log' EXIT
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
     if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
@@ -68,13 +89,22 @@ repo_or_installed() { # repo_or_installed REPO_PATH NAME
     if [ -f "$1" ]; then printf '%s\n' "$1"; else printf '%s\n' "${MOD_DIR}/$2"; fi
 }
 RS_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs.ko" nvidia_rs.ko)")" || exit 1
-BRIDGE_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
-    nvidia_rs_modeset_bridge.ko)")" || exit 1
-STOCK_MODESET="$(stage_module "${STOCK_MODESET}")" || exit 1
-STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1
-# the stock modules' dependencies are read from the copies this reload loads
-DEPS_MODESET="${STOCK_MODESET}"
-DEPS_DRM="${STOCK_DRM}"
+if [ "${RELOAD_STAGE}" = 1 ]; then
+    BRIDGE_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
+        nvidia_rs_modeset_bridge.ko)")" || exit 1
+    STOCK_MODESET="$(stage_module "${STOCK_MODESET}")" || exit 1
+    STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1
+    # the stock modules' dependencies are read from the copies this reload loads
+    DEPS_MODESET="${STOCK_MODESET}"
+    DEPS_DRM="${STOCK_DRM}"
+    # what is signed, installed and loaded besides nvidia_rs.ko
+    RELOAD_KOS=("${BRIDGE_KO}")
+else
+    MODESET_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs_modeset.ko" \
+        nvidia_rs_modeset.ko)")" || exit 1
+    DRM_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs_drm.ko" nvidia_rs_drm.ko)")" || exit 1
+    RELOAD_KOS=("${MODESET_KO}" "${DRM_KO}")
+fi
 if [ "${NV_RS_FORM}" = 580 ]; then
     # Derive and validate the 580 release from the staged private copies so a concurrent package
     # update or mismatched NV_RS_DRIVER_VERSION override cannot separate the checked release from
@@ -99,24 +129,33 @@ if [ "${NV_RS_FORM}" = 580 ]; then
     fi
 fi
 if [ "${NV_RS_FORM}" != 580 ]; then
-    # The stock modules and the bridge (its NV_RS_MODESET_RELEASE as MODULE_VERSION) must be this release; checked on
-    # the copies, which are the bytes installed and loaded below.
-    for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
-        nv_rs_check_release "${ko}" "${DRIVER_VER}" || exit 1
-    done
-    if ! nv_rs_check_release "${BRIDGE_KO}" "${DRIVER_VER}"; then
-        echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
-        exit 1
+    if [ "${RELOAD_STAGE}" = 1 ]; then
+        # The stock modules and the bridge (its NV_RS_MODESET_RELEASE as MODULE_VERSION) must be this release; checked on
+        # the copies, which are the bytes installed and loaded below.
+        for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
+            nv_rs_check_release "${ko}" "${DRIVER_VER}" || exit 1
+        done
+        if ! nv_rs_check_release "${BRIDGE_KO}" "${DRIVER_VER}"; then
+            echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
+            exit 1
+        fi
     fi
     # the checkout compiles the release in (nv_rs_desktop_release); the core this reload loads must have it too
     nv_rs_check_core_profile "${RS_KO}" "${DRIVER_VER}" || exit 1
 fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
-# boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
-# version to compare: it needs a 580 reload and its own modules still installed, which a driver profile's install
-# withdraws.
-if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
+# boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset) has no stock nvidia_modeset version to
+# compare: a 580 reload needs its own modules still installed, which a profile form without Stage 2 withdraws.
+if [ "${RELOAD_STAGE}" = 2 ]; then
+    for mod in nvidia nvidia_uvm nvidia_modeset nvidia_drm nvidia_rs_modeset_bridge; do
+        if module_loaded "${mod}"; then
+            echo "error: ${mod} is loaded: this reload replaces only an nvidia_rs Stage 2 stack, and a failed teardown" \
+                "could not restore it. Boot the Stage 2 entry first." >&2
+            exit 1
+        fi
+    done
+elif [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
     if [ "${NV_RS_FORM}" != 580 ] || [ ! -f "${MOD_DIR}/nvidia_rs_modeset.ko" ] || [ ! -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
         echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
             "after a failed teardown. Boot the Stage 1 entry instead." >&2
@@ -294,7 +333,7 @@ module_matches_mok() {
 # NV_RS_MODESET_RELEASE=<release>) shares the output path, so the bridge this run installs and loads, its staged copy
 # (BRIDGE_KO), is checked here, before any module is replaced or the desktop is stopped. A driver profile's form
 # checks the same copy against the release above.
-if [ "${NV_RS_FORM}" = 580 ]; then
+if [ "${NV_RS_FORM}" = 580 ] && [ "${RELOAD_STAGE}" = 1 ]; then
     BRIDGE_RELEASE="$(modinfo -F version "${BRIDGE_KO}" 2>/dev/null || true)"
     case "${BRIDGE_RELEASE}" in
         580.*) ;;
@@ -309,7 +348,7 @@ fi
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
 SIGN_TARGETS=()
-for ko in "${RS_KO}" "${BRIDGE_KO}"; do
+for ko in "${RS_KO}" "${RELOAD_KOS[@]}"; do
     if ! module_matches_mok "${ko}"; then
         SIGN_TARGETS+=("${ko}")
     fi
@@ -324,7 +363,7 @@ nv_rs_check_udev_devnode_integration || exit 1
 
 # The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the modules are
 # signed or installed, the display manager is stopped and the running stack is torn down.
-if ! nv_rs_load_stock_deps "${DEPS_MODESET}" || ! nv_rs_load_stock_deps "${DEPS_DRM}"; then
+if [ "${RELOAD_STAGE}" = 1 ] && { ! nv_rs_load_stock_deps "${DEPS_MODESET}" || ! nv_rs_load_stock_deps "${DEPS_DRM}"; }; then
     echo "error: the stock modules' dependencies could not be loaded; nothing was replaced or torn down" >&2
     exit 1
 fi
@@ -347,15 +386,23 @@ fi
 # modprobe.d and published GRUB entries) before signing/publishing to MOD_DIR.
 nv_rs_check_entry_devfile_compat "${RS_KO}" "${NV_RS_ENTRY_CMDLINES[@]}" || exit 1
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
-    echo "=== Signing required Stage 1 modules ==="
+    echo "=== Signing required Stage ${RELOAD_STAGE} modules ==="
     nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"
 fi
-for ko in "${RS_KO}" "${BRIDGE_KO}"; do
+for ko in "${RS_KO}" "${RELOAD_KOS[@]}"; do
     if [ "${VERIFY_SIGNATURES}" -eq 1 ] && ! module_matches_mok "${ko}"; then
         echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${ko}" >&2
         exit 1
     fi
 done
+# Keep the installed Stage 2 modules for rollback: the install below overwrites them, and a replacement that
+# cannot load must not be the file the recovery retries.
+if [ -f "${MOD_DIR}/nvidia_rs_modeset.ko" ]; then
+    cp -- "${MOD_DIR}/nvidia_rs_modeset.ko" "${STAGE}/installed-nvidia_rs_modeset.ko" || exit 1
+fi
+if [ -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
+    cp -- "${MOD_DIR}/nvidia_rs_drm.ko" "${STAGE}/installed-nvidia_rs_drm.ko" || exit 1
+fi
 # The modprobe mask the teardown needs (step 3) is written now, while nothing is changed yet, beside the staged modules
 # in /run, and after the teardown only renamed into /run/modprobe.d: a rename within /run needs no space, so neither
 # this run's log nor anything else that fills /run in between can make it fail.
@@ -371,7 +418,9 @@ nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 # The installed files are the verified copies, which are also the ones loaded below.
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"
-install -m 0644 "${BRIDGE_KO}" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
+for ko in "${RELOAD_KOS[@]}"; do
+    install -m 0644 "${ko}" "${MOD_DIR}/$(basename -- "${ko}")"
+done
 
 GDM_WAS_ACTIVE=0
 if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
@@ -396,7 +445,7 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             insmod "${STOCK_DRM}" modeset=1 || return 1
             ;;
         nvidia_rs_modeset)
-            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
+            insmod "${STAGE2_MODESET_KO}" "${SAVED_MODESET_ARGS[@]}" || return 1
             if command -v udevadm >/dev/null 2>&1; then
                 udevadm settle --timeout=10 || true
             fi
@@ -405,7 +454,7 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             fi
             ;;
         nvidia_rs_drm)
-            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 || return 1
+            insmod "${STAGE2_DRM_KO}" modeset=1 fbdev=1 compat_drm_name=1 || return 1
             ;;
     esac
 }
@@ -438,6 +487,37 @@ wait_nvidia_rs_unloadable() {
     done
 }
 
+# rmmod with a deadline (NV_RS_RMMOD_TIMEOUT seconds). A module exit that hangs leaves rmmod in D state: nothing can be
+# restored then, so the reload stops here without a rollback (as the bring-up guide's timed rmmods do).
+timed_rmmod() { # timed_rmmod MODULE: rmmod's status; exits when it does not complete in time
+    local limit="${NV_RS_RMMOD_TIMEOUT:-30}" pid i rc=0
+    rmmod "$1" &
+    pid=$!
+    for (( i = 0; i < limit * 10; i++ )); do
+        kill -0 "${pid}" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+        echo "error: rmmod $1 did not complete within ${limit} s; not retrying or restoring anything. Keep this shell" \
+            "open and check dmesg; a reboot is likely needed." >&2
+        exit 1
+    fi
+    wait "${pid}" || rc=$?
+    return "${rc}"
+}
+
+# NV_RS_RELEASE_RETAINED=1 only: frees what pins an unbound nvidia_rs after a GSP teardown that kept the firmware's DMA
+# memory, by the driver's FLR of the GPU (debugfs release_retained, not upstream yet). Fails when not enabled, not
+# available, the GPU is bound, or the module stays pinned.
+release_retained() {
+    local rel=/sys/kernel/debug/nvidia_rs/release_retained
+    [ "${NV_RS_RELEASE_RETAINED:-0}" = 1 ] && [ -e "${rel}" ] || return 1
+    [ ! -e "/sys/bus/pci/devices/${PCI_BDF}/driver" ] || return 1
+    echo "nvidia_rs is still pinned: resetting ${PCI_BDF} by FLR through ${rel}"
+    echo "${PCI_BDF}" > "${rel}" || return 1
+    wait_nvidia_rs_unloadable
+}
+
 # finish_recovery FAILED: restarts the display manager only on a complete stack, and says what was restored. The reload
 # failed either way; the exit status tells the operator what is left: 1 the stack and the display manager are back
 # (or the display manager was not running), 2 the stack is incomplete, 3 the stack is back but the display manager
@@ -461,6 +541,7 @@ finish_recovery() {
 
 rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores every removed module; exits 1
     local reason="$1"
+    rollback_stage2_from_installed
     echo "error: ${reason}; restoring removed modules..." >&2
     local i failed=0
     # a failed rebind is reported, and the other modules are still restored
@@ -481,6 +562,18 @@ rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores e
     finish_recovery "${failed}"
 }
 
+# Forward Stage 2 load uses the staged replacements; rollback uses the copies saved before the install.
+STAGE2_MODESET_KO="${MODESET_KO:-${MOD_DIR}/nvidia_rs_modeset.ko}"
+STAGE2_DRM_KO="${DRM_KO:-${MOD_DIR}/nvidia_rs_drm.ko}"
+rollback_stage2_from_installed() {
+    if [ -f "${STAGE}/installed-nvidia_rs_modeset.ko" ]; then
+        STAGE2_MODESET_KO="${STAGE}/installed-nvidia_rs_modeset.ko"
+    fi
+    if [ -f "${STAGE}/installed-nvidia_rs_drm.ko" ]; then
+        STAGE2_DRM_KO="${STAGE}/installed-nvidia_rs_drm.ko"
+    fi
+}
+
 # After the old core is removed, the removed modules are restored on the core this reload loads (the installed
 # files, as for a failed teardown): the Stage 1 modules loaded so far are unloaded first.
 LOADED_MODS=()
@@ -491,7 +584,7 @@ post_load_failed() { # post_load_failed REASON: exits 1
         finish_recovery 1
     fi
     for (( i=${#LOADED_MODS[@]}-1; i>=0; i-- )); do
-        if ! rmmod "${LOADED_MODS[$i]}"; then
+        if ! timed_rmmod "${LOADED_MODS[$i]}"; then
             echo "error: ${reason}; could not unload ${LOADED_MODS[$i]} to restore the removed modules" >&2
             finish_recovery 1
         fi
@@ -535,9 +628,14 @@ if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
     esac
 fi
 echo "=== 2. Unloading Stage 1/2 modules ==="
+# udev stays stopped until the new stack is loaded (the EXIT trap starts it again on any exit), so no event of the
+# unbound GPU loads a stock module in between.
+udevadm settle --timeout=10 || true
+udevadm control --stop-exec-queue
+UDEV_STOPPED=1
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
-    if lsmod | awk '{print $1}' | grep -qx "${mod}"; then
-        if ! rmmod "${mod}"; then
+    if module_loaded "${mod}"; then
+        if ! timed_rmmod "${mod}"; then
             rollback_teardown "teardown failed (rmmod ${mod})"
         fi
         REMOVED_MODS+=("${mod}")
@@ -549,23 +647,29 @@ if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
         rollback_teardown "teardown failed (unbind ${PCI_BDF})"
     fi
     UNBOUND_NVIDIA_RS=1
-    if ! wait_nvidia_rs_unloadable; then
+    if ! wait_nvidia_rs_unloadable && ! release_retained; then
         rollback_teardown "teardown failed (nvidia_rs still pinned after 60 seconds)"
     fi
 fi
 
 if [ -e /sys/module/nvidia_rs ]; then
-    if ! rmmod nvidia_rs; then
+    if ! timed_rmmod nvidia_rs; then
         rollback_teardown "teardown failed (rmmod nvidia_rs)"
     fi
 fi
 
-echo "=== 3. Loading Stage 1 modules ==="
+echo "=== 3. Loading Stage ${RELOAD_STAGE} modules ==="
 # Put in place after the teardown, so a reload refused before it leaves no mask behind (the staged copy goes with
 # ${STAGE}). nvidia_rs is gone at this point: a failure here leaves an incomplete stack.
 if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" /run/modprobe.d/nvidia-rs-mask.conf; then
     echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
     finish_recovery 1
+fi
+if [ "${RELOAD_STAGE}" = 2 ]; then
+    if ! printf 'install %s /bin/true\n' nvidia_modeset nvidia_drm >> /run/modprobe.d/nvidia-rs-mask.conf; then
+        echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
+        finish_recovery 1
+    fi
 fi
 
 modprobe drm_ttm_helper || true
@@ -603,16 +707,24 @@ if [ ! -c /dev/nvidia-caps/nvidia-cap1 ] || [ ! -c /dev/nvidia-caps/nvidia-cap2 
     echo "warning: the /dev/nvidia-caps nodes are missing or incomplete; CUDA may start without its MIG monitor session" >&2
 fi
 
-for mod in nvidia_rs_modeset_bridge nvidia_modeset nvidia_drm; do
-    load_stage1 "${mod}"
-done
+if [ "${RELOAD_STAGE}" = 1 ]; then
+    for mod in nvidia_rs_modeset_bridge nvidia_modeset nvidia_drm; do
+        load_stage1 "${mod}"
+    done
+else
+    # as the Stage 2 boot hook (install_desktop_boot.sh)
+    load_stage1 nvidia_rs_modeset
+    load_stage1 nvidia_rs_drm
+fi
 
+udevadm control --start-exec-queue
+UDEV_STOPPED=0
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm settle --timeout=10 || true
 
 echo "=== 4. Starting ${DM_SERVICE} ==="
 if ! nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"; then
-    echo "error: the Stage 1 stack is loaded, but ${DM_SERVICE} did not start: start it by hand" >&2
+    echo "error: the Stage ${RELOAD_STAGE} stack is loaded, but ${DM_SERVICE} did not start: start it by hand" >&2
     exit 3
 fi
 
