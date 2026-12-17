@@ -349,7 +349,7 @@ EOF
     declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
         declare -f nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists nv_rs_fw_container \
-            nv_rs_gsp_image_present
+            nv_rs_chip_family nv_rs_gsp_image_present
         cat <<'EOF'
 if [ "$STAGE" = "stage2" ]; then
     STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
