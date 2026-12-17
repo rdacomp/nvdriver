@@ -93,8 +93,8 @@ GSPARGS_SCALARS = [
     ("args.mq.pageTableEntryCount", "msgq.pageTableEntryCount", 4, False),
     ("args.srInitArguments", "srInitArguments", 16, False), ("args.gpuInstance", "gpuInstance", 4, False),
 ]
-# (fact, name, name of the address member): each is {pa or radix3, size}. A release without ctxswDumpArgs has no
-# room for it: its offset is the end of the structure.
+# (fact, name, name of the address member): each is {pa or radix3, size}. A member the release lacks has no fact
+# (`gmc_facts.OPTIONAL_FACTS`), so its bytes stay a raw gap rather than being named after a guess.
 GSPARGS_PAIRS = [
     ("args.profilerArgs", "profilerArgs", "pa"), ("args.sysmemHeapArgs", "sysmemHeapArgs", "pa"),
     ("args.rmStateMonitorBufferArgs", "rmStateMonitorBufferArgs", "pa"),
@@ -144,7 +144,7 @@ def gspargs_table(facts):
     size = facts["args.sizeof"]
     fields = [(facts[fact], name, width, is_addr) for fact, name, width, is_addr in GSPARGS_SCALARS]
     for fact, name, first in GSPARGS_PAIRS:
-        if facts[fact] + 16 <= size:
+        if fact in facts:
             fields += [(facts[fact], "%s.%s" % (name, first), 8, True),
                        (facts[fact] + 8, name + ".size", 8, False)]
     return with_gaps(fields, size), size
