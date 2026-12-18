@@ -43,38 +43,29 @@ def extract_function(source: str, signature_prefix: str) -> str:
 class TestModeset0x40Nvos02Flags(unittest.TestCase):
     def test_modeset_0x0040_nvos02_flags_and_dyn_bar1_lifecycle(self) -> None:
         """kms_alloc_memory must ask the CLASS_VIDEO constructor for contiguous VIDMEM
-        in `attr` so 0x0040 + nv_rs_modeset_bar1_map handles >= 1080p dumb FBs on
-        non-ReBAR hybrid dynamic BAR1, preserves static 1:1 BAR1 on ReBAR GPUs, enforces
-        #1272 bar1_unmap-before-RM_FREE ordering on all rollback and free paths, skips freeing
-        h_mem while an unconfirmed h_ctx still references it, defensively unmaps zero-phys
-        cookies, and leaks zero handles, slots, or BAR1 cookies."""
+        in `attr` so 0x0040 scanout allocations succeed. BAR1 is mapped later by
+        kms_map_bar1 on first CPU use: dynamic BAR1 on non-ReBAR GPUs, static 1:1 BAR1 on
+        ReBAR GPUs. Free unmaps a live cookie before RM_FREE, ctx rollback leaks no handles,
+        and a failed or raced map leaves no cookie behind."""
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         alloc_fn = extract_function(
             source, "static struct nv_rs_kms_memory *kms_alloc_memory("
         )
         self.assertNotIn("0x00008000U", alloc_fn)
-        self.assertIn("u32 alloc_flags = 0U;", alloc_fn)
-
-        # Verify #1272 ordering in the !ctx_ok rollback path: bar1_unmap before RM_FREE.
-        rollback_block = alloc_fn[
-            alloc_fn.index("if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU)") : alloc_fn.index(
-                "mutex_lock(&nv_rs_kms_lock);"
-            )
-        ]
-        self.assertLess(
-            rollback_block.index("nv_rs_modeset_bar1_unmap("),
-            rollback_block.index("kms_rm_free_confirmed("),
-        )
+        self.assertIn("u32 alloc_flags = 0x00000102U;", alloc_fn)
+        self.assertIn("u32 owner_tag = 0xdcbaU;", alloc_fn)
+        self.assertNotIn("nv_rs_modeset_bar1_map(", alloc_fn)
 
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
-                extract_function(source, "static void kms_rm_free("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                    extract_function(source, "static bool kms_alloc_bind_ctxdma("),
+                    extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
+                extract_function(source, "static int kms_map_bar1("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
                 extract_function(source, "static void kms_free_memory("),
             ]
@@ -111,6 +102,8 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_WIN_CH_BASE 0x80030U
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
+#define pr_warn_ratelimited(...) ((void)0)
+#define kms_fail(rc, fmt, ...) ({ (void)(fmt); (rc); })
 #define READ_ONCE(x) (x)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
@@ -443,24 +436,28 @@ int run_tests(void) {
     mock_active_dev = &dev;
 
     /* 1. Non-ReBAR hybrid dynamic BAR1 (TU106) 2560x1440 dumb FB (> 7.69 MiB static prefix):
-     *    must use 0x0040 with NVOS02 flags=0 + nv_rs_modeset_bar1_map + C57E ctxdma,
-     *    never falling through to static-prefix nv_rs_modeset_vram_alloc or sysmem. */
+     *    must use 0x0040 with stock SCANOUT flags 0x102 + C57E ctxdma, leave BAR1 unmapped
+     *    until kms_map_bar1, and never fall through to nv_rs_modeset_vram_alloc or sysmem. */
     reset_evs();
     mock_vram_off = 0x10000000ULL;
     mock_static_bar1_limit = 0x06a00000ULL;
     mem = kms_alloc_memory(&dev, size_1440p, 0, 0, 0);
     if (!mem) return 1;
-    if (last_alloc_flags != 0U || last_alloc_owner != 0x4b4d5300U) return 2;
-    if (vram_alloc_calls != 0 || bar1_map_calls != 1) return 3;
+    if (last_alloc_flags != 0x00000102U || last_alloc_owner != 0xdcbaU) return 2;
+    if (vram_alloc_calls != 0 || bar1_map_calls != 0) return 3;
     if (!mem->is_vidmem || mem->vram_token != 0ULL) return 4;
     if (mem->vram_offset != 0x10000000ULL || mem->size != (16ULL << 20)) return 5;
-    if (mem->bar1_phys != mock_bar1_base + 0x06a00000ULL || mem->bar1_cookie == 0ULL) return 6;
+    if (mem->bar1_phys != 0ULL || mem->bar1_cookie != 0ULL) return 6;
     if (mem->rm_mem_handle == 0U || mem->rm_ctxdma_handle == 0U) return 7;
     if (last_gsp_reg_phys != 0x10000000ULL || last_gsp_reg_size != (16ULL << 20) ||
         last_gsp_reg_pte_kind != 0U)
         return 8;
+    if (kms_map_bar1(&dev, mem) != 0) return 9;
+    if (bar1_map_calls != 1 || mem->bar1_phys != mock_bar1_base + 0x06a00000ULL ||
+        mem->bar1_cookie == 0ULL)
+        return 38;
     if (live_bar1_cookies != 1 || live_rm_mem != 1 || live_rm_ctx != 1 || live_ida_slots != 1)
-        return 9;
+        return 39;
 
     /* Free must unmap BAR1 BEFORE RM_FREE(ctx) and RM_FREE(mem) and leak nothing. */
     reset_evs();
@@ -473,7 +470,7 @@ int run_tests(void) {
     if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
         return 12;
 
-    /* 2. ReBAR static 1:1 BAR1 (AD102 0xc77e): qinfo.bar1_phys != 0, never calls bar1_map. */
+    /* 2. ReBAR static 1:1 BAR1 (AD102 0xc77e): kms_map_bar1 takes RM's mapping, never bar1_map. */
     reset_evs();
     dev.caps.window_channel_class = 0xc77eU;
     mock_vram_off = 0x20000000ULL;
@@ -481,15 +478,17 @@ int run_tests(void) {
     bar1_map_calls = 0;
     mem = kms_alloc_memory(&dev, size_1080p, 0, 0, 0);
     if (!mem) return 13;
-    if (bar1_map_calls != 0 || mem->bar1_cookie != 0ULL) return 14;
+    if (bar1_map_calls != 0 || mem->bar1_cookie != 0ULL || mem->bar1_phys != 0ULL) return 14;
+    if (kms_map_bar1(&dev, mem) != 0) return 15;
+    if (bar1_map_calls != 0 || mem->bar1_cookie != 0ULL) return 40;
     if (mem->bar1_phys != mock_bar1_base + 0x20000000ULL || mem->vram_offset != 0x20000000ULL)
-        return 15;
+        return 41;
     kms_free_memory(&dev, mem);
     if (find_ev(EV_BAR1_UNMAP) >= 0) return 16;
     if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
         return 17;
 
-    /* 3. !ctx_ok rollback with dynamic BAR1: must unmap bar1_cookie BEFORE RM_FREE(h_mem) (#1272). */
+    /* 3. ctx alloc failure rolls back the 0x0040 handle with no BAR1 mapping to undo. */
     reset_evs();
     dev.caps.window_channel_class = 0xc57eU;
     mock_vram_off = 0x10000000ULL;
@@ -498,14 +497,12 @@ int run_tests(void) {
     mem = kms_alloc_memory(&dev, size_1440p, 0, 0, 0);
     mock_fail_ctx_alloc = false;
     if (mem != NULL) return 18;
-    if (find_ev(EV_BAR1_UNMAP) < 0 || find_ev(EV_RM_FREE_MEM) < 0) return 19;
-    if (!(find_ev(EV_BAR1_UNMAP) < find_ev(EV_RM_FREE_MEM))) return 20;
+    if (find_ev(EV_BAR1_MAP) >= 0 || find_ev(EV_RM_FREE_MEM) < 0) return 19;
     if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
         return 21;
 
-    /* 4. !ctx_ok rollback when bind fails AND RM refuses RM_FREE(h_ctx):
-     *    bar1_cookie is STILL unmapped immediately, h_mem is NOT freed while h_ctx stays live,
-     *    and fb_slot_ida retains the slot instead of reusing it. */
+    /* 4. bind fails AND RM refuses RM_FREE(h_ctx): alloc still frees h_mem, keeps the IDA
+     *    slot reserved, and never mapped BAR1. */
     reset_evs();
     mock_fail_ctx_bind = true;
     mock_rm_free_ctx_rc = 0x40U; /* NV_ERR_INVALID_STATE */
@@ -513,9 +510,9 @@ int run_tests(void) {
     mock_fail_ctx_bind = false;
     mock_rm_free_ctx_rc = 0U;
     if (mem != NULL) return 22;
-    if (find_ev(EV_BAR1_UNMAP) < 0 || find_ev(EV_RM_FREE_CTX) < 0) return 23;
-    if (find_ev(EV_RM_FREE_MEM) >= 0) return 24;
-    if (live_bar1_cookies != 0 || live_rm_ctx != 1 || live_rm_mem != 1 || live_ida_slots != 1)
+    if (find_ev(EV_BAR1_MAP) >= 0 || find_ev(EV_RM_FREE_CTX) < 0) return 23;
+    if (find_ev(EV_RM_FREE_MEM) < 0) return 24;
+    if (live_bar1_cookies != 0 || live_rm_ctx != 1 || live_rm_mem != 0 || live_ida_slots != 1)
         return 25;
     /* Reset mock counters after intentional retained-handle check. */
     live_rm_ctx = 0;
@@ -523,44 +520,46 @@ int run_tests(void) {
     ida_init(&dev.fb_slot_ida);
     live_ida_slots = 0;
 
-    /* 5. Concurrent bar1_revoke_epoch race during nv_rs_modeset_bar1_map:
-     *    must unmap bar1_cookie BEFORE kms_free_memory_entry frees h_ctx/h_mem. */
+    /* 5. Concurrent bar1_revoke_epoch race during kms_map_bar1: unmap the cookie and
+     *    leave the allocation itself intact so free can still drop RM handles. */
     reset_evs();
-    mock_bump_revoke_in_bar1_map = true;
     mem = kms_alloc_memory(&dev, size_1440p, 0, 0, 0);
+    if (!mem) return 26;
+    mock_bump_revoke_in_bar1_map = true;
+    if (kms_map_bar1(&dev, mem) == 0) return 27;
     mock_bump_revoke_in_bar1_map = false;
-    if (mem != NULL) return 26;
-    if (find_ev(EV_BAR1_UNMAP) < 0 || find_ev(EV_RM_FREE_CTX) < 0 || find_ev(EV_RM_FREE_MEM) < 0)
-        return 27;
-    if (!(find_ev(EV_BAR1_UNMAP) < find_ev(EV_RM_FREE_CTX) &&
-          find_ev(EV_RM_FREE_CTX) < find_ev(EV_RM_FREE_MEM)))
-        return 28;
-    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
-        return 29;
-
-    /* 6. Defensive cookie cleanup if bar1_map returns 0 with bar1_phys == 0 && bar1_cookie != 0. */
-    reset_evs();
-    mock_bar1_map_zero_phys = true;
-    vram_alloc_calls = 0;
-    mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
-    mock_bar1_map_zero_phys = false;
-    if (!mem || vram_alloc_calls != 1) return 30;
-    if (live_bar1_cookies != 0) return 31;
+    if (find_ev(EV_BAR1_UNMAP) < 0) return 28;
+    if (live_bar1_cookies != 0 || mem->bar1_cookie != 0ULL) return 29;
     kms_free_memory(&dev, mem);
-    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 ||
-        live_ida_slots != 0 || live_vram_tokens != 0)
+    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
+        return 42;
+
+    /* 6. kms_map_bar1 rejects a zero-phys mapping; the allocation itself stays freeable. */
+    reset_evs();
+    mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+    if (!mem) return 30;
+    mock_bar1_map_zero_phys = true;
+    if (kms_map_bar1(&dev, mem) == 0) return 31;
+    mock_bar1_map_zero_phys = false;
+    if (mem->bar1_phys != 0ULL || mem->bar1_cookie != 0ULL) return 43;
+    kms_free_memory(&dev, mem);
+    live_bar1_cookies = 0;
+    if (live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
         return 32;
 
     /* 7. Blackwell C9+ (window_channel_class >= 0xc97e) + block_linear=1:
-     *    succeeds via 0x0040 + bar1_map without gsp_register_mem or ctxdma, cleans up cleanly. */
+     *    succeeds via 0x0040 without gsp_register_mem or ctxdma; BAR1 maps on demand. */
     reset_evs();
     dev.caps.window_channel_class = 0xca7eU;
     gsp_reg_calls = 0;
+    mock_vram_off = 0x10000000ULL;
+    mock_static_bar1_limit = 0x06a00000ULL;
     mem = kms_alloc_memory(&dev, size_1440p, 1, 0, 0);
     if (!mem) return 33;
     if (gsp_reg_calls != 0 || mem->rm_ctxdma_handle != 0U || mem->rm_mem_handle == 0U)
         return 34;
-    if (!mem->block_linear || !mem->is_vidmem || mem->bar1_cookie == 0ULL) return 35;
+    if (!mem->block_linear || !mem->is_vidmem || mem->bar1_cookie != 0ULL) return 35;
+    if (kms_map_bar1(&dev, mem) != 0 || mem->bar1_cookie == 0ULL) return 44;
     kms_free_memory(&dev, mem);
     if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
         return 36;
