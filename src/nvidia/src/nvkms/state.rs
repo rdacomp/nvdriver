@@ -116,6 +116,9 @@ struct PermGrantEntry {
     owner_device_handle: u32,
     rm_device_id: u32,
     perm_type: u32,
+    /// True when this grant was issued solely under delegated `SUB_OWNERSHIP` authority
+    /// (as opposed to exclusive device ownership or DRM master).
+    from_sub_owner: bool,
     payload: [u8; PERM_PAYLOAD_BYTES],
 }
 
@@ -135,6 +138,8 @@ struct PermAcquireEntry {
     grant_file_id: u64,
     rm_device_id: u32,
     perm_type: u32,
+    /// True when this acquisition derives from a `SUB_OWNERSHIP`-delegated grant.
+    from_sub_owner: bool,
     payload: [u8; PERM_PAYLOAD_BYTES],
 }
 
@@ -163,6 +168,7 @@ impl PermissionTable {
                 owner_device_handle: 0,
                 rm_device_id: 0,
                 perm_type: 0,
+                from_sub_owner: false,
                 payload: [0u8; PERM_PAYLOAD_BYTES],
             }; MAX_PERM_GRANTS],
             acquires: [PermAcquireEntry {
@@ -176,6 +182,7 @@ impl PermissionTable {
                 grant_file_id: 0,
                 rm_device_id: 0,
                 perm_type: 0,
+                from_sub_owner: false,
                 payload: [0u8; PERM_PAYLOAD_BYTES],
             }; MAX_PERM_ACQUIRES],
         }
@@ -199,6 +206,30 @@ impl PermissionTable {
         perm_type: u32,
         payload: &[u8; PERM_PAYLOAD_BYTES],
     ) -> Result<(), i32> {
+        let from_sub_owner = self
+            .sub_owner_dpy_scope(owner_file_id, rm_device_id)
+            .is_some();
+        self.grant_with_authority(
+            owner_file_id,
+            owner_device_handle,
+            rm_device_id,
+            grant_file_id,
+            perm_type,
+            payload,
+            from_sub_owner,
+        )
+    }
+
+    pub fn grant_with_authority(
+        &mut self,
+        owner_file_id: u64,
+        owner_device_handle: u32,
+        rm_device_id: u32,
+        grant_file_id: u64,
+        perm_type: u32,
+        payload: &[u8; PERM_PAYLOAD_BYTES],
+        from_sub_owner: bool,
+    ) -> Result<(), i32> {
         if owner_file_id == 0
             || owner_device_handle == 0
             || rm_device_id >= MAX_RM_DEVICES
@@ -210,9 +241,10 @@ impl PermissionTable {
         if !(PERM_TYPE_FLIPPING..=PERM_TYPE_SUB_OWNERSHIP).contains(&perm_type) {
             return Err(EINVAL);
         }
-        // A display-limited SUB_OWNER delegating MODESET may only grant displays within its
-        // own committed SUB_OWNERSHIP scope.
-        if perm_type == PERM_TYPE_MODESET
+        // Only when delegating via SUB_OWNERSHIP authority (not exclusive device ownership),
+        // MODESET grants must stay within the sub-owner's own committed display scope.
+        if from_sub_owner
+            && perm_type == PERM_TYPE_MODESET
             && let Some(allowed_dpy) = self.sub_owner_dpy_scope(owner_file_id, rm_device_id)
             && allowed_dpy != u32::MAX
         {
@@ -244,6 +276,7 @@ impl PermissionTable {
         g.owner_device_handle = owner_device_handle;
         g.rm_device_id = rm_device_id;
         g.perm_type = perm_type;
+        g.from_sub_owner = from_sub_owner;
         copy_payload(&mut g.payload, payload);
         Ok(())
     }
@@ -303,6 +336,7 @@ impl PermissionTable {
         a.grant_file_id = g.grant_file_id;
         a.rm_device_id = g.rm_device_id;
         a.perm_type = g.perm_type;
+        a.from_sub_owner = g.from_sub_owner;
         copy_payload(&mut a.payload, &g.payload);
         copy_payload(out_payload, &g.payload);
         // Reserve the grant slot until reply copyout commits or rolls back.
@@ -463,6 +497,7 @@ impl PermissionTable {
         let clear_all = dpy_mask == 0 || !still_sub_owner;
         for g in &mut self.grants {
             if g.in_use
+                && g.from_sub_owner
                 && g.owner_file_id == sub_owner_file_id
                 && g.rm_device_id == rm_device_id
                 && (g.perm_type == PERM_TYPE_FLIPPING || g.perm_type == PERM_TYPE_MODESET)
@@ -478,6 +513,7 @@ impl PermissionTable {
         }
         for a in &mut self.acquires {
             if a.in_use
+                && a.from_sub_owner
                 && a.owner_file_id == sub_owner_file_id
                 && a.rm_device_id == rm_device_id
                 && (a.perm_type == PERM_TYPE_FLIPPING || a.perm_type == PERM_TYPE_MODESET)
@@ -601,8 +637,9 @@ impl PermissionTable {
                 }
                 PERM_TYPE_MODESET => {
                     let mut dpy_bits = u32_le_at(&a.payload, slot * 4);
-                    if let Some(allowed_dpy) =
-                        self.sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
+                    if a.from_sub_owner
+                        && let Some(allowed_dpy) =
+                            self.sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
                     {
                         dpy_bits &= allowed_dpy;
                     }
@@ -611,8 +648,9 @@ impl PermissionTable {
                     }
                 }
                 PERM_TYPE_FLIPPING => {
-                    if let Some(allowed_dpy) =
-                        self.sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
+                    if a.from_sub_owner
+                        && let Some(allowed_dpy) =
+                            self.sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
                         && head_dpy_mask != 0
                         && (allowed_dpy & head_dpy_mask) == 0
                     {
@@ -2774,5 +2812,40 @@ mod tests {
         state.next_vblank_sem_handle = u32::MAX;
         assert_eq!(state.enable_vblank_sem(1, 2, 0, 0), Ok(u32::MAX));
         assert_eq!(state.enable_vblank_sem(1, 2, 0, 0), Ok(1));
+    }
+
+    #[test]
+    fn exclusive_owner_grants_survive_coexisting_sub_owner_scope_and_revoke() {
+        let mut perms = PermissionTable::new();
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+
+        // DRM (file 1) grants SUB_OWNERSHIP limited to display bit 0x1 to exclusive owner A (file 2).
+        let mut sub_pay = [0u8; PERM_PAYLOAD_BYTES];
+        sub_pay[0] = 0x01;
+        assert_eq!(
+            perms.grant_with_authority(1, 10, 0, 100, PERM_TYPE_SUB_OWNERSHIP, &sub_pay, false),
+            Ok(())
+        );
+        let (_, tok) = perms.acquire(2, 20, 0, 100, &mut out).unwrap();
+        perms.commit_acquire(100, tok);
+
+        // Exclusive owner A (file 2) grants MODESET on display bit 0x2 under owner authority (`from_sub_owner = false`):
+        // must NOT be rejected by its narrower SUB_OWNER display scope.
+        let mut ms_pay = [0u8; PERM_PAYLOAD_BYTES];
+        ms_pay[0] = 0x02;
+        assert_eq!(
+            perms.grant_with_authority(2, 20, 0, 101, PERM_TYPE_MODESET, &ms_pay, false),
+            Ok(())
+        );
+        let (_, tok2) = perms.acquire(3, 30, 0, 101, &mut out).unwrap();
+        perms.commit_acquire(101, tok2);
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
+
+        // Revoking A's SUB_OWNER acquisition must NOT wipe A's independently owner-issued MODESET acquisition.
+        assert_eq!(
+            perms.revoke(1, 0, 1u32 << PERM_TYPE_SUB_OWNERSHIP, 0),
+            Ok(())
+        );
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
     }
 }
