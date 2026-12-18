@@ -64,6 +64,7 @@ HARNESS_PREFIX = r"""
 #include <stdint.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
@@ -85,9 +86,10 @@ enum drm_plane_type {
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
 
-struct drm_framebuffer { u32 width, height; };
+struct drm_framebuffer { u32 width, height; struct { u32 id; } base; };
 enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0 };
-struct nv_rs_gem_object { enum nv_rs_gem_kind kind; };
+struct nv_rs_kms_memory { u8 no_scanout; };
+struct nv_rs_gem_object { enum nv_rs_gem_kind kind; struct nv_rs_kms_memory *kms_mem; };
 struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_unscannable_import; };
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
@@ -95,9 +97,10 @@ static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
 struct drm_device;
-struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
+struct drm_plane { enum drm_plane_type type; struct drm_device *dev; struct { u32 id; } base; };
 #define to_nv_drm_dev(dev) (dev)
 #define nv_rs_has_window(nv_dev) ((void)(nv_dev), true)
+#define pr_warn_ratelimited(...) ((void)0)
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;

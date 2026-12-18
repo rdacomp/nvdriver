@@ -2261,6 +2261,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
+                extract_function(source, "static bool kms_alloc_bind_ctxdma("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
@@ -2305,6 +2306,8 @@ typedef uint64_t u64;
 #define NV_KMS_H_CORE_CH 0x80020U
 #define NV_KMS_H_WIN_CH_BASE 0x80030U
 #define NV_KMS_H_FB_MEM_BASE 0x90000U
+#define pr_warn_ratelimited(...) ((void)0)
+#define kms_fail(rc, fmt, ...) ({ (void)(fmt); (rc); })
 #define NV_KMS_H_FB_CTX_BASE 0xa0000U
 
 #define container_of(ptr, type, member) \
@@ -2376,6 +2379,7 @@ static inline void kvfree(void *p) { free(p); }
 static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
+struct sg_table { int dummy; };
 
 struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
 struct nv_rs_modeset_vram_alloc {
@@ -2464,10 +2468,6 @@ static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
     out->size = query_vram_size;
     out->pte_kind = 6;
     return 0;
-}
-static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, u64 *out_cookie) {
-    (void)gpu_id; (void)off; (void)size; (void)out_phys; (void)out_cookie;
-    return -1;
 }
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
 static int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_mem,
@@ -2598,13 +2598,13 @@ int run_tests(void) {
         kms_free_memory(&dev, bad_vram);
     }
 
-    /* !is_vidmem no-ops with 0 */
+    /* sysmem now gets a ContextDma attempt; a successful bind is scannable */
     query_rm_mem_rc = -1;
     {
         struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 998, 65536ULL, 0);
         query_rm_mem_rc = 0;
         if (!sysm) return 14;
-        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle != 0U) return 15;
+        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle == 0U) return 15;
         kms_free_memory(&dev, sysm);
     }
 
