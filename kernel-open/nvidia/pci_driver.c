@@ -18,6 +18,7 @@
 #include "pci_driver.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
+#include "turing_bar1.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
@@ -710,6 +711,14 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
 
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
+    /* pci_restore_state() writes BAR1 from saved config, but on kernels that skip a second restore
+     * once state_saved is clear the PCI core's earlier restore is the only one. Repair BAR1 from the
+     * assigned resource before decode goes on, including on a retry after a failed strap restore. */
+    if (nv_rs_turing_bar1_prepare_decode(pdev)) {
+        pdev->state_saved = true;
+        pci_set_power_state(pdev, PCI_D3hot);
+        return -EIO;
+    }
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
@@ -717,6 +726,16 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         return -EIO;
     }
     pci_clear_master(pdev);
+    /* A power loss resets the BAR1 straps; on failure decode stays off and the caller's retry path runs.
+     * Not nv_rs_pm_return_to_d3hot(): its pci_save_state() would snapshot the undefined BAR1. Mark the
+     * last-good saved config restorable so a later pci_restore_state() still writes it on kernels that
+     * skip restore when state_saved is clear. */
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pdev->state_saved = true;
+        pci_disable_device(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
+        return -EIO;
+    }
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
@@ -1145,6 +1164,10 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pci_clear_master(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
@@ -1283,6 +1306,7 @@ static const struct pci_error_handlers nv_rs_err_handlers = {
     .error_detected = nv_rs_aer_error_detected,
     .slot_reset     = nv_rs_aer_slot_reset,
     .resume         = nv_rs_aer_resume,
+    .reset_done     = nv_rs_turing_bar1_reset_done,
 };
 
 static const struct pci_device_id nv_rs_ids[] = {
