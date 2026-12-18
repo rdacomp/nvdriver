@@ -2216,6 +2216,8 @@ def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
         detach_window,
         extract_function(source, "static void ca_independent_core_update("),
         extract_function(source, "static bool ca_firmware_head("),
+        extract_function(source, "static inline bool nvdisp_core_is_c9_plus("),
+        extract_function(source, "static inline u32 nvdisp_head_base("),
         extract_function(source, "static bool kms_hw_detach_head_core("),
     ))
 
@@ -2819,6 +2821,7 @@ struct nv_rs_kms_head_state {{
     bool hw_win_off;
     struct {{ u32 hdisplay; }} hw_mode;
     bool crc_notifier_ready;
+    bool crc_stop_pending;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
@@ -3602,7 +3605,7 @@ struct nv_rs_kms_head_state {{
     mutex_t vblank_deliver_lock;
     int vblank_work;
     struct list_head vblank_waiters;
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, crc_stop_pending;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
@@ -4447,7 +4450,6 @@ static bool ca_multi, ca_rgb8;
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
-{extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {extract_function(source, "static bool ca_dp_route_matches(")}
 {extract_function(source, "static u32 ca_possible_heads(")}
 {extract_function(source, "static int ca_check_route(")}
