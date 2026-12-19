@@ -3930,14 +3930,20 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 
 	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
 	 * file_priv->filp == NULL) need a kernel vmap(). Like stock (SCANOUT vidmem +
-	 * nvKms->mapMemory) back them with video memory marked kernel_map; page-backed
-	 * sysmem is the fallback (pre-C9 it scans out only when DMA-contiguous, which a
-	 * 4K console never is). */
+	 * nvKms->mapMemory, nvidia-drm-crtc.c:455-460) back them with video memory
+	 * marked kernel_map and map BAR1 before accepting it. Page-backed sysmem is
+	 * the fallback when vidmem is unavailable or that mapping fails (pre-C9 it
+	 * scans out only when DMA-contiguous, which a 4K console never is). */
 	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0U);
 	if (!IS_ERR(nv_gem) && (!file_priv || !file_priv->filp)) {
-		if (nv_gem->kms_mem->is_vidmem) {
+		bool use_sysmem = !nv_gem->kms_mem->is_vidmem;
+
+		if (!use_sysmem) {
 			nv_gem->kms_mem->kernel_map = 1;
-		} else {
+			if (nv_rs_kms_mem_bar1(nv_dev, nv_gem->kms_mem))
+				use_sysmem = true;
+		}
+		if (use_sysmem) {
 			drm_gem_object_put(&nv_gem->base);
 			nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0,
 							NV_RS_KMS_ALLOC_FORCE_SYSMEM);

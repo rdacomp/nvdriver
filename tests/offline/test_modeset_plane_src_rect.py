@@ -178,7 +178,7 @@ int main(void) {
     /* 5. nv_rs_plane_atomic_check: integer cropped primary plane passes. */
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
-    struct nv_rs_drm_fb fb = { .base = { 3840, 1080 }, .has_unscannable_import = false };
+    struct nv_rs_drm_fb fb = { .base = { .width = 3840, .height = 1080 }, .has_unscannable_import = false };
     struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,
