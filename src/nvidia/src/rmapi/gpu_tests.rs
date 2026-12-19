@@ -15709,6 +15709,7 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     gp104.thermal_event_regs = Some(ThermalEventRegs {
         shutdown_20054: 0x0070_5e00,
         offset_204a0: 0xbadf_5040,
+        offset_206f8: 0,
         evt_ext_overt_2070c: 0,
         evt_thermal0_20714: u32::MAX,
         evt_thermal1_20718: 0x0210_6600,
@@ -15761,6 +15762,7 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     gp104.thermal_event_regs = Some(ThermalEventRegs {
         shutdown_20054: 0x0000_5e00,
         offset_204a0: 0,
+        offset_206f8: 0,
         evt_ext_overt_2070c: 0,
         evt_thermal0_20714: 0,
         evt_thermal1_20718: 0x0210_6600,
@@ -15897,7 +15899,7 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
             flags: 0xc1,
             therm_dev_idx: 0,
             therm_dev_prov_idx: 0,
-            temp_sim_supported: 1,
+            scaling_supported: 1,
             scaling: 0x100,
             min_temp_fxp: -40 << 8,
             max_temp_fxp: 135 << 8,
@@ -15911,12 +15913,12 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
             flags: 0x01,
             therm_dev_idx: 0,
             therm_dev_prov_idx: 1,
-            temp_sim_supported: 1,
+            scaling_supported: 1,
             scaling: 0x100,
             min_temp_fxp: -256 << 8,
             max_temp_fxp: 0xfff8,
             offset_hw_fxp: 0,
-            offset_sw_fxp: 0x0b00,
+            offset_sw_fxp: 0,
         };
         ch
     };
@@ -15926,6 +15928,13 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
         f.vbios_thermal_device = Some(&P4_DEVICE);
         f.temp_celsius = 37;
         f.vbios_thermal_channel = Some(&P4_CHANNEL);
+        f.thermal_event_regs = crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|off| {
+            Some(match off {
+                0x2_0054 => 0x0000_5e00,
+                0x2_04a0 => 0x0000_0b00,
+                _ => 0,
+            })
+        });
     }
     let mut dev_params = std::vec![0u8; 1812];
     assert_eq!(v100.control(0x2080_8536, &mut dev_params), status::OK.0);
@@ -15943,11 +15952,30 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(word(&params, 0x004), 0x3);
     assert_eq!(word(&params, 0x024), 0xffff_0100);
     assert_eq!(params[0x027], 0xff);
+    assert_eq!(word(&params, 0x078), 0x0b00);
     let mut status_params = std::vec![0u8; 1832];
     status_params[4..8].copy_from_slice(&0x3u32.to_le_bytes());
     assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
     assert_eq!(word(&status_params, 0x02c), 37 << 8);
     assert_eq!(word(&status_params, 0x064), (37 << 8) + 0x0b00);
+    // Live BAR0 0x204a0 = +10 C (0x0a00, as on Tesla P40) drives both 0x078 and 0x2080853b.
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.thermal_event_regs = crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|off| {
+            Some(match off {
+                0x2_0054 => 0x0000_5e00,
+                0x2_04a0 => 0x0000_0a00,
+                _ => 0,
+            })
+        });
+    }
+    params.fill(0);
+    assert_eq!(p4.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x078), 0x0a00);
+    status_params.fill(0);
+    status_params[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x064), (37 << 8) + 0x0a00);
 }
 
 mod pr10_tests {

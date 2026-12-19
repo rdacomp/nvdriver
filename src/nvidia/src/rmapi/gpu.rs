@@ -13576,20 +13576,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params,
             ),
             CMD_THERMAL_CHANNEL_GET_INFO => {
-                crate::rmapi::nvml_ctrl::thermal_channel_info_with_vbios(
-                    gpu.vbios_thermal_channel,
-                    params,
-                )
+                crate::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_with_vbios(
-                    gpu.temp_celsius,
-                    gpu.vbios_thermal_channel,
-                    params,
-                )
+                crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
             }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
             CMD_THERMAL_EVENT_TEMP => {
