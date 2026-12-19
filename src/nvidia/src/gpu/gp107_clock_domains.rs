@@ -98,6 +98,10 @@ pub struct ClockDomain {
     pub api_mask: u32,
     pub program_range: Option<(u8, u8)>,
     pub master_index: Option<u8>,
+    /// Signed `(minimum, maximum)` MHz delta the VBIOS allows a MASTER domain's factory
+    /// overclock to specify (`record[3..7]`); `None` for a slave/fixed domain or when both
+    /// bounds are zero. `BIT 'P'` `+0x98` section 1 lists its entries in this order.
+    pub overclock_delta_mhz: Option<(i16, i16)>,
 }
 
 pub struct ClockDomains<'a> {
@@ -170,12 +174,21 @@ impl<'a> ClockDomains<'a> {
             .enumerate()
             .map(|(index, (record, hal))| {
                 let usage = record[0] & 0x1f;
+                let overclock_delta_mhz = (usage == MASTER)
+                    .then(|| {
+                        (
+                            le::idx::u16(record, 3) as i16,
+                            le::idx::u16(record, 5) as i16,
+                        )
+                    })
+                    .filter(|&(min_mhz, max_mhz)| min_mhz != 0 || max_mhz != 0);
                 ClockDomain {
                     index: index as u8,
                     internal_id: hal.internal_id,
                     api_mask: hal.api_mask,
                     program_range: (usage != FIXED).then_some((record[1], record[2])),
                     master_index: (usage == SLAVE).then_some(record[3] & 0x0f),
+                    overclock_delta_mhz,
                 }
             })
     }

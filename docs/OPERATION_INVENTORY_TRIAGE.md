@@ -15,6 +15,7 @@ and [`docs/PARITY_LEDGER.md`](PARITY_LEDGER.md).
 
 | PR | Author | Title | Triage Category | Inventory Domain / Row(s) | Notes |
 |---:|---|---|---|---|---|
+| TBD | `@randomchaos7800-hub` | GP102 (GTX 1080 Ti): Boost 3.0 PMGR fn 0x08 power sampling, VBIOS 86.02.39.00.9E bring-up, PCIe Gen3 PEX fallback, opt-in SM VF offset (stacked on #530) | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
 | #682 | `@MadeITG` | rmapi/mmu: add opt-in GTT system-memory spillover and LRU VRAM eviction (#618) | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
 | #679 | `@MadeITG` | rmapi: validate capDescriptor for SMC config and monitor sessions | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
 | #677 | `@14NGiestas` | rmapi: ACPI _ROM VBIOS fallback & Maxwell channel USERD / CE2 GRCE runlist | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |

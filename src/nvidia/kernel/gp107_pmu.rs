@@ -369,6 +369,7 @@ impl Boost3Box {
         pmgr_status: ImageBuffer,
         pwr_mon_status: ImageBuffer,
         assume_power_mw: u32,
+        surface_only: bool,
         last_refresh_ns: u64,
         last_logged_khz: u32,
     ) -> Result<Self, NvStatus> {
@@ -391,6 +392,7 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).pmgr_status).write(pmgr_status);
             core::ptr::addr_of_mut!((*ptr).pwr_mon_status).write(pwr_mon_status);
             core::ptr::addr_of_mut!((*ptr).assume_power_mw).write(assume_power_mw);
+            core::ptr::addr_of_mut!((*ptr).surface_only).write(surface_only);
             core::ptr::addr_of_mut!((*ptr).pmgr_load_status).write(0);
             core::ptr::addr_of_mut!((*ptr).last_power_path).write(0);
             core::ptr::addr_of_mut!((*ptr).last_power_mask).write(0);
@@ -497,6 +499,9 @@ struct Boost3State {
     pmgr_status: ImageBuffer,
     pwr_mon_status: ImageBuffer,
     assume_power_mw: u32,
+    /// Firmware rejected the PMGR fn `0x08` power query; sample the class `0x28`
+    /// super-surface directly from now on instead of retrying fn `0x08` every tick.
+    surface_only: bool,
     /// `PMGR_LOAD` firmware status; `0` once acknowledged (the only state that samples).
     pmgr_load_status: u32,
     /// Last logged sample route/mask; the `0x4c47_0280..0284` burst logs on change only.
@@ -1918,6 +1923,7 @@ impl Session {
             &mut pwr_mon_buf,
             &mut status_buf,
             false,
+            false,
             None,
         );
         let (idle_power_mw, sample_path) = match queried {
@@ -1974,7 +1980,8 @@ impl Session {
     /// Reads one board-power sample. Tries the stock `PMGR` fn `0x08`
     /// (`PWR_MONITOR_GET_STATUS`) first and falls back to the class `0x28` super-surface
     /// `GET_STATUS` query only when firmware rejects fn `0x08` (a non-OK status, never a
-    /// timeout: a timeout poisons the transport). Returns the total and the route taken.
+    /// timeout: a timeout poisons the transport). `surface_only` skips the rejected query
+    /// on later ticks. Returns the total and the route taken.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn query_pmgr_power_mw(
@@ -1983,6 +1990,7 @@ impl Session {
         ina: gp10x_boost3::Ina3221Config,
         pwr_mon_buf: &mut ImageBuffer,
         status_buf: &mut ImageBuffer,
+        surface_only: bool,
         allow_inject: bool,
         inject_56_out: Option<&mut bool>,
     ) -> Result<(Option<u32>, u32), NvStatus> {
@@ -2017,26 +2025,25 @@ impl Session {
                 _ => {}
             }
         }
-        let rpc: &mut [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS] = pwr_mon_buf
-            .bytes_mut()
-            .try_into()
-            .map_err(|_| INVALID_STATE)?;
-        pmu_pmgr::init_pwr_monitor_status_rpc(rpc, ina.channel_mask());
-        match transport.execute(io, rpc) {
-            Ok(status) if status == NvStatus::OK => {
-                return Ok((
-                    gp10x_boost3::parse_pwr_monitor_status_mw(&ina, rpc),
-                    PMGR_POWER_PATH_PWR_MONITOR_STATUS,
-                ));
+        if !surface_only {
+            let rpc: &mut [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS] = pwr_mon_buf
+                .bytes_mut()
+                .try_into()
+                .map_err(|_| INVALID_STATE)?;
+            pmu_pmgr::init_pwr_monitor_status_rpc(rpc, ina.channel_mask());
+            match transport.execute(io, rpc) {
+                Ok(status) if status == NvStatus::OK => {
+                    return Ok((
+                        gp10x_boost3::parse_pwr_monitor_status_mw(&ina, rpc),
+                        PMGR_POWER_PATH_PWR_MONITOR_STATUS,
+                    ));
+                }
+                Ok(status) => {
+                    io.note(0x4c47_0274, status.0);
+                    io.note(0x4c47_0276, u32::from(rpc[5]) | (u32::from(rpc[4]) << 8));
+                }
+                Err(error) => return Err(error),
             }
-            Ok(status) => {
-                io.note(0x4c47_0274, status.0);
-                io.note(
-                    0x4c47_0276,
-                    u32::from(rpc[5]) | (u32::from(rpc[4]) << 8),
-                );
-            }
-            Err(error) => return Err(error),
         }
         Self::query_pmgr_power_supersurface(io, transport, ina, status_buf)
             .map(|mw| (mw, PMGR_POWER_PATH_CHANNEL_STATUS))
@@ -2096,6 +2103,13 @@ impl Session {
                 return Ok(None);
             }
         };
+        if cfg.factory_oc_malformed {
+            let diag = gp10x_boost3::vbios_table_diag(tables.rom);
+            io.note(0x4c47_0286, diag.factory_oc_ptr);
+            io.note(0x4c47_0287, diag.factory_oc_header);
+            io.note(0x4c47_0288, diag.factory_oc_entry0_lo);
+            io.note(0x4c47_0289, diag.factory_oc_entry0_hi);
+        }
         let power = if mode == gp10x_boost3::Boost3Mode::AssumePower {
             // Workaround (`gp10x_boost3=2`): no PMGR ownership and no INA3221 sample at all.
             // The governor sees a constant assumed board power, so nothing protects the board
@@ -2200,7 +2214,7 @@ impl Session {
         let count = match ladder.populate_from_curve(
             tables.rom,
             tables.fll,
-            power.pmgr_status.bytes(),
+            status.bytes(),
             rated_peak,
             cfg.factory_delta_khz,
             vrel_uv,
@@ -2249,6 +2263,7 @@ impl Session {
             power.pmgr_status,
             power.pwr_mon_status,
             power.assume_power_mw,
+            power.sample_path == PMGR_POWER_PATH_CHANNEL_STATUS,
             io.clock.monotonic_ns(),
             rated_peak.clocks.gpc_khz,
         )?;
@@ -3112,6 +3127,7 @@ impl ClockHardware {
                         b3.cfg.ina3221,
                         &mut b3.pwr_mon_status,
                         &mut b3.pmgr_status,
+                        b3.surface_only,
                         false,
                         None,
                     )
@@ -3122,6 +3138,7 @@ impl ClockHardware {
                 match sample {
                     Ok((Some(mw), path)) => {
                         if path != 0 {
+                            b3.surface_only = path == PMGR_POWER_PATH_CHANNEL_STATUS;
                             b3.note_pmgr_sample_once(
                                 io_ref,
                                 path,
@@ -3583,12 +3600,14 @@ impl ClockHardware {
                         cfg.ina3221,
                         &mut b3.pwr_mon_status,
                         &mut b3.pmgr_status,
+                        b3.surface_only,
                         false,
                         None,
                     )
                 };
                 if let Ok((Some(mw), path)) = sample {
                     if path != 0 {
+                        b3.surface_only = path == PMGR_POWER_PATH_CHANNEL_STATUS;
                         b3.note_pmgr_sample_once(
                             io,
                             path,
@@ -3662,11 +3681,13 @@ impl ClockHardware {
                     cfg.ina3221,
                     &mut b3.pwr_mon_status,
                     &mut b3.pmgr_status,
+                    b3.surface_only,
                     true,
                     Some(&mut b3.inject_transition_56),
                 ) {
                     Ok((Some(mw), path)) => {
                         if path != 0 {
+                            b3.surface_only = path == PMGR_POWER_PATH_CHANNEL_STATUS;
                             b3.note_pmgr_sample_once(
                                 io,
                                 path,

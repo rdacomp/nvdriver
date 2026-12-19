@@ -21,6 +21,12 @@
 //!   - Live stock 580.178.04 `nvidia-smi` observation on `cha0tikbench`: Max Clocks 1987 MHz SM
 //!     (3974 MHz GPC2CLK), 1961 MHz light compute, 1936-1949 MHz warm FMA, 1847-1911 MHz at
 //!     250 W TDP (`llama-bench`), 1683-1721 MHz at 250 W TDP (4096x4096 SGEMM), 84 C target temp.
+//! - Factory OC v1.0 table (`BIT 'P' +0x98`, `parse_factory_oc_delta_khz`): `[A]` structural
+//!   layout from the open-gpu-doc BIT `'P'` pointer plus the stock mmiotrace `CLK_01`
+//!   `dom[0]+0x24 = 0x000251c0` (152 MHz) factory offset on VBIOS `86.02.39.00.90`; `[O]`
+//!   VBIOS `86.02.39.00.9E` on `10de:1b06` declares 254 MHz for GPC2CLK. Section 1 lists a
+//!   signed delta per overclockable MASTER domain in `BIT 'C'` order, bounded by that
+//!   domain's `ClockDomains` record `[3..7]` MHz range.
 
 use super::{
     chip_arch::BootId,
@@ -96,11 +102,12 @@ pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
 pub const MIN_SUBRATED_GPC2_MHZ: u16 = 1_013;
-pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
 pub const MAX_RATED_POWER_MW: u32 = 250_000;
-pub const MAX_POWER_LIMIT_MW: u32 = 350_000;
+/// Sanity ceiling on a VBIOS Power Policy 3.x max: some GTX 1080 Ti VBIOS tables declare
+/// up to 400 W (this card's `86.02.39.00.9E` declares 375 W).
+pub const MAX_POWER_LIMIT_MW: u32 = 400_000;
 pub const DEFAULT_THERMAL_TARGET_C: u32 = 84;
 pub const MIN_THERMAL_TARGET_C: u32 = 65;
 /// Lowest allowed user-specified thermal target override (`gp10x_thermal_target_c`).
@@ -448,7 +455,6 @@ const BIT_P_VOLT_RAIL_PTR: usize = 0x68;
 const BIT_P_FACTORY_OC_PTR: usize = 0x98;
 
 const EXTDEV_TYPE_INA3221: u8 = 0x4e;
-const POWER_POLICY_TYPE_TOTAL_GPU: u8 = 0x21;
 const GPC_DOMAIN: u8 = 0;
 const XBAR_DOMAIN: u8 = 1;
 const SYS_DOMAIN: u8 = 3;
@@ -988,6 +994,9 @@ impl Ina3221Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boost3VbiosConfig {
     pub factory_delta_khz: i32,
+    /// The Factory OC table was present but malformed and was tolerated as delta 0; the
+    /// caller logs its raw words as bring-up notes `0x4c47_0286..0289`.
+    pub factory_oc_malformed: bool,
     pub rel_vfe_idx: u8,
     pub min_power_mw: u32,
     pub rated_power_mw: u32,
@@ -1009,10 +1018,12 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     let Some(ptr) = le::get::u32(perf, BIT_P_FACTORY_OC_PTR).filter(|&p| p != 0) else {
         return Ok(0);
     };
-    let Some(tbl) = rom.get(ptr as usize..) else {
-        return Err(Boost3Refusal::FactoryOcTable);
-    };
-    if tbl.len() < 6 || tbl[0] != 0x10 || tbl[1] < 6 || tbl[2] < 5 || tbl[3] == 0 {
+    let tbl = rom
+        .get(ptr as usize..)
+        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    // Header: version 1.0, >= 6 bytes, section-1 entry size >= 5, one or more section-1
+    // entries, section-2 entry size >= 5.
+    if tbl.len() < 6 || tbl[0] != 0x10 || tbl[1] < 6 || tbl[2] < 5 || tbl[3] == 0 || tbl[4] < 5 {
         return Err(Boost3Refusal::FactoryOcTable);
     }
     let hsz = usize::from(tbl[1]);
@@ -1020,16 +1031,26 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     let Some(entry0) = tbl.get(hsz..hsz + esz) else {
         return Err(Boost3Refusal::FactoryOcTable);
     };
-    if entry0[0] == 0 {
+    // Section 1 lists a signed delta per overclockable MASTER clock domain in `BIT 'C'`
+    // order. GPC2CLK is domain 0, so its delta is entry 0 and only exists when the VBIOS
+    // gives domain 0 a non-zero signed MHz range.
+    let Some((min_mhz, max_mhz)) = ClockDomains::from_rom(rom).ok().and_then(|domains| {
+        domains
+            .domains()
+            .find(|domain| domain.index == GPC_DOMAIN)
+            .and_then(|domain| domain.overclock_delta_mhz)
+    }) else {
         return Ok(0);
-    }
+    };
     if entry0[0] != 1 {
         return Err(Boost3Refusal::FactoryOcTable);
     }
     let delta_khz = le::get::u32(entry0, 1)
         .map(|raw| raw as i32)
         .ok_or(Boost3Refusal::FactoryOcTable)?;
-    if !(0..=MAX_FACTORY_DELTA_KHZ).contains(&delta_khz) || delta_khz % 1000 != 0 {
+    let min_khz = i32::from(min_mhz).saturating_mul(1000);
+    let max_khz = i32::from(max_mhz).saturating_mul(1000);
+    if !(min_khz..=max_khz).contains(&delta_khz) {
         return Err(Boost3Refusal::FactoryOcTable);
     }
     Ok(delta_khz)
@@ -1059,25 +1080,9 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
     let ptr = le::get::u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
-    let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    if tbl.len() < 38 || tbl[0] != 0x30 || tbl[1] < 38 || tbl[2] < 46 || tbl[3] == 0 {
-        return Err(Boost3Refusal::PowerPolicyTable);
-    }
-    let hsz = usize::from(tbl[1]);
-    let esz = usize::from(tbl[2]);
-    let cnt = usize::from(tbl[3]);
-    let end = hsz.saturating_add(cnt.saturating_mul(esz));
-    let entries = tbl.get(hsz..end).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    for entry in entries.chunks_exact(esz) {
-        if entry[0] == POWER_POLICY_TYPE_TOTAL_GPU && entry[1] == 0 {
-            let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let rated_mw = le::get::u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let max_mw = le::get::u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            return power_envelope_mw(min_mw, rated_mw, max_mw)
-                .ok_or(Boost3Refusal::PowerPolicyTable);
-        }
-    }
-    Err(Boost3Refusal::PowerPolicyTable)
+    let (min_mw, rated_mw, max_mw) = super::gv100_pmu_tables::pwr_policy_tgp_limits_at(rom, ptr)
+        .ok_or(Boost3Refusal::PowerPolicyTable)?;
+    power_envelope_mw(min_mw, rated_mw, max_mw).ok_or(Boost3Refusal::PowerPolicyTable)
 }
 
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
@@ -1203,25 +1208,72 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
     Err(Boost3Refusal::Ina3221Vbios)
 }
 
+/// Raw Factory OC v1.0 table words emitted as bringup notes (`0x4c47_0286..0289`) so a
+/// tolerated malformed table can be diagnosed without reading the card's ROM from the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Boost3VbiosDiag {
+    pub factory_oc_ptr: u32,
+    /// Table bytes `0..4`: `version | hsz << 8 | s1_esz << 16 | s1_cnt << 24`.
+    pub factory_oc_header: u32,
+    /// First section-1 entry bytes `0..4`: `type | delta[0] << 8 | delta[1] << 16 | delta[2] << 24`.
+    pub factory_oc_entry0_lo: u32,
+    /// First section-1 entry bytes `4..8`: `delta[3]` in byte 0.
+    pub factory_oc_entry0_hi: u32,
+}
+
+fn locate_perf(rom: &[u8]) -> Result<&[u8], Boost3Refusal> {
+    let bit = rom_bit::locate(rom, 0).map_err(|_| Boost3Refusal::BitOrPerfToken)?;
+    if bit.status != NvStatus::OK {
+        return Err(Boost3Refusal::BitOrPerfToken);
+    }
+    gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Perf)
+        .map_err(|_| Boost3Refusal::BitOrPerfToken)
+}
+
+/// Reads the raw header and first-entry words of the Factory OC table from `rom`.
+/// A missing token or truncated table leaves the corresponding fields `0`.
+pub fn vbios_table_diag(rom: &[u8]) -> Boost3VbiosDiag {
+    let mut diag = Boost3VbiosDiag::default();
+    let Ok(perf) = locate_perf(rom) else {
+        return diag;
+    };
+    let word = |bytes: &[u8], off: usize| le::get::u32(bytes, off).unwrap_or(0);
+    if let Some(ptr) = le::get::u32(perf, BIT_P_FACTORY_OC_PTR).filter(|&p| p != 0) {
+        diag.factory_oc_ptr = ptr;
+        if let Some(tbl) = rom.get(ptr as usize..) {
+            diag.factory_oc_header = word(tbl, 0);
+            let hsz = usize::from(tbl.get(1).copied().unwrap_or(0));
+            if let Some(entry) = tbl.get(hsz..) {
+                diag.factory_oc_entry0_lo = word(entry, 0);
+                diag.factory_oc_entry0_hi = word(entry, 4);
+            }
+        }
+    }
+    diag
+}
+
 impl Boost3VbiosConfig {
     /// Parse and structurally validate all VBIOS inputs required for GP102 Boost 3.0.
     pub fn from_rom(rom: &[u8], boot0: u32, pci_id: u32) -> Result<Self, Boost3Refusal> {
         if !gp102_boost3_in_scope(boot0, pci_id) {
             return Err(Boost3Refusal::UnsupportedDevice);
         }
-        let bit = rom_bit::locate(rom, 0).map_err(|_| Boost3Refusal::BitOrPerfToken)?;
-        if bit.status != NvStatus::OK {
-            return Err(Boost3Refusal::BitOrPerfToken);
-        }
-        let perf = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Perf)
-            .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
-        let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf)?;
+        let perf = locate_perf(rom)?;
+        // A malformed factory-OC table is not fatal: `vbios_table_diag` logs its raw
+        // header/entry words as `0x4c47_0286..0289`, and the delta falls back to 0 as on
+        // a board whose VBIOS has no factory overclock.
+        let (factory_delta_khz, factory_oc_malformed) = match parse_factory_oc_delta_khz(rom, perf) {
+            Ok(v) => (v, false),
+            Err(Boost3Refusal::FactoryOcTable) => (0, true),
+            Err(e) => return Err(e),
+        };
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
         let (min_power_mw, rated_power_mw, max_power_mw) = parse_power_limits_mw(rom, perf)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
         let ina3221 = parse_ina3221_vbios(rom, perf)?;
         Ok(Self {
             factory_delta_khz,
+            factory_oc_malformed,
             rel_vfe_idx,
             min_power_mw,
             rated_power_mw,
@@ -2470,6 +2522,16 @@ mod tests {
             power_envelope_mw(125_000, 250_000, 300_000),
             Some((125_000, 250_000, 300_000))
         );
+        // The GTX 1080 Ti VBIOS Power Policy 3.x max is 375 W on 86.02.39.00.9E and up
+        // to 400 W on other tables; the ceiling accepts 400 W and refuses 400.001 W.
+        assert_eq!(
+            power_envelope_mw(125_000, 250_000, 375_000),
+            Some((125_000, 250_000, 375_000))
+        );
+        assert_eq!(
+            power_envelope_mw(125_000, 250_000, 400_000),
+            Some((125_000, 250_000, 400_000))
+        );
         // Rated above the cap is capped; the minimum is still inside the envelope.
         assert_eq!(
             power_envelope_mw(250_000, 280_000, 300_000),
@@ -2478,7 +2540,7 @@ mod tests {
         // A minimum above the cap used to be lowered to 250 W, below the table's own minimum.
         assert_eq!(power_envelope_mw(260_000, 280_000, 300_000), None);
         assert_eq!(power_envelope_mw(100_000, 250_000, 300_000), None);
-        assert_eq!(power_envelope_mw(125_000, 250_000, 400_000), None);
+        assert_eq!(power_envelope_mw(125_000, 250_000, 400_001), None);
         assert_eq!(power_envelope_mw(260_000, 250_000, 300_000), None);
     }
 
@@ -3019,13 +3081,13 @@ mod tests {
         shunt_mohm: u8,
     ) -> std::vec::Vec<u8> {
         let mut rom = std::vec![0u8; 0x1000];
-        // BIT header @ 0x100 with token 'P' v2 @ 0x200 (0x9c bytes).
+        // BIT header @ 0x100 with tokens 'P' v2 @ 0x200 and 'C' v2 @ 0x0a00.
         let bit = 0x100usize;
         rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
         rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
         rom[bit + 8] = 12;
         rom[bit + 9] = 6;
-        rom[bit + 10] = 1;
+        rom[bit + 10] = 2;
         let sum = rom[bit..bit + 11]
             .iter()
             .fold(0u8, |acc, &b| acc.wrapping_add(b));
@@ -3035,6 +3097,11 @@ mod tests {
         rom[tok + 1] = 2;
         rom[tok + 2..tok + 4].copy_from_slice(&0x9cu16.to_le_bytes());
         rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        let ctok = tok + 6;
+        rom[ctok] = b'C';
+        rom[ctok + 1] = 2;
+        rom[ctok + 2..ctok + 4].copy_from_slice(&12u16.to_le_bytes());
+        rom[ctok + 4..ctok + 6].copy_from_slice(&0x0a00u16.to_le_bytes());
 
         // BIT 'P' pointers.
         rom[0x200 + BIT_P_ICCSENSE_PTR..0x200 + BIT_P_ICCSENSE_PTR + 4]
@@ -3069,8 +3136,9 @@ mod tests {
         rom[0x0408 + 8] = shunt_mohm;
         rom[0x0408 + 10] = shunt_mohm;
 
-        // Power Policy v3.0 @ 0x0500: 1 entry, type=0x21 ch=0.
+        // Power Policy v3.0 @ 0x0500: header +0x0a = TGP entry index 0.
         rom[0x0500..0x0504].copy_from_slice(&[0x30, 38, 46, 1]);
+        rom[0x0500 + 0x0a] = 0;
         let pp = 0x0500 + 38;
         rom[pp] = 0x21;
         rom[pp + 1] = 0;
@@ -3089,7 +3157,22 @@ mod tests {
         rom[0x0805..0x0809].copy_from_slice(&800_000u32.to_le_bytes());
         rom[0x0809] = 0;
 
-        // Factory OC v1.0 @ 0x0880: entry 0 = type 1, delta_khz.
+        // Clock Domains 3.0 @ 0x0a20: domain 0 (GPC2CLK) publishes the factory-OC
+        // range `0..=factory_delta_khz / 1000` MHz; the other eight keep the HAL's usage.
+        rom[0x0a08..0x0a0c].copy_from_slice(&0x0a20u32.to_le_bytes());
+        let cd = 0x0a20usize;
+        rom[cd..cd + 7].copy_from_slice(&[0x10, 7, 9, 9, 2, 0, 0]);
+        let max_mhz = u16::try_from(factory_delta_khz / 1000).unwrap_or(0);
+        let usages = [1u8, 2, 1, 2, 2, 0, 0, 1, 2];
+        for (index, usage) in usages.into_iter().enumerate() {
+            let record = &mut rom[cd + 7 + index * 9..cd + 7 + (index + 1) * 9];
+            record[0] = usage;
+            if index == 0 {
+                record[5..7].copy_from_slice(&max_mhz.to_le_bytes());
+            }
+        }
+
+        // Factory OC v1.0 @ 0x0880: section 1 entry 0 = GPC2CLK delta.
         rom[0x0880..0x0886].copy_from_slice(&[0x10, 6, 5, 1, 5, 0]);
         rom[0x0886] = 1;
         rom[0x0887..0x088b].copy_from_slice(&factory_delta_khz.to_le_bytes());
@@ -3101,6 +3184,7 @@ mod tests {
         let rom = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
         let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
         assert_eq!(cfg.factory_delta_khz, 152_000);
+        assert!(!cfg.factory_oc_malformed);
         assert_eq!(cfg.rel_vfe_idx, 0);
         assert_eq!(cfg.min_power_mw, 125_000);
         assert_eq!(cfg.rated_power_mw, 250_000);
@@ -3120,12 +3204,14 @@ mod tests {
             Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, 0x1b00_10de),
             Err(Boost3Refusal::UnsupportedDevice)
         );
-        // Excessive factory OC rejected.
-        let bad_oc = make_synthetic_gp102_rom(300_000, 250_000, 84, 5);
-        assert_eq!(
-            Boost3VbiosConfig::from_rom(&bad_oc, 0x1320_00a1, PCI_ID_GTX_1080_TI),
-            Err(Boost3Refusal::FactoryOcTable)
-        );
+        // Excessive factory OC is tolerated as "no factory delta" (the raw table words are
+        // logged as bringup notes 0x4c47_0286..0289): tighten domain 0's published
+        // factory-OC bound below the table's 300 MHz delta.
+        let mut bad_oc = make_synthetic_gp102_rom(300_000, 250_000, 84, 5);
+        bad_oc[0x0a20 + 7 + 5..0x0a20 + 7 + 7].copy_from_slice(&152u16.to_le_bytes());
+        let cfg = Boost3VbiosConfig::from_rom(&bad_oc, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(cfg.factory_delta_khz, 0);
+        assert!(cfg.factory_oc_malformed);
         // Excessive thermal target rejected.
         let bad_th = make_synthetic_gp102_rom(152_000, 250_000, 92, 5);
         assert_eq!(
@@ -3137,6 +3223,35 @@ mod tests {
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad_sh, 0x1320_00a1, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
+        );
+    }
+
+    #[test]
+    fn vbios_config_accepts_the_254_mhz_factory_delta_this_card_declares() {
+        let rom = make_synthetic_gp102_rom(254_000, 250_000, 84, 5);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(cfg.factory_delta_khz, 254_000);
+    }
+
+    #[test]
+    fn vbios_config_reads_the_power_policy_entry_named_by_the_header() {
+        let mut rom = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
+        // Two entries; header +0x0a names entry 1, whose envelope differs from entry 0's.
+        rom[0x0500 + 3] = 2;
+        rom[0x0500 + 0x0a] = 1;
+        let entry = |index: usize| 0x0500 + 38 + index * 46;
+        let write = |rom: &mut std::vec::Vec<u8>, index: usize, min: u32, rated: u32, max: u32| {
+            let at = entry(index);
+            rom[at + 2..at + 6].copy_from_slice(&min.to_le_bytes());
+            rom[at + 6..at + 10].copy_from_slice(&rated.to_le_bytes());
+            rom[at + 10..at + 14].copy_from_slice(&max.to_le_bytes());
+        };
+        write(&mut rom, 0, 125_000, 200_000, 220_000);
+        write(&mut rom, 1, 150_000, 275_000, 300_000);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(
+            (cfg.min_power_mw, cfg.rated_power_mw, cfg.max_power_mw),
+            (150_000, 250_000, 300_000)
         );
     }
 
