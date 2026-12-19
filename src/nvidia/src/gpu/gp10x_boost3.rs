@@ -34,7 +34,7 @@ use super::{
     },
     gp107_voltage,
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
-    rom_bit,
+    pmu_pmgr, rom_bit,
 };
 use crate::le;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -78,6 +78,14 @@ pub const PMGR_PWR_CHANNEL_SCRATCH: usize = 0x0150;
 pub const PMGR_PWR_CHANNEL_STATUS_OFFSET: u32 = 0x03_8690;
 pub const PMGR_PWR_CHANNEL_STATUS_BYTES: usize = 0x0e20;
 pub const PMGR_PWR_CHANNEL_STATUS_SCRATCH: usize = 0x60;
+
+/// Live 12 V supply window for an INA3221 bus reading. A channel outside it (or a reply
+/// that has none inside it) is a dead or uninitialized sensor, not a 0 W board.
+pub const PMGR_BUS_MIN_UV: u32 = 9_000_000;
+pub const PMGR_BUS_MAX_UV: u32 = 15_000_000;
+/// Plausible total board-power window for one GP102 board.
+pub const PMGR_POWER_MIN_MW: u32 = 5_000;
+pub const PMGR_POWER_MAX_MW: u32 = 500_000;
 
 /// Hard ceiling matching stock `VoltRail[0].rel_vfe` (VBIOS `eq[0]` upper clamp,
 /// observed in mmiotrace L809692 as `0x00104ece` = 1,068,750 uV).
@@ -130,6 +138,35 @@ pub const fn resolve_power_limit_mw(
         return Err(stored_user_limit_mw);
     }
     Ok(stored_user_limit_mw)
+}
+
+/// Resolve the `gp10x_boost3_assume_mw` workaround value against the VBIOS power envelope.
+///
+/// `0` selects the default (VBIOS rated power minus 20 W). Any other value is clamped into
+/// `[min_power_mw, max_power_mw]` so the fabricated governor input stays inside the board's
+/// plausible power window.
+pub const fn resolve_assume_power_mw(
+    min_power_mw: u32,
+    rated_power_mw: u32,
+    max_power_mw: u32,
+    requested_mw: u32,
+) -> u32 {
+    let mut default_mw = rated_power_mw.saturating_sub(20_000);
+    if default_mw < min_power_mw {
+        default_mw = min_power_mw;
+    }
+    if default_mw > max_power_mw {
+        default_mw = max_power_mw;
+    }
+    if requested_mw == 0 {
+        default_mw
+    } else if requested_mw < min_power_mw {
+        min_power_mw
+    } else if requested_mw > max_power_mw {
+        max_power_mw
+    } else {
+        requested_mw
+    }
 }
 
 /// Validation failure reason for `gp10x_thermal_target_c`.
@@ -420,15 +457,23 @@ const SYS_DOMAIN: u8 = 3;
 pub enum Boost3Mode {
     Off,
     Enable,
+    /// `gp10x_boost3=2`: run the governor on a constant assumed board power because no
+    /// PMGR/INA3221 sample is collected. A workaround without real power protection.
+    AssumePower,
 }
 
 impl Boost3Mode {
     pub const fn from_param(value: u32) -> Self {
-        if value == 1 {
-            Self::Enable
-        } else {
-            Self::Off
+        match value {
+            1 => Self::Enable,
+            2 => Self::AssumePower,
+            _ => Self::Off,
         }
+    }
+
+    /// Boost 3.0 is requested, with a live sample (`Enable`) or an assumed one.
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enable | Self::AssumePower)
     }
 }
 
@@ -910,6 +955,36 @@ pub struct Ina3221Config {
     pub shunt_mohm: [u32; 3],
 }
 
+impl Ina3221Config {
+    /// Bit `ch` set for every INA3221 channel with a configured shunt (`0..=2`).
+    pub const fn channel_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut ch = 0usize;
+        while ch < self.shunt_mohm.len() {
+            if self.shunt_mohm[ch] > 0 {
+                mask |= 1 << ch;
+            }
+            ch += 1;
+        }
+        mask
+    }
+
+    /// Number of channels in `channel_mask()`.
+    pub const fn active_channels(&self) -> u32 {
+        self.channel_mask().count_ones()
+    }
+
+    /// `objSlots` for the PMGR class `0x28` header: highest active channel + 1, `0` if none.
+    pub const fn channel_slots(&self) -> u32 {
+        let mask = self.channel_mask();
+        if mask == 0 {
+            0
+        } else {
+            32 - mask.leading_zeros()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boost3VbiosConfig {
     pub factory_delta_khz: i32,
@@ -1256,14 +1331,8 @@ pub fn serialize_pmgr_pwr_channel_group(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     le::idx::zero(out);
-    let mut mask = 0u32;
-    let mut slots = 0u32;
-    for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
-        if mohm > 0 {
-            mask |= 1 << ch;
-            slots = (ch as u32) + 1;
-        }
-    }
+    let mask = cfg.channel_mask();
+    let slots = cfg.channel_slots();
     if mask == 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -1420,19 +1489,32 @@ pub fn init_pmgr_channel_status_request(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     le::idx::zero(out);
-    let mut mask = 0u32;
-    let mut slots = 0u32;
-    for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
-        if mohm > 0 {
-            mask |= 1 << ch;
-            slots = (ch as u32) + 1;
-        }
-    }
     le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
-    le::idx::put_u32(out, 0x04, slots);
-    le::idx::put_u32(out, 0x08, mask);
+    le::idx::put_u32(out, 0x04, cfg.channel_slots());
+    le::idx::put_u32(out, 0x08, cfg.channel_mask());
     le::idx::copy(&mut out[0x0c10..0x0c14], &[0x01, 0xff, 0xff, 0x00]);
     Ok(())
+}
+
+/// Sum the active INA3221 channels of `cfg`, accepting the total only when at least one
+/// active channel has a live 12 V bus reading (`9..=15 V`) and the sum is plausible.
+fn sum_active_ina3221_channels(
+    cfg: &Ina3221Config,
+    mut channel: impl FnMut(usize) -> Option<(u32, u32)>,
+) -> Option<u32> {
+    let mut total_mw = 0u32;
+    let mut valid_bus = false;
+    for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
+        if mohm == 0 {
+            continue;
+        }
+        let (power_mw, volt_uv) = channel(ch)?;
+        if (PMGR_BUS_MIN_UV..=PMGR_BUS_MAX_UV).contains(&volt_uv) {
+            valid_bus = true;
+        }
+        total_mw = total_mw.saturating_add(power_mw);
+    }
+    (valid_bus && (PMGR_POWER_MIN_MW..=PMGR_POWER_MAX_MW).contains(&total_mw)).then_some(total_mw)
 }
 
 /// Parse total board power in milliwatts from a completed `PMGR` class `0x28` `GET_STATUS` buffer.
@@ -1442,25 +1524,28 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
     if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
         return None;
     }
-    let mut total_mw = 0u32;
-    let mut valid_bus = false;
-    for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
-        if mohm == 0 {
-            continue;
-        }
+    sum_active_ina3221_channels(&cfg, |ch| {
         let base = 0x10 + ch * 0x60;
-        let pwrmw = le::idx::u32(status, base + 0x0c);
-        let volt_uv = le::idx::u32(status, base + 0x14);
-        if (9_000_000..=15_000_000).contains(&volt_uv) {
-            valid_bus = true;
-        }
-        total_mw = total_mw.saturating_add(pwrmw);
-    }
-    if valid_bus && (5_000..=500_000).contains(&total_mw) {
-        Some(total_mw)
-    } else {
-        None
-    }
+        Some((
+            le::idx::u32(status, base + 0x0c),
+            le::idx::u32(status, base + 0x14),
+        ))
+    })
+}
+
+/// Parse total board power in milliwatts from a completed `PMGR` fn `0x08`
+/// (`PWR_MONITOR_GET_STATUS`) reply.
+///
+/// Sums the active INA3221 channels reported by PMU firmware and accepts the total only
+/// when at least one active channel has a live 12 V bus reading and the sum is plausible.
+pub fn parse_pwr_monitor_status_mw(
+    cfg: &Ina3221Config,
+    rpc: &[u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
+) -> Option<u32> {
+    sum_active_ina3221_channels(cfg, |ch| {
+        pmu_pmgr::parse_pwr_channel_status(rpc, ch)
+            .map(|reading| (reading.pwr_avg_mw, reading.volt_avg_uv))
+    })
 }
 
 /// Sorted ladder of PMU-evaluated Boost 3.0 operating points, anchored at entry 0 = rated boost.
@@ -3293,6 +3378,127 @@ mod tests {
             status[base + 0x14..base + 0x18].copy_from_slice(&uv.to_le_bytes());
         }
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(21_937));
+    }
+
+    #[test]
+    fn ina3221_channel_mask_covers_only_channels_with_a_shunt() {
+        let cfg = |shunt_mohm| Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm,
+        };
+        assert_eq!(cfg([5, 5, 5]).channel_mask(), 0x7);
+        assert_eq!(cfg([5, 5, 5]).channel_slots(), 3);
+        assert_eq!(cfg([5, 5, 5]).active_channels(), 3);
+        assert_eq!(cfg([5, 0, 5]).channel_mask(), 0x5);
+        assert_eq!(cfg([5, 0, 5]).channel_slots(), 3);
+        assert_eq!(cfg([5, 0, 5]).active_channels(), 2);
+        assert_eq!(cfg([0, 5, 0]).channel_slots(), 2);
+        assert_eq!(cfg([0, 0, 0]).channel_mask(), 0);
+        assert_eq!(cfg([0, 0, 0]).channel_slots(), 0);
+        assert_eq!(cfg([0, 0, 0]).active_channels(), 0);
+    }
+
+    #[test]
+    fn parse_pwr_monitor_status_sums_active_ina3221_channels() {
+        let cfg = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm: [5, 5, 5],
+        };
+        let mut rpc = [0u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS];
+        pmu_pmgr::init_pwr_monitor_status_rpc(&mut rpc, cfg.channel_mask());
+        assert_eq!(&rpc[0x10..0x14], &cfg.channel_mask().to_le_bytes());
+        // All-zero reply: no live bus reading and no plausible total.
+        assert_eq!(parse_pwr_monitor_status_mw(&cfg, &rpc), None);
+
+        // Same readings as the class 0x28 fixture, at the fn 0x08 entry stride/base.
+        for (ch, (mw, uv, ma)) in [
+            (4_889u32, 11_984_000u32, 408u32),
+            (4_314, 11_984_000, 360),
+            (12_734, 11_968_000, 1_064),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let off = 0x14 + ch * pmu_pmgr::PWR_CHANNEL_STATUS_BYTES;
+            rpc[off..off + 4].copy_from_slice(&mw.to_le_bytes());
+            rpc[off + 4..off + 8].copy_from_slice(&uv.to_le_bytes());
+            rpc[off + 8..off + 12].copy_from_slice(&ma.to_le_bytes());
+            let reading = pmu_pmgr::parse_pwr_channel_status(&rpc, ch).unwrap();
+            assert_eq!(
+                (reading.pwr_avg_mw, reading.volt_avg_uv, reading.curr_avg_ma),
+                (mw, uv, ma)
+            );
+        }
+        assert_eq!(parse_pwr_monitor_status_mw(&cfg, &rpc), Some(21_937));
+
+        // An inactive channel is not summed even though its entry still holds a reading.
+        let two_rails = Ina3221Config {
+            shunt_mohm: [5, 0, 5],
+            ..cfg
+        };
+        assert_eq!(parse_pwr_monitor_status_mw(&two_rails, &rpc), Some(17_623));
+
+        // Every active channel off the 12 V bus -> no live sensor -> None.
+        for ch in 0..3 {
+            let off = 0x14 + ch * pmu_pmgr::PWR_CHANNEL_STATUS_BYTES;
+            rpc[off + 4..off + 8].copy_from_slice(&5_000_000u32.to_le_bytes());
+        }
+        assert_eq!(parse_pwr_monitor_status_mw(&cfg, &rpc), None);
+    }
+
+    #[test]
+    fn assume_power_mode_feeds_a_constant_sample_and_keeps_stepping() {
+        assert_eq!(Boost3Mode::from_param(0), Boost3Mode::Off);
+        assert_eq!(Boost3Mode::from_param(1), Boost3Mode::Enable);
+        assert_eq!(Boost3Mode::from_param(2), Boost3Mode::AssumePower);
+        assert!(!Boost3Mode::Off.is_enabled());
+        assert!(Boost3Mode::Enable.is_enabled());
+        assert!(Boost3Mode::AssumePower.is_enabled());
+
+        let assume_mw = 230_000;
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(20);
+        let first = gov.step_with_floor(
+            Some(55),
+            Some(assume_mw),
+            Boost3FaultKind::None,
+            25,
+            20,
+            20,
+            24,
+            250_000,
+            84,
+            false,
+        );
+        assert!(!first.fail_closed);
+        assert_eq!(first.target_idx, 21);
+        assert_eq!(gov.consecutive_failures(), 0);
+        let second = gov.step_with_floor(
+            Some(55),
+            Some(assume_mw),
+            Boost3FaultKind::None,
+            25,
+            20,
+            20,
+            24,
+            250_000,
+            84,
+            false,
+        );
+        assert!(!second.fail_closed);
+        assert_eq!(second.target_idx, 22);
+        assert_eq!(resolve_assume_power_mw(125_000, 250_000, 375_000, 0), 230_000);
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 300_000),
+            300_000
+        );
+        assert_eq!(resolve_assume_power_mw(125_000, 250_000, 375_000, 1), 125_000);
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 1_000_000),
+            375_000
+        );
     }
 
     #[test]

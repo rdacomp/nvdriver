@@ -18,7 +18,7 @@ use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
     gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
-    pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
+    pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_pmgr, pmu_unload, pmu_volt,
 };
 
 use super::{
@@ -40,6 +40,10 @@ const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 const FLL_READBACK: [(u32, u8); 4] = [(GPC2CLK, 3), (GPC2CLK, 4), (XBAR2CLK, 2), (SYS2CLK, 0)];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
+/// Route that produced a board-power sample: `PMGR` fn `0x08`
+/// (`PWR_MONITOR_GET_STATUS`, stock) or the class `0x28` super-surface `GET_STATUS`.
+const PMGR_POWER_PATH_PWR_MONITOR_STATUS: u32 = 1;
+const PMGR_POWER_PATH_CHANNEL_STATUS: u32 = 2;
 
 const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
     (GPC2CLK, 3, 0x1e0200), (GPC2CLK, 4, 0x1e0600),
@@ -131,6 +135,7 @@ unsafe extern "C" {
     );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_gp10x_boost3() -> u32;
+    fn nv_rs_gp10x_boost3_assume_mw() -> u32;
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
     fn nv_rs_gp10x_boost3_consume_inject_fault(observed: u32) -> bool;
     fn nv_rs_gp10x_boost3_power_invalid_log(
@@ -362,6 +367,8 @@ impl Boost3Box {
         vf_status: ImageBuffer,
         vfe_get_buf: ImageBuffer,
         pmgr_status: ImageBuffer,
+        pwr_mon_status: ImageBuffer,
+        assume_power_mw: u32,
         last_refresh_ns: u64,
         last_logged_khz: u32,
     ) -> Result<Self, NvStatus> {
@@ -382,6 +389,11 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).vf_status).write(vf_status);
             core::ptr::addr_of_mut!((*ptr).vfe_get_buf).write(vfe_get_buf);
             core::ptr::addr_of_mut!((*ptr).pmgr_status).write(pmgr_status);
+            core::ptr::addr_of_mut!((*ptr).pwr_mon_status).write(pwr_mon_status);
+            core::ptr::addr_of_mut!((*ptr).assume_power_mw).write(assume_power_mw);
+            core::ptr::addr_of_mut!((*ptr).pmgr_load_status).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_power_path).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_power_mask).write(0);
             core::ptr::addr_of_mut!((*ptr).last_step_ns).write(0);
             core::ptr::addr_of_mut!((*ptr).last_refresh_ns).write(last_refresh_ns);
             core::ptr::addr_of_mut!((*ptr).last_logged_khz).write(last_logged_khz);
@@ -434,6 +446,44 @@ fn consume_inject_fault(mode: gp10x_boost3::Boost3InjectFault) -> bool {
 struct Boost3FirstSample {
     power_mw: u32,
     power_cap_mw: u32,
+    /// `power_mw` is the assumed governor input (`gp10x_boost3=2`), not a measurement.
+    assume_power: bool,
+}
+
+/// Publishes a Boost 3.0 sample. In assume-power mode (`gp10x_boost3=2`) the fabricated
+/// governor input is not board-power telemetry: publish rail, cap and clock only and keep
+/// hwmon/NVML power invalid instead.
+#[inline(never)]
+fn publish_boost3_live(
+    pci: *mut core::ffi::c_void,
+    assume_power: bool,
+    volt_uv: Option<u32>,
+    power_mw: u32,
+    power_cap_mw: u32,
+    gpc_mhz: Option<u32>,
+) {
+    if assume_power {
+        crate::rmapi_node::gp10x_publish_transition_volt(
+            pci,
+            volt_uv.unwrap_or(0),
+            power_cap_mw,
+            gpc_mhz,
+        );
+    } else {
+        crate::rmapi_node::gp10x_publish_power_volt(
+            pci, volt_uv, power_mw, power_cap_mw, gpc_mhz,
+        );
+    }
+}
+
+/// Buffers and first board-power sample produced by PMGR setup or assume-power mode.
+struct Boost3PowerSetup {
+    pmgr_status: ImageBuffer,
+    pwr_mon_status: ImageBuffer,
+    idle_power_mw: u32,
+    sample_path: u32,
+    /// Nonzero only in `Boost3Mode::AssumePower`.
+    assume_power_mw: u32,
 }
 
 struct Boost3State {
@@ -445,6 +495,13 @@ struct Boost3State {
     vf_status: ImageBuffer,
     vfe_get_buf: ImageBuffer,
     pmgr_status: ImageBuffer,
+    pwr_mon_status: ImageBuffer,
+    assume_power_mw: u32,
+    /// `PMGR_LOAD` firmware status; `0` once acknowledged (the only state that samples).
+    pmgr_load_status: u32,
+    /// Last logged sample route/mask; the `0x4c47_0280..0284` burst logs on change only.
+    last_power_path: u32,
+    last_power_mask: u32,
     last_step_ns: u64,
     last_refresh_ns: u64,
     last_logged_khz: u32,
@@ -546,6 +603,48 @@ impl Boost3State {
                     }
                 }
                 vbios_c
+            }
+        }
+    }
+
+    /// Logs the board-power sample route, channel mask, total and per-channel raw
+    /// values once per `(path, mask)` change: `nv_rs_bringup_note` is one `dev_info`.
+    ///
+    /// `0x4c47_0280` = `(pmgr_load_status << 8) | path`, `0x4c47_0281` =
+    /// `(mask << 24) | total_mw` (the mask needs bits above a 250 W total), and
+    /// `0x4c47_0282 + ch` = `((volt_uv / 1000) << 16) | curr_ma` per active channel.
+    fn note_pmgr_sample_once(
+        &mut self,
+        io: &PmuIo<'_, '_>,
+        path: u32,
+        total_mw: u32,
+        with_channels: bool,
+    ) {
+        let mask = self.cfg.ina3221.channel_mask();
+        if self.last_power_path == path && self.last_power_mask == mask {
+            return;
+        }
+        self.last_power_path = path;
+        self.last_power_mask = mask;
+        io.note(0x4c47_0280, (self.pmgr_load_status << 8) | path);
+        io.note(0x4c47_0281, (mask << 24) | total_mw);
+        if !with_channels {
+            return;
+        }
+        let Ok(rpc) = <&[u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS]>::try_from(
+            self.pwr_mon_status.bytes(),
+        ) else {
+            return;
+        };
+        for ch in 0..3 {
+            if self.cfg.ina3221.shunt_mohm[ch] == 0 {
+                continue;
+            }
+            if let Some(r) = pmu_pmgr::parse_pwr_channel_status(rpc, ch) {
+                io.note(
+                    0x4c47_0282 + ch as u32,
+                    ((r.volt_avg_uv / 1000).min(0xffff) << 16) | (r.curr_avg_ma & 0xffff),
+                );
             }
         }
     }
@@ -735,7 +834,7 @@ impl BoardGroups {
         nv_rs_core::le::idx::copy(image.bytes_mut(), &assembled.bytes()[..len]);
         drop(assembled);
         let boost3_delta_khz = if gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
-            == gp10x_boost3::Boost3Mode::Enable
+            .is_enabled()
         {
             let boot0 = guard.read(0x0000_0000)?;
             let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
@@ -1125,8 +1224,9 @@ impl BoardGroups {
             )?;
             if group.class == 5 {
                 Self::load_vin(io, transport)?;
-                if self.gp102 && gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
-                    == gp10x_boost3::Boost3Mode::Enable
+                if self.gp102
+                    && gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
+                        .is_enabled()
                 {
                     let boot0 = io.register(0x0000_0000)?;
                     let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
@@ -1747,7 +1847,7 @@ impl Session {
         &mut self,
         io: &mut PmuIo<'_, '_>,
         ina: gp10x_boost3::Ina3221Config,
-    ) -> Result<(ImageBuffer, u32), NvStatus> {
+    ) -> Result<Boost3PowerSetup, NvStatus> {
         // Upload PMGR I2C_DEVICE (0x2a), PWR_DEVICE (0x27), PWR_CHANNEL (0x28), then PMGR_LOAD.
         // Required on GP102 because NV_PMGR_I2C2_PRIV_LEVEL_MASK (0xd7a8=0xcf) locks I2C port 2
         // writes to the signed LS PMU falcon.
@@ -1800,6 +1900,8 @@ impl Session {
         // load and the code that unloads again.
         let mut status_buf = ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let mut pwr_mon_buf = ImageBuffer::allocate(pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let mut load = gp10x_boost3::build_pmgr_load_rpc();
         let load_res = self.transport.execute(io, &mut load);
         if let Ok(status) = load_res {
@@ -1813,16 +1915,29 @@ impl Session {
             io,
             &mut self.transport,
             ina,
+            &mut pwr_mon_buf,
             &mut status_buf,
             false,
             None,
         );
-        if let Ok(Some(mw)) = queried {
-            return Ok((status_buf, mw));
-        }
-        let sample_err = queried.err().unwrap_or(INVALID_STATE);
-        let unload_res = self.release_pmgr(io);
-        Err(unload_res.err().unwrap_or(sample_err))
+        let (idle_power_mw, sample_path) = match queried {
+            Ok((Some(mw), path)) => (mw, path),
+            Ok((None, _)) => {
+                let unload_err = self.release_pmgr(io).err().unwrap_or(INVALID_STATE);
+                return Err(unload_err);
+            }
+            Err(err) => {
+                let unload_err = self.release_pmgr(io).err().unwrap_or(err);
+                return Err(unload_err);
+            }
+        };
+        Ok(Boost3PowerSetup {
+            pmgr_status: status_buf,
+            pwr_mon_status: pwr_mon_buf,
+            idle_power_mw,
+            sample_path,
+            assume_power_mw: 0,
+        })
     }
 
     /// Asks the PMU to release an active `PMGR` instance (and its INA3221 polling). Only an
@@ -1856,16 +1971,21 @@ impl Session {
         if status == NvStatus::OK { Ok(()) } else { Err(status) }
     }
 
+    /// Reads one board-power sample. Tries the stock `PMGR` fn `0x08`
+    /// (`PWR_MONITOR_GET_STATUS`) first and falls back to the class `0x28` super-surface
+    /// `GET_STATUS` query only when firmware rejects fn `0x08` (a non-OK status, never a
+    /// timeout: a timeout poisons the transport). Returns the total and the route taken.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn query_pmgr_power_mw(
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
         ina: gp10x_boost3::Ina3221Config,
+        pwr_mon_buf: &mut ImageBuffer,
         status_buf: &mut ImageBuffer,
         allow_inject: bool,
         inject_56_out: Option<&mut bool>,
-    ) -> Result<Option<u32>, NvStatus> {
-        use pmu_fbq::{Io, Queue};
+    ) -> Result<(Option<u32>, u32), NvStatus> {
         if allow_inject {
             let mode = gp10x_boost3::Boost3InjectFault::from_param(unsafe {
                 nv_rs_gp10x_boost3_inject_fault()
@@ -1882,7 +2002,7 @@ impl Session {
                     return Err(pmu_fbq::GENERIC);
                 }
                 gp10x_boost3::Boost3InjectFault::PowerImplausible => {
-                    return Ok(None);
+                    return Ok((None, PMGR_POWER_PATH_PWR_MONITOR_STATUS));
                 }
                 gp10x_boost3::Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce
                     if consume_inject_fault(mode) =>
@@ -1897,6 +2017,41 @@ impl Session {
                 _ => {}
             }
         }
+        let rpc: &mut [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS] = pwr_mon_buf
+            .bytes_mut()
+            .try_into()
+            .map_err(|_| INVALID_STATE)?;
+        pmu_pmgr::init_pwr_monitor_status_rpc(rpc, ina.channel_mask());
+        match transport.execute(io, rpc) {
+            Ok(status) if status == NvStatus::OK => {
+                return Ok((
+                    gp10x_boost3::parse_pwr_monitor_status_mw(&ina, rpc),
+                    PMGR_POWER_PATH_PWR_MONITOR_STATUS,
+                ));
+            }
+            Ok(status) => {
+                io.note(0x4c47_0274, status.0);
+                io.note(
+                    0x4c47_0276,
+                    u32::from(rpc[5]) | (u32::from(rpc[4]) << 8),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        Self::query_pmgr_power_supersurface(io, transport, ina, status_buf)
+            .map(|mw| (mw, PMGR_POWER_PATH_CHANNEL_STATUS))
+    }
+
+    /// The class `0x28` super-surface `GET_STATUS` board-power query kept for cards whose
+    /// reference trace uses it; tried only when the stock fn `0x08` RPC is rejected.
+    #[inline(never)]
+    fn query_pmgr_power_supersurface(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        ina: gp10x_boost3::Ina3221Config,
+        status_buf: &mut ImageBuffer,
+    ) -> Result<Option<u32>, NvStatus> {
+        use pmu_fbq::{Io, Queue};
         gp10x_boost3::init_pmgr_channel_status_request(ina, status_buf.bytes_mut())?;
         io.surface_write(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes())?;
         let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(gp10x_boost3::PMGR_CLASS_PWR_CHANNEL);
@@ -1928,9 +2083,8 @@ impl Session {
         status: ImageBuffer,
         rated_peak: OperatingPoint,
     ) -> Result<Option<(Boost3Box, Boost3FirstSample)>, NvStatus> {
-        if gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
-            != gp10x_boost3::Boost3Mode::Enable
-        {
+        let mode = gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() });
+        if !mode.is_enabled() {
             return Ok(None);
         }
         let boot0 = io.register(0x0000_0000)?;
@@ -1942,16 +2096,39 @@ impl Session {
                 return Ok(None);
             }
         };
-        let (pmgr_status, idle_power_mw) = match self.init_pmgr_power(io, cfg.ina3221) {
-            Ok(pair) => pair,
-            Err(err) => {
-                io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::Ina3221LiveProbe as u32);
-                self.pmgr
-                    .resolve_setup_fallback(self.transport_unhealthy(), err)?;
-                return Ok(None);
+        let power = if mode == gp10x_boost3::Boost3Mode::AssumePower {
+            // Workaround (`gp10x_boost3=2`): no PMGR ownership and no INA3221 sample at all.
+            // The governor sees a constant assumed board power, so nothing protects the board
+            // from drawing more than `gp10x_boost3_assume_mw`.
+            let raw = unsafe { nv_rs_gp10x_boost3_assume_mw() };
+            let assume_power_mw = gp10x_boost3::resolve_assume_power_mw(
+                cfg.min_power_mw,
+                cfg.rated_power_mw,
+                cfg.max_power_mw,
+                raw,
+            );
+            io.note(0x4c47_0285, assume_power_mw);
+            Boost3PowerSetup {
+                pmgr_status: ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
+                    .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?,
+                pwr_mon_status: ImageBuffer::allocate(pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS)
+                    .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?,
+                idle_power_mw: assume_power_mw,
+                sample_path: 0,
+                assume_power_mw,
+            }
+        } else {
+            match self.init_pmgr_power(io, cfg.ina3221) {
+                Ok(power) => power,
+                Err(err) => {
+                    io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::Ina3221LiveProbe as u32);
+                    self.pmgr
+                        .resolve_setup_fallback(self.transport_unhealthy(), err)?;
+                    return Ok(None);
+                }
             }
         };
-        io.note(0x4c47_0261, idle_power_mw);
+        io.note(0x4c47_0261, power.idle_power_mw);
         // PMGR is owned from here on: every exit without a Boost3Box releases it or fails setup.
         let ready = Self::init_boost3_with_pmgr(
             io,
@@ -1960,8 +2137,7 @@ impl Session {
             status,
             rated_peak,
             cfg,
-            pmgr_status,
-            idle_power_mw,
+            power,
         );
         match ready {
             Ok(Some(pair)) => Ok(Some(pair)),
@@ -1987,8 +2163,7 @@ impl Session {
         status: ImageBuffer,
         rated_peak: OperatingPoint,
         cfg: gp10x_boost3::Boost3VbiosConfig,
-        pmgr_status: ImageBuffer,
-        idle_power_mw: u32,
+        power: Boost3PowerSetup,
     ) -> Result<Option<(Boost3Box, Boost3FirstSample)>, NvStatus> {
         let mut vfe_set_buf = ImageBuffer::allocate(gp10x_boost3::VFE_MONITOR_SET_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
@@ -2025,7 +2200,7 @@ impl Session {
         let count = match ladder.populate_from_curve(
             tables.rom,
             tables.fll,
-            status.bytes(),
+            power.pmgr_status.bytes(),
             rated_peak,
             cfg.factory_delta_khz,
             vrel_uv,
@@ -2071,15 +2246,26 @@ impl Session {
             ladder_buf,
             status,
             vfe_get_buf,
-            pmgr_status,
+            power.pmgr_status,
+            power.pwr_mon_status,
+            power.assume_power_mw,
             io.clock.monotonic_ns(),
             rated_peak.clocks.gpc_khz,
         )?;
         let _ = b3_box.effective_thermal_target_c(io);
         let _ = b3_box.effective_voltage_cap_uv(io);
+        if power.sample_path != 0 {
+            b3_box.note_pmgr_sample_once(
+                io,
+                power.sample_path,
+                power.idle_power_mw,
+                power.sample_path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
+            );
+        }
         let first_sample = Boost3FirstSample {
-            power_mw: idle_power_mw,
+            power_mw: power.idle_power_mw,
             power_cap_mw: init_power_cap_mw,
+            assume_power: power.assume_power_mw != 0,
         };
         Ok(Some((b3_box, first_sample)))
     }
@@ -2163,8 +2349,9 @@ impl Session {
                 crate::rmapi_node::gp10x_publish_vid_calibration(pci, vid_period, vid_base_uv, vid_scale_uv);
                 // Only now does a runtime clock own the sample and clear it when it stops.
                 if let Some(sample) = first_sample {
-                    crate::rmapi_node::gp10x_publish_power_volt(
+                    publish_boost3_live(
                         pci,
+                        sample.assume_power,
                         Some(initial_uv),
                         sample.power_mw,
                         sample.power_cap_mw,
@@ -2915,29 +3102,50 @@ impl ClockHardware {
             let (io_ref, transport_ref, _, _, _) = ctx;
             self.current = self.baseline;
             if let Some(b3) = self.boost3.as_mut() {
-                let idle_mw = if !transport_ref.has_failed() {
+                let b3: &mut Boost3State = b3;
+                let sample = if b3.assume_power_mw != 0 {
+                    Ok((Some(b3.assume_power_mw), 0))
+                } else if !transport_ref.has_failed() {
                     Session::query_pmgr_power_mw(
                         io_ref,
                         transport_ref,
                         b3.cfg.ina3221,
+                        &mut b3.pwr_mon_status,
                         &mut b3.pmgr_status,
                         false,
                         None,
                     )
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0)
                 } else {
-                    0
+                    Err(INVALID_STATE)
                 };
                 let eff_cap_mw = b3.effective_power_limit_mw(io_ref);
-                crate::rmapi_node::gp10x_publish_power_volt(
-                    pci,
-                    Some(self.baseline.rail.target_uv),
-                    idle_mw,
-                    eff_cap_mw,
-                    Some(self.baseline.clocks.gpc_khz / 2000),
-                );
+                match sample {
+                    Ok((Some(mw), path)) => {
+                        if path != 0 {
+                            b3.note_pmgr_sample_once(
+                                io_ref,
+                                path,
+                                mw,
+                                path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
+                            );
+                        }
+                        publish_boost3_live(
+                            pci,
+                            b3.assume_power_mw != 0,
+                            Some(self.baseline.rail.target_uv),
+                            mw,
+                            eff_cap_mw,
+                            Some(self.baseline.clocks.gpc_khz / 2000),
+                        );
+                    }
+                    // No sample now: keep the previous power reading, publish rail/clock only.
+                    _ => crate::rmapi_node::gp10x_publish_transition_volt(
+                        pci,
+                        self.baseline.rail.target_uv,
+                        eff_cap_mw,
+                        Some(self.baseline.clocks.gpc_khz / 2000),
+                    ),
+                }
             }
         }
         res
@@ -3086,9 +3294,14 @@ impl ClockHardware {
             .boost3
             .as_mut()
             .map_or(0, |b3| b3.effective_power_limit_mw(io));
+        let assume_power = self
+            .boost3
+            .as_ref()
+            .is_some_and(|b3| b3.assume_power_mw != 0);
         if !self.raised {
-            crate::rmapi_node::gp10x_publish_power_volt(
+            publish_boost3_live(
                 pci,
+                assume_power,
                 Some(self.current.rail.target_uv),
                 power_mw.unwrap_or(0),
                 eff_power_cap_mw,
@@ -3100,8 +3313,9 @@ impl ClockHardware {
         // the rail without stamping this reading again.
         if let Some(mw) = power_mw {
             let volt_uv = self.current.rail.target_uv;
-            crate::rmapi_node::gp10x_publish_power_volt(
+            publish_boost3_live(
                 pci,
+                assume_power,
                 Some(volt_uv),
                 mw,
                 eff_power_cap_mw,
@@ -3158,8 +3372,9 @@ impl ClockHardware {
         }
         match outcome {
             gp10x_boost3::FailClosedOutcome::AlreadyAtRated => {
-                crate::rmapi_node::gp10x_publish_power_volt(
+                publish_boost3_live(
                     pci,
+                    assume_power,
                     Some(hw.current.rail.target_uv),
                     power_mw.unwrap_or(0),
                     eff_power_cap_mw,
@@ -3216,8 +3431,9 @@ impl ClockHardware {
                 } else {
                     Some(hw.current.clocks.gpc_khz / 2000)
                 };
-                crate::rmapi_node::gp10x_publish_power_volt(
+                publish_boost3_live(
                     pci,
+                    assume_power,
                     Some(volt_uv),
                     0,
                     eff_power_cap_mw,
@@ -3348,33 +3564,48 @@ impl ClockHardware {
         let pci = io.aperture.guard.pci_token();
         let now = io.clock.monotonic_ns();
         if !self.raised {
-            // Keep hwmon power1_average live at 1 Hz while idle; publish 0 (-ENODATA) on failure.
+            // Keep hwmon power1_average live at 1 Hz while idle. A failed sample keeps the
+            // previous one (aged out by POWER_SAMPLE_MAX_AGE_NS) instead of publishing 0.
             if last_step_ns != 0
                 && now.wrapping_sub(last_step_ns) < gp10x_boost3::BOOST3_CURVE_REFRESH_NS
             {
                 return;
             }
             if let Some(b3) = self.boost3.as_mut() {
+                let b3: &mut Boost3State = b3;
                 b3.last_step_ns = now;
-                let mw = Session::query_pmgr_power_mw(
-                    io,
-                    transport,
-                    cfg.ina3221,
-                    &mut b3.pmgr_status,
-                    false,
-                    None,
-                )
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-                let eff_cap_mw = b3.effective_power_limit_mw(io);
-                crate::rmapi_node::gp10x_publish_power_volt(
-                    pci,
-                    Some(self.baseline.rail.target_uv),
-                    mw,
-                    eff_cap_mw,
-                    None,
-                );
+                let sample = if b3.assume_power_mw != 0 {
+                    Ok((Some(b3.assume_power_mw), 0))
+                } else {
+                    Session::query_pmgr_power_mw(
+                        io,
+                        transport,
+                        cfg.ina3221,
+                        &mut b3.pwr_mon_status,
+                        &mut b3.pmgr_status,
+                        false,
+                        None,
+                    )
+                };
+                if let Ok((Some(mw), path)) = sample {
+                    if path != 0 {
+                        b3.note_pmgr_sample_once(
+                            io,
+                            path,
+                            mw,
+                            path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
+                        );
+                    }
+                    let eff_cap_mw = b3.effective_power_limit_mw(io);
+                    publish_boost3_live(
+                        pci,
+                        b3.assume_power_mw != 0,
+                        Some(self.baseline.rail.target_uv),
+                        mw,
+                        eff_cap_mw,
+                        None,
+                    );
+                }
             }
             return;
         }
@@ -3422,22 +3653,37 @@ impl ClockHardware {
         };
         let power_mw = if let Some(b3) = self.boost3.as_mut() {
             let b3: &mut Boost3State = b3;
-            match Session::query_pmgr_power_mw(
-                io,
-                transport,
-                cfg.ina3221,
-                &mut b3.pmgr_status,
-                true,
-                Some(&mut b3.inject_transition_56),
-            ) {
-                Ok(Some(mw)) => Some(mw),
-                Ok(None) => {
-                    fault = gp10x_boost3::Boost3FaultKind::PowerImplausible;
-                    None
-                }
-                Err(_) => {
-                    fault = gp10x_boost3::Boost3FaultKind::PowerRpcError;
-                    None
+            if b3.assume_power_mw != 0 {
+                Some(b3.assume_power_mw)
+            } else {
+                match Session::query_pmgr_power_mw(
+                    io,
+                    transport,
+                    cfg.ina3221,
+                    &mut b3.pwr_mon_status,
+                    &mut b3.pmgr_status,
+                    true,
+                    Some(&mut b3.inject_transition_56),
+                ) {
+                    Ok((Some(mw), path)) => {
+                        if path != 0 {
+                            b3.note_pmgr_sample_once(
+                                io,
+                                path,
+                                mw,
+                                path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
+                            );
+                        }
+                        Some(mw)
+                    }
+                    Ok((None, _)) => {
+                        fault = gp10x_boost3::Boost3FaultKind::PowerImplausible;
+                        None
+                    }
+                    Err(_) => {
+                        fault = gp10x_boost3::Boost3FaultKind::PowerRpcError;
+                        None
+                    }
                 }
             }
         } else {
@@ -3558,8 +3804,13 @@ impl ClockHardware {
             power_mw.unwrap_or(0),
             None,
         );
-        crate::rmapi_node::gp10x_publish_power_volt(
+        let assume_power = self
+            .boost3
+            .as_ref()
+            .is_some_and(|b3| b3.assume_power_mw != 0);
+        publish_boost3_live(
             pci,
+            assume_power,
             tick.volt_uv,
             tick.power_mw,
             eff_power_limit_mw,
