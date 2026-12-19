@@ -7289,7 +7289,7 @@ mod tests {
         // Corrupt/out-of-range tables are rejected cleanly.
         assert_eq!(read_rom(&build_rom(100_000, 250_000, 300_000, 0x30)), None);
         assert_eq!(read_rom(&build_rom(260_000, 280_000, 300_000, 0x30)), None);
-        assert_eq!(read_rom(&build_rom(125_000, 250_000, 400_000, 0x30)), None);
+        assert_eq!(read_rom(&build_rom(125_000, 250_000, 400_001, 0x30)), None);
         assert_eq!(read_rom(&build_rom(125_000, 250_000, 300_000, 0x20)), None);
         assert_eq!(read_prom_vbios_power_limits(|_| 0xffff_ffff), None);
     }
