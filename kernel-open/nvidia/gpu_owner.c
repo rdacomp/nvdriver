@@ -405,8 +405,12 @@ size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out)
 }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
-MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled, 2=assume-power workaround using gp10x_boost3_assume_mw with no PMGR sample and no real power protection)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
+static unsigned int gp10x_boost3_assume_mw = 0;
+module_param(gp10x_boost3_assume_mw, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost3_assume_mw, "Workaround for gp10x_boost3=2: constant board power in mW fed to the GP102 Boost 3.0 governor instead of a PMGR/INA3221 sample (0=VBIOS rated power minus 20000 mW; other values are clamped into the VBIOS min..=max power envelope; the assumed value is not published as hwmon/NVML board power). No real power protection: keep below the board power limit");
+u32 nv_rs_gp10x_boost3_assume_mw(void) { return READ_ONCE(gp10x_boost3_assume_mw); }
 static unsigned int gp10x_boost3_max_mv = 0;
 module_param(gp10x_boost3_max_mv, uint, 0644);
 MODULE_PARM_DESC(gp10x_boost3_max_mv, "Optional GP102 Boost 3.0 voltage ceiling in mV (0=stock V_rel(T) up to 1068 mV; allowed rated..=1068 mV, never below rated point or above stock; overridable per-BDF via gp10x_boost3_max_mv_map)");
