@@ -21,6 +21,7 @@ Usage: nv_rs_timeline.py --gsp /var/log/nvidia_rs/gsp/0000:01:00.0 [--trace repo
                          [--ioctl cap.jsonl@2027-01-01T10:00:00Z] [--since T] [--until T] [--trace-offset NS]
 """
 import argparse
+import collections
 import datetime
 import glob
 import gzip
@@ -70,15 +71,48 @@ def open_text(path):
         return f.read().splitlines()
 
 
+def _stat_id(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
+def _list_gsp_dir(path):
+    """Rotated segments (compressed, or still uncompressed during rotation) then `current.log`."""
+    segs = sorted(glob.glob(os.path.join(path, "gsp-*.log")))
+    segs += sorted(p for p in glob.glob(os.path.join(path, "gsp-*.log.*")) if p not in segs)
+    cur = os.path.join(path, "current.log")
+    return segs, cur
+
+
 def gsp_files(path):
-    if os.path.isdir(path):
-        return sorted(glob.glob(os.path.join(path, "gsp-*.log.*"))) + glob.glob(os.path.join(path, "current.log"))
-    return [path]
+    if not os.path.isdir(path):
+        return [path]
+    last = None
+    files = []
+    for _ in range(16):
+        before = _stat_id(os.path.join(path, "current.log"))
+        segs, cur = _list_gsp_dir(path)
+        files = segs + ([cur] if os.path.exists(cur) else [])
+        after_segs, _ = _list_gsp_dir(path)
+        after = _stat_id(cur)
+        snap = (tuple(segs), tuple(after_segs), before, after)
+        if snap == last or (segs == after_segs and before == after):
+            return files
+        last = snap
+    return files
 
 
-def gsp_events(path):
-    """(host ns, text) per line of one nv_rs_logd.py directory or file, and its (wall - mono) samples."""
-    label = os.path.basename(os.path.normpath(path)) if os.path.isdir(path) else os.path.basename(path)
+def gsp_gpu_key(path):
+    """Directory that holds one GPU's segments: the path itself if it is a directory, else its parent."""
+    path = os.path.abspath(path)
+    return path if os.path.isdir(path) else os.path.dirname(path)
+
+
+def gsp_rows(path, label):
+    """Raw (wall, gsp, text) rows of one directory or file, and its (wall - mono) samples."""
     rows, clock = [], []
     for f in gsp_files(path):
         try:
@@ -101,6 +135,11 @@ def gsp_events(path):
             clock.append(wall - mono)
             rows.append((wall, gsp, f"gsp    {label} {cols[3]} " + (f"gsp={gsp} " if gsp is not None else "")
                          + (cols[4] if len(cols) > 4 else "")))
+    return rows, clock
+
+
+def gsp_events_from_rows(rows):
+    """Place GSP records on the host clock with one minimum offset per boot."""
     # per GSP boot, the smallest (host - GSP) is the tightest offset. The rings of one poll are read at slightly
     # different times, so the GSP time may step back a little between polls; a step back of over 10 ms is taken
     # as a new boot (shortcut: not measured on hardware; raise it if one boot splits often). A false split only
@@ -121,8 +160,48 @@ def gsp_events(path):
     for (wall, gsp, _), b in zip(rows, offsets):
         if b is not None:
             best[b] = min(best.get(b, wall - gsp), wall - gsp)
-    events = [(wall if b is None else gsp + best[b], text) for (wall, gsp, text), b in zip(rows, offsets)]
-    return events, clock
+    return [(wall if b is None else gsp + best[b], text) for (wall, gsp, text), b in zip(rows, offsets)]
+
+
+def gsp_events(path):
+    """(host ns, text) per line of one nv_rs_logd.py directory or file, and its (wall - mono) samples."""
+    label = os.path.basename(os.path.normpath(path)) if os.path.isdir(path) else os.path.basename(path)
+    rows, clock = gsp_rows(path, label)
+    return gsp_events_from_rows(rows), clock
+
+
+def gsp_gpu_groups(paths):
+    """`--gsp` arguments keyed by GPU directory, in first-seen order."""
+    groups = collections.OrderedDict()
+    for p in paths:
+        groups.setdefault(gsp_gpu_key(p), []).append(p)
+    return groups
+
+
+def gsp_events_for_members(members):
+    """Events of one GPU from one or more directory/file arguments, with a shared per-boot offset."""
+    key = gsp_gpu_key(members[0])
+    label = os.path.basename(key.rstrip(os.sep)) or key
+    files, seen, current = [], set(), None
+    for p in members:
+        for f in gsp_files(p):
+            af = os.path.abspath(f)
+            if af in seen:
+                continue
+            seen.add(af)
+            if os.path.basename(f) == "current.log":
+                current = f
+            else:
+                files.append(f)
+    files.sort()
+    if current:
+        files.append(current)
+    rows, clock = [], []
+    for f in files:
+        part, samples = gsp_rows(f, label)
+        rows += part
+        clock += samples
+    return gsp_events_from_rows(rows), clock
 
 
 def trace_events(path, wall_minus_mono):
@@ -188,8 +267,8 @@ def main():
                     "were recorded in (needed when the GSP logs span several)")
     a = ap.parse_args()
     sources, clock = [], []
-    for p in a.gsp:
-        events, samples = gsp_events(p)
+    for members in gsp_gpu_groups(a.gsp).values():
+        events, samples = gsp_events_for_members(members)
         sources.append(events)
         clock += samples
     if a.trace:

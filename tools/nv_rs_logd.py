@@ -19,14 +19,16 @@ headers and `put`s (walking ring offsets by header size, since rings may be abse
 qwords [previous put, put) plus a few qwords before it (a LibOS2 walk peeks at the previous record's end),
 reads `put` again (the driver may have copied more into the mirror meanwhile; slots it lapped count as
 skipped), and walks back from `put` to the previous `put` (gsp_log_decode.RingCursor). Qwords that fell out
-of the mirror before we read them are reported. The last `put` and the timestamp before it are checked every
+of the mirror before we read them are reported. A live DMA ring (header size 64 KiB or 4 KiB, not the 8 MiB
+host mirror) also drops the kernel's in-flight record allowance, because firmware can overwrite slots
+before it publishes `put`. The last `put` and the timestamp before it are checked every
 poll: a changed timestamp, or `put` going backwards, means GSP-RM booted again and the ring is read from its
 oldest record. They are kept in <root>/gsp/<bdf>/state.json, so a daemon restart resumes where it stopped
 instead of logging the mirror again (after a module reload or FLR it starts over the same way).
 
 current.log rotates at --rotate-bytes to gsp-<UTC>.log.zst (zstd CLI) or .log.gz (gzip module). The
 compressed segments under --root are deleted oldest first while the root exceeds --budget-bytes; current
-files are never deleted.
+files are never deleted. Output directories are 0700 and files 0600: the debugfs source is root-only.
 
 --trace supervises `trace-cmd record -C mono -e nvidia_rs -e dma_fence -e drm` into <root>/trace/. trace-cmd
 has no size-based split, so the daemon stops it with SIGINT once its files reach --trace-split-bytes, starts
@@ -52,6 +54,9 @@ import gsp_log_decode as g  # noqa: E402
 
 ZSTD = shutil.which("zstd")
 COMPRESSED = (".zst", ".gz")
+DIR_MODE, FILE_MODE = 0o700, 0o600
+# Temporary archives the timeline does not discover (`gsp-*.log.*` / `current.log`).
+COMPRESS_TMP = ".nvrs-compress-"
 # qwords below the previous `put` a LibOS2 walk may read: the previous record's (metadata, timestamp) pair
 # lies at most MAX_ARGS + 2 qwords below the oldest new record's end.
 LOOKBACK = g.MAX_ARGS + 4
@@ -77,15 +82,59 @@ def segment_name(directory, prefix, ext):
         t += 1
 
 
+def make_private_dir(path):
+    """Create `path` (and parents) as 0700, and tighten an existing directory that is more open."""
+    os.makedirs(path, exist_ok=True)
+    os.chmod(path, DIR_MODE)
+
+
+def open_private(path, mode="a"):
+    """Open `path` for writing with mode 0600, including an existing file that was more open."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
+    fd = os.open(path, flags, FILE_MODE)
+    os.fchmod(fd, FILE_MODE)
+    return os.fdopen(fd, mode)
+
+
+def privatize_tree(root):
+    """Force every directory under `root` to 0700 and every file to 0600."""
+    for d, _, files in os.walk(root):
+        os.chmod(d, DIR_MODE)
+        for f in files:
+            p = os.path.join(d, f)
+            try:
+                os.chmod(p, FILE_MODE)
+            except FileNotFoundError:
+                pass
+
+
+def compress_tmp(path, ext):
+    return os.path.join(os.path.dirname(path) or ".", COMPRESS_TMP + os.path.basename(path) + ext)
+
+
 def compress(path):
-    """Replace `path` by path.zst (zstd CLI) or path.gz; returns the new path."""
-    if ZSTD:
-        subprocess.run([ZSTD, "-q", "-f", "--rm", path, "-o", path + ".zst"], check=True)
-        return path + ".zst"
-    with open(path, "rb") as src, gzip.open(path + ".gz", "wb") as dst:
-        shutil.copyfileobj(src, dst, 1 << 20)
+    """Replace `path` by path.zst (zstd CLI) or path.gz; returns the new path.
+
+    The archive is written under a temporary name the timeline does not list, then renamed into place.
+    The source stays if compression fails."""
+    ext = ".zst" if ZSTD else ".gz"
+    tmp, final = compress_tmp(path, ext), path + ext
+    try:
+        if ZSTD:
+            subprocess.run([ZSTD, "-q", "-f", path, "-o", tmp], check=True)
+        else:
+            with open(path, "rb") as src, gzip.open(tmp, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        os.chmod(tmp, FILE_MODE)
+        os.replace(tmp, final)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
     os.unlink(path)
-    return path + ".gz"
+    return final
 
 
 def enforce_budget(root, budget):
@@ -123,16 +172,20 @@ def finish_leftovers(root):
             elif f.startswith("trace-") and ".dat.cpu" in f:
                 log(f"deleting leftover trace-cmd temp file {p}")
                 os.unlink(p)
+            elif f.startswith(COMPRESS_TMP):
+                log(f"deleting leftover incomplete archive {p}")
+                os.unlink(p)
 
 
 class Segments:
     """Appends to <dir>/current.log, rotated to <prefix>-<UTC>.log.zst at `rotate` bytes."""
 
-    def __init__(self, directory, prefix, rotate, on_rotate):
-        os.makedirs(directory, exist_ok=True)
+    def __init__(self, directory, prefix, rotate, on_rotate, on_write=None):
+        make_private_dir(directory)
         self.dir, self.prefix, self.rotate_at, self.on_rotate = directory, prefix, rotate, on_rotate
+        self.on_write = on_write or (lambda: None)
         self.path = os.path.join(directory, "current.log")
-        self.f = open(self.path, "a")
+        self.f = open_private(self.path, "a")
 
     def write(self, lines):
         if not lines:
@@ -141,12 +194,15 @@ class Segments:
         self.f.flush()
         if self.f.tell() >= self.rotate_at:
             self.rotate()
+        else:
+            self.on_write()
 
     def rotate(self):
         self.f.close()
         dst = segment_name(self.dir, self.prefix, ".log")
         os.rename(self.path, dst)
-        self.f = open(self.path, "a")
+        os.chmod(dst, FILE_MODE)
+        self.f = open_private(self.path, "a")
         compress(dst)
         self.on_rotate()
 
@@ -207,12 +263,14 @@ class Gpu:
         saved = self.state.get(name) or self.saved.get(name)
         if not saved:
             cur.seen = 0
-        elif max(1, put - cap) <= saved[0] <= put:
-            ts = struct.unpack("<Q", self.pread(8, ring_off + g.slot(saved[0] - 1, cap)))[0]
-            cur.seen = saved[0] if ts == saved[1] else 0
         elif saved[0] > put:
             cur.seen = 0
+        elif saved[0] >= 1 and saved[0] <= put and saved[0] - 1 >= max(0, put - cap):
+            # the timestamp slot itself must still be in the mirror; `saved[0]` alone is not enough
+            ts = struct.unpack("<Q", self.pread(8, ring_off + g.slot(saved[0] - 1, cap)))[0]
+            cur.seen = saved[0] if ts == saved[1] else 0
         else:
+            # timestamp slot already overwritten, or `put` has lapped `saved[0]`: keep the saved position
             cur.seen = saved[0]
         return cur
 
@@ -254,8 +312,11 @@ class Gpu:
             q = lambda i: struct.unpack_from("<Q", data, 8 * (i - lo))[0] if lo <= i < put else 0
             self.state[name] = [put, q(put - 1)]
             try:
-                # slots below put_after - cap were lapped while we read them
-                batch, skipped, spans = cur.advance(q, put, max(lo, put_after - cap), lost)
+                # Host mirror: slots below put_after - cap were lapped while we read them.
+                # Live ring: firmware may also overwrite one in-flight record before publishing `put`.
+                # At most `put`, which this poll commits: a later lap is charged on the next poll.
+                lap = g.log_intact_from(size, put, put_after)
+                batch, skipped, spans = cur.advance(q, put, max(lo, lap), lost)
             except Exception as e:
                 log(f"{self.path}: decode error in ring {name} (stream offset {ring_off}, qwords {seen}..{put}): {e!r}")
                 traceback.print_exc(file=sys.stderr)
@@ -266,7 +327,7 @@ class Gpu:
                 notes.append(f"{name} # {skipped} qwords overwritten in the host mirror before this daemon read them")
             for a, b in spans:
                 log(f"{self.path}: ring {name} (stream offset {ring_off}): qwords {a}..{b} of {seen}..{put} not decoded")
-                notes.append(f"{name} # qwords {a}..{b} not decoded (zeroed for lost records, or no record boundary)")
+                notes.append(f"{name} # qwords {a}..{b} not decoded (poisoned for lost records, or no record boundary)")
             recs += [(r[0], name, r) for r in batch]
         wall, mono = time.time_ns(), time.monotonic_ns()
         head = f"{iso_ns(wall)} {mono}"
@@ -282,9 +343,10 @@ class Gpu:
         self.saved.update(self.state)
         self.state = {}
         tmp = self.state_path + ".tmp"
-        with open(tmp, "w") as f:
+        with open_private(tmp, "w") as f:
             json.dump(self.saved, f)
         os.replace(tmp, self.state_path)
+        os.chmod(self.state_path, FILE_MODE)
 
 
 class TraceRecorder:
@@ -296,7 +358,7 @@ class TraceRecorder:
         self.exe = shutil.which("trace-cmd")
         if not self.exe:
             raise SystemExit("nv_rs_logd: --trace needs trace-cmd, which is not in PATH (apt install trace-cmd)")
-        os.makedirs(directory, exist_ok=True)
+        make_private_dir(directory)
         self.dir, self.split, self.on_split = directory, split, on_split
         self.proc, self.out, self.retry_at = None, None, 0.0
 
@@ -334,6 +396,7 @@ class TraceRecorder:
             log(f"trace-cmd exited with status {self.proc.returncode}")
         self.proc = None
         if os.path.exists(self.out) and os.path.getsize(self.out) > 0:
+            os.chmod(self.out, FILE_MODE)
             compress(self.out)
             self.on_split()
         else:
@@ -376,7 +439,9 @@ def main():
     except OSError as e:
         log(f"--fw {a.fw}: {e!r}; printing raw arguments without site guesses")
         show, guess = g.annotators("")
-    os.makedirs(a.root, exist_ok=True)
+    os.umask(0o077)
+    make_private_dir(a.root)
+    privatize_tree(a.root)
     budget = lambda: enforce_budget(a.root, a.budget_bytes)
     finish_leftovers(a.root)
     budget()
@@ -407,7 +472,7 @@ def main():
                 if bdf in gpus:
                     continue
                 out = os.path.join(a.root, "gsp", bdf)
-                gpus[bdf] = Gpu(bdf, path, out, Segments(out, "gsp", a.rotate_bytes, budget), show, guess)
+                gpus[bdf] = Gpu(bdf, path, out, Segments(out, "gsp", a.rotate_bytes, budget, budget), show, guess)
                 log(f"{bdf}: following {path}")
                 gpus[bdf].segs.write([f"{iso_ns(time.time_ns())} {time.monotonic_ns()} - - # following {path}"])
                 appeared = True
@@ -420,6 +485,7 @@ def main():
                     continue
                 gpu.segs.write(lines)
                 gpu.save_state()
+            budget()
             if trace:
                 if appeared and trace.proc:
                     trace.restart()

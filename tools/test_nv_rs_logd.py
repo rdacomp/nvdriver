@@ -32,10 +32,10 @@ class Ring:
             self.put += 1
         self.written.append((self.ts, site, args))
 
-    def zero(self, lo, hi):
+    def poison(self, lo, hi):
         """What drain_logs does for qwords GSP-RM overwrote before the driver copied them."""
         for i in range(lo, hi):
-            self.slots[i % self.cap] = 0
+            self.slots[i % self.cap] = g.LOG_LOST_POISON
 
     def restart(self):
         self.slots, self.put = [0] * self.cap, 0
@@ -206,7 +206,7 @@ class Drain(unittest.TestCase):
         gpu.close()
 
 
-    def test_records_below_a_zeroed_gap_are_kept(self):
+    def test_records_below_a_poison_gap_are_kept(self):
         for packed, n_below in ((True, 20), (False, 20), (True, 0), (False, 0)):
             with self.subTest(packed=packed, n_below=n_below):
                 ring = self.rings()[0 if packed else 1]
@@ -218,13 +218,13 @@ class Drain(unittest.TestCase):
                 write_stream(self.path, [ring])
                 first, _ = parsed(gpu.poll())
                 below = []
-                for i in range(n_below):  # 0: the zeros reach down to the previous put
+                for i in range(n_below):  # 0: the poison reaches down to the previous put
                     ring.record(ring.sites[1], [100 + i])
                     below.append(ring.written[-1])
                 lo = ring.put
                 for i in range(50):
                     ring.record(ring.sites[2], [200 + i, 7])
-                ring.zero(lo, ring.put)
+                ring.poison(lo, ring.put)
                 gone = ring.put
                 above = []
                 for i in range(20):
@@ -233,12 +233,94 @@ class Drain(unittest.TestCase):
                 write_stream(self.path, [ring])
                 recs, notes = parsed(gpu.poll())
                 got = [(ts, s, a) for _, ts, s, a in recs]
-                # LibOS2 cannot end the oldest record above the gap (its predecessor is zeroed)
+                # LibOS2 cannot end the oldest record above the gap (its predecessor is poisoned)
                 self.assertEqual(got, below + (above if packed else above[1:]))
                 self.assertEqual(len(notes), 1, notes)
                 self.assertIn(f"qwords {lo}..{gone if packed else gone + 3}", notes[0])
                 self.assertEqual(len(first) + len(got), len(ring.written) - 50 - (0 if packed else 1))
                 gpu.close()
+
+    def test_saved_timestamp_slot_must_still_be_in_the_mirror(self):
+        packed, _ = self.rings()
+        packed.cap = 60  # even: 2-qword records can land on put - cap == saved put
+        packed.slots = [0] * packed.cap
+        gpu = self.gpu()
+        for _ in range(3):
+            packed.record(0x1000, [])
+        write_stream(self.path, [packed])
+        gpu.poll()
+        gpu.save_state()
+        saved_put = packed.put
+        # wrap until the first unread qword is still present but the timestamp before it is not
+        while packed.put - packed.cap < saved_put:
+            packed.record(0x2000, [])
+        self.assertEqual(packed.put - packed.cap, saved_put)
+        packed.slots[(saved_put - 1) % packed.cap] = 0xDEAD
+        write_stream(self.path, [packed])
+        recs, notes = parsed(gpu.poll())
+        self.assertFalse(any("previously consumed" in n or "qwords overwritten" in n and str(saved_put) in n
+                             for n in notes), notes)
+        # already-logged records are not emitted again
+        self.assertFalse(any(ts == packed.written[0][0] for _, ts, _, _ in recs), recs)
+        gpu.close()
+
+    def test_live_ring_drops_an_in_flight_record(self):
+        cap = 0x10000 // 8 - 1
+        packed = Ring("LOGRM", cap, True)
+        packed.sites = [0x1000]
+        packed.nargs = {0x1000: 1}
+        gpu = self.gpu()
+        for i in range(cap):  # fill and wrap so the oldest slots can be overwritten in flight
+            packed.record(0x1000, [i + 1])
+        write_stream(self.path, [packed])
+        oldest = packed.written[0]
+        read = gpu.qwords
+
+        def tear_oldest_arg(*args):
+            data = read(*args)
+            # firmware writes the next record's argument into the oldest slot before publishing put
+            packed.slots[(packed.put - packed.cap) % packed.cap] = 0xABC
+            write_stream(self.path, [packed])
+            return data
+        gpu.qwords = tear_oldest_arg
+        recs, _ = parsed(gpu.poll())
+        torn = [args for _, _, _, args in recs if args == [0xABC]]
+        self.assertEqual(torn, [])
+        self.assertNotIn(oldest, [(ts, s, a) for _, ts, s, a in recs])
+        gpu.close()
+
+    def test_lap_beyond_put_is_not_charged_twice(self):
+        packed, _ = self.rings()
+        gpu = self.gpu()
+        packed.record(0x1000, [])
+        write_stream(self.path, [packed])
+        gpu.poll()
+        packed.record(0x2000, [1])
+        write_stream(self.path, [packed])
+        read = gpu.qwords
+
+        def lap_past_put(*args):
+            data = read(*args)
+            for i in range(packed.cap + 4):
+                packed.record(0x3000, [i, i])
+            write_stream(self.path, [packed])
+            return data
+        gpu.qwords = lap_past_put
+        _, notes1 = parsed(gpu.poll())
+        gpu.qwords = read
+        _, notes2 = parsed(gpu.poll())
+        def skipped_qwords(notes):
+            n = 0
+            for line in notes:
+                if "qwords overwritten" in line:
+                    n += int(line.split("# ", 1)[1].split()[0])
+            return n
+        # the first poll commits only its own `put`; the later lap is charged on the next poll, once
+        self.assertGreater(skipped_qwords(notes1), 0, notes1)
+        self.assertGreater(skipped_qwords(notes2), 0, notes2)
+        _, notes3 = parsed(gpu.poll())
+        self.assertEqual(skipped_qwords(notes3), 0, notes3)
+        gpu.close()
 
     def test_stream_through_rotation_and_budget(self):
         root = os.path.join(self.dir, "out")
@@ -314,6 +396,64 @@ class RotationBudget(unittest.TestCase):
             d.enforce_budget(root, 10)  # never the current file
             self.assertTrue(os.path.exists(cur))
             self.assertFalse(any(os.path.exists(p) for p in paths))
+
+    def test_compress_hides_the_archive_until_it_is_complete(self):
+        saved = d.ZSTD
+        d.ZSTD = None
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                src = os.path.join(root, "gsp-1.log")
+                with open(src, "w") as f:
+                    f.write("hello\n")
+                seen = []
+                real = gzip.open
+
+                def watching(path, mode="rb"):
+                    seen.append((path, os.path.exists(src + ".gz"),
+                                 glob.glob(os.path.join(root, "gsp-*.log.*"))))
+                    return real(path, mode)
+                d.gzip.open = watching
+                try:
+                    out = d.compress(src)
+                finally:
+                    d.gzip.open = real
+                self.assertEqual(out, src + ".gz")
+                self.assertTrue(seen)
+                self.assertTrue(all(not final and not listed for _, final, listed in seen), seen)
+                self.assertTrue(os.path.exists(src + ".gz"))
+                self.assertFalse(os.path.exists(src))
+        finally:
+            d.ZSTD = saved
+
+    def test_output_is_private_even_with_a_permissive_umask(self):
+        old = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                out = os.path.join(root, "gsp", "bdf")
+                os.makedirs(out)
+                cur = os.path.join(out, "current.log")
+                with open(cur, "w") as f:
+                    f.write("old\n")
+                os.chmod(out, 0o755)
+                os.chmod(cur, 0o644)
+                segs = d.Segments(out, "gsp", 300, lambda: None)
+                segs.write(["line"])
+                segs.close()
+                self.assertEqual(os.stat(out).st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(cur).st_mode & 0o777, 0o600)
+        finally:
+            os.umask(old)
+
+    def test_budget_runs_between_rotations(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = os.path.join(root, "gsp-old.log.zst")
+            with open(old, "wb") as f:
+                f.write(b"z" * 400)
+            segs = d.Segments(root, "gsp", 1 << 20, lambda: None, lambda: d.enforce_budget(root, 500))
+            segs.write(["x" * 200])
+            segs.close()
+            self.assertFalse(os.path.exists(old))
+            self.assertTrue(os.path.exists(os.path.join(root, "current.log")))
 
 
 class Timeline(unittest.TestCase):
@@ -409,6 +549,49 @@ class Timeline(unittest.TestCase):
         self.assertEqual(tl.parse_time_ns("+2"), 2_000_000_000)
         self.assertEqual(tl.parse_time_ns("1970-01-01T00:00:01.000000007Z"), 1_000_000_007)
         self.assertEqual(tl.parse_time_ns(d.iso_ns(1_765_000_000_123_456_789)), 1_765_000_000_123_456_789)
+
+    def test_rotation_during_listing_is_retried(self):
+        with tempfile.TemporaryDirectory() as root:
+            cur = os.path.join(root, "current.log")
+            with open(cur, "w") as f:
+                f.write(f"{d.iso_ns(10**15)} 1 5 LOGRM site 0x1\n")
+            rotated = os.path.join(root, "gsp-20260101T000000.000000000Z.log")
+            real = tl._list_gsp_dir
+            calls = [0]
+
+            def racing(path):
+                calls[0] += 1
+                if calls[0] == 1:
+                    os.rename(cur, rotated)
+                    with open(cur, "w") as f:
+                        f.write(f"{d.iso_ns(10**15 + 10)} 2 6 LOGRM site 0x2\n")
+                return real(path)
+            tl._list_gsp_dir = racing
+            try:
+                events, _ = tl.gsp_events(root)
+            finally:
+                tl._list_gsp_dir = real
+            texts = " ".join(t for _, t in events)
+            self.assertIn("site 0x1", texts)
+            self.assertIn("site 0x2", texts)
+
+    def test_same_gpu_files_share_one_offset(self):
+        with tempfile.TemporaryDirectory() as root:
+            gdir = os.path.join(root, "0000:01:00.0")
+            os.makedirs(gdir)
+            a = os.path.join(gdir, "gsp-20260101T000000.000000000Z.log")
+            b = os.path.join(gdir, "current.log")
+            # (wall=101s, GSP=1s) and (wall=110s, GSP=2s): shared min offset 100s -> 101s and 102s
+            with open(a, "w") as f:
+                f.write(f"{d.iso_ns(101 * 10**9)} 1 {1 * 10**9} LOGRM site 0x1\n")
+            with open(b, "w") as f:
+                f.write(f"{d.iso_ns(110 * 10**9)} 1 {2 * 10**9} LOGRM site 0x2\n")
+            directory, _ = tl.gsp_events(gdir)
+            grouped, _ = tl.gsp_events_for_members([a, b])
+            self.assertEqual([t for t, _ in grouped], [t for t, _ in directory])
+            self.assertEqual([t for t, _ in grouped], [101 * 10**9, 102 * 10**9])
+            alone_b, _ = tl.gsp_events(b)
+            self.assertEqual([t for t, _ in alone_b], [110 * 10**9])
 
 
 class Cli(unittest.TestCase):
