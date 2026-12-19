@@ -240,6 +240,10 @@ static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock control for CUDA boost");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
+static unsigned int gp102_events = 3;
+module_param(gp102_events, uint, 0444);
+MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
+unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -2313,6 +2317,18 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
      * or the worker misses the deadline. A later preflight can retry. */
     smp_store_release(&owner->runtime_draining, true);
     status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, true);
+    {
+        int quarantine_error = 0;
+
+        /* Quarantine and runtime_error are already on this owner. Removal's
+         * reboot line is too late: a failed preparation must not be unbound. */
+        if (!status && nv_rs_gp107_prepare_remove_quarantine_error(
+                status, nv_rs_gp107_runtime_quarantined(owner->pci),
+                READ_ONCE(owner->runtime_error), &quarantine_error))
+            dev_err(nv_rs_pci_device(owner->pci),
+                    "nvidia_rs: GP107 runtime quarantined (error %d), reboot required before reuse or unload\n",
+                    quarantine_error);
+    }
     if (!status && (!nv_rs_gpu_owner_gp107_runtime_retired(owner) ||
                     !nv_rs_gpu_owner_quiesce_retained_dma(owner)))
         status = -EIO;
@@ -2519,7 +2535,15 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
-    owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137;
+    /* These chips share signed-runtime retirement; PMU clocks remain GP107-only. */
+    switch ((info->boot0 >> 20) & 0x1ff) {
+    case 0x132:
+    case 0x134:
+    case 0x136:
+    case 0x137:
+        owner->gp107 = true;
+        break;
+    }
     /* A previous binding can have left streaming DMA in quarantine. Verify
      * the PCIe fence even across module reload before publishing a new owner. */
     if (owner->gp107) {
@@ -2658,12 +2682,36 @@ static int open_gpu(struct inode *inode, struct file *file)
     struct nv_rs_gpu_open_file *open_file;
     int error;
 
+    (void)inode;
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    (void)inode;
+    if (!device)
+        return -ENODEV;
+    owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    if (owner->gp107) {
+        if (smp_load_acquire(&owner->open_removing))
+            return -ENODEV;
+        if (smp_load_acquire(&owner->runtime_draining))
+            return -EBUSY;
+    }
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    if (owner->gp107) {
+        if (nv_rs_gp107_runtime_quarantined(pci)) {
+            nv_rs_pci_put(pci);
+            return -EIO;
+        }
+        if (nv_rs_gpu_owner_runtime_stop_pending(owner) ||
+            smp_load_acquire(&owner->aer_recovering) ||
+            (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
+             !nv_rs_gpu_pm_has_resume_failed(owner->gpu))) {
+            nv_rs_pci_put(pci);
+            return -EBUSY;
+        }
+    }
     open_file = kzalloc(sizeof(*open_file), GFP_KERNEL);
     if (!open_file) {
         nv_rs_pci_put(pci);

@@ -469,6 +469,18 @@ fn gp107_init_requires_encodable_command_memory() {
 }
 
 #[test]
+fn init_done_error_leaves_transport_not_ready() {
+    let mut transport = Transport::default();
+    let mut model = Model::new(0);
+    model.fail_init_done = Some(NvStatus(0xffff));
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(transport.receive_init(&mut model), Err(NvStatus(0xffff)));
+    assert!(!transport.is_ready());
+    assert!(transport.has_failed());
+}
+
+#[test]
 fn region_short_reply_status_depends_on_queue_layout() {
     for (mut transport, head, gp107) in [
         (Transport::default(), LPQ_HEAD, false),
@@ -4948,7 +4960,10 @@ mod fan_session_tests {
             io.fail_init_done = fail_cb;
             let expected = fail_cb.map_or(Ok(NvStatus::OK), Err);
             assert_eq!(reinit_model(&mut io, &mut t), expected);
-            assert!(t.is_ready());
+            // A failed `init_done` (the build-magic read) is not a live transport:
+            // the queue stays not ready and failed so teardown resets instead of detaching.
+            assert_eq!(t.is_ready(), fail_cb.is_none());
+            assert_eq!(t.has_failed(), fail_cb.is_some());
 
             // Very first fan op after reactivation: conflicting `new(G2)` must fail for both GPUs.
             for gpu_id in [1u32, 2] {
@@ -4957,9 +4972,11 @@ mod fan_session_tests {
             }
             assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
 
-            // Fresh `AckOk` load re-confirms on the reactivated queue.
-            ack_load(&mut s, &mut t, &mut io);
-            assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+            if fail_cb.is_none() {
+                // Fresh `AckOk` load re-confirms on the reactivated queue.
+                ack_load(&mut s, &mut t, &mut io);
+                assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+            }
         }
 
         // Valid shutdown-interval rollover (`shut_down()` -> `new(G2)` before `receive_init()`)
