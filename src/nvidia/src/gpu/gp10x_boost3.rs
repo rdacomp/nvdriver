@@ -2176,13 +2176,15 @@ impl Boost3Governor {
         let cur = self.current_idx.min(max_idx);
 
         let next = if power_mw > power_limit_mw.saturating_add(25_000) {
-            if cur > rated {
-                rated
-            } else {
-                let over_mw = power_mw - power_limit_mw;
-                let drop_bins = ((over_mw / 8_000) as usize).clamp(4, 8);
-                cur.saturating_sub(drop_bins).max(floor).min(cap)
-            }
+            // Proportional backoff for a large overshoot. Jumping straight to rated on
+            // a single > limit+25 W sample turned a brief spike at the top of the ladder
+            // into an 8-bin cliff (1582 MHz), then the headroom ramp climbed back to the
+            // spike; the governor spent prefill between the top and rated instead of
+            // holding just under the limit. The wide 4..=14-bin drop still reaches rated
+            // for a severe overshoot while settling ~50 W over in a few ticks.
+            let over_mw = power_mw - power_limit_mw;
+            let drop_bins = ((over_mw / 8_000) as usize).clamp(4, 14);
+            cur.saturating_sub(drop_bins).max(floor).min(cap)
         } else if power_mw > power_limit_mw {
             let over_mw = power_mw - power_limit_mw;
             let drop_bins = ((over_mw / 8_000) as usize).clamp(1, 6);
@@ -2674,15 +2676,15 @@ mod tests {
             gov.step(Some(84), Some(200_000), 25, 16, 250_000, 84, false),
             14
         );
-        // Emergency power spike (> 275 W) -> drops straight to rated boost (0).
+        // Large power spike (> 275 W, +30 W over limit) -> proportional 4-bin drop.
         assert_eq!(
             gov.step(Some(70), Some(280_000), 25, 16, 250_000, 84, false),
-            0
+            10
         );
-        // Ramp back up, then test thermal_denied and missing sensor fail-closed.
+        // Ramp back up from bin 10 (+6), then test thermal_denied and missing sensor fail-closed.
         assert_eq!(
             gov.step(Some(50), Some(120_000), 25, 20, 250_000, 84, false),
-            6
+            16
         );
         assert_eq!(
             gov.step(Some(50), Some(120_000), 25, 20, 250_000, 84, true),
@@ -3985,7 +3987,7 @@ mod tests {
         assert_eq!(o.target_idx, 10);
         assert!(!o.power_limit_unmet);
         assert!(!o.power_limit_unmet_entered);
-        // Emergency drop (> 180 W + 25 W = 205 W): drops straight to ladder floor (0).
+        // Large overshoot (> 180 W + 25 W = 205 W): proportional 4-bin drop, not a cliff.
         let o = gov.step_checked(
             Some(60),
             Some(210_000),
@@ -3996,11 +3998,34 @@ mod tests {
             84,
             false,
         );
-        assert_eq!(o.target_idx, 0);
-        // Dropping from bin 10 -> 0 is not yet held at floor.
+        assert_eq!(o.target_idx, 6);
         assert!(!o.power_limit_unmet);
 
-        // User sets 125 W while rated ladder floor draws 155 W: holds index 0, reports unmet on tick 5.
+        // User sets 125 W while rated ladder floor draws 155 W: settles onto the floor
+        // in two proportional steps, then holds index 0 and reports unmet on tick 5.
+        let settle = gov.step_checked(
+            Some(62),
+            Some(155_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            125_000,
+            84,
+            false,
+        );
+        assert_eq!(settle.target_idx, 2);
+        let settle = gov.step_checked(
+            Some(62),
+            Some(155_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            125_000,
+            84,
+            false,
+        );
+        assert_eq!(settle.target_idx, 0);
+        assert!(!settle.power_limit_unmet);
         for tick in 1..BOOST3_FLOOR_LIMIT_UNMET_TICKS {
             let o = gov.step_checked(
                 Some(62),
@@ -4593,6 +4618,72 @@ mod tests {
             assert_eq!(s.power_limit_unmet, l.power_limit_unmet);
             assert_eq!(s.power_limit_unmet_entered, l.power_limit_unmet_entered);
         }
+    }
+
+    #[test]
+    fn governor_holds_the_upper_ladder_instead_of_dropping_to_rated_on_a_prefill_spike() {
+        // Full GP102 ladder: rated_idx 25, 14 boost bins above it (2100 MHz top).
+        let rated_idx = 25usize;
+        let full_len = 25 + 14 + 1;
+        let cap_idx = full_len - 1;
+        let limit = 375_000u32;
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(rated_idx + 14);
+        // 431 W at the 2100 MHz / 1062.5 mV top point: +56 W over the 375 W limit.
+        let spike = gov.step_with_floor(
+            Some(38),
+            Some(431_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            rated_idx,
+            cap_idx,
+            limit,
+            84,
+            false,
+        );
+        assert!(!spike.fail_closed);
+        assert_eq!(spike.target_idx, rated_idx + 7);
+        // Back under the limit: the headroom ramp steps up by 2 bins and settles near
+        // the top without returning to rated (1582 MHz).
+        let mut idx = spike.target_idx;
+        for power_mw in [
+            300_000u32, 320_000, 350_000, 370_000, 380_000, 355_000, 380_000,
+        ] {
+            let out = gov.step_with_floor(
+                Some(38),
+                Some(power_mw),
+                Boost3FaultKind::None,
+                full_len,
+                rated_idx,
+                rated_idx,
+                cap_idx,
+                limit,
+                84,
+                false,
+            );
+            assert!(
+                out.target_idx >= rated_idx + 6,
+                "held at {}",
+                out.target_idx
+            );
+            idx = out.target_idx;
+        }
+        assert!(idx > rated_idx);
+        // A severe overshoot (+150 W) still drops the whole 14-bin boost ladder to rated.
+        let severe = gov.step_with_floor(
+            Some(38),
+            Some(525_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            rated_idx,
+            cap_idx,
+            limit,
+            84,
+            false,
+        );
+        assert_eq!(severe.target_idx, rated_idx);
     }
 
     #[test]
