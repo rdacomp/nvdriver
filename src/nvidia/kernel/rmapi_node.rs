@@ -3629,7 +3629,9 @@ unsafe fn publish_vbios_thermal_device(
     }
 }
 
-/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
+/// Per-GPU decoded VBIOS Thermal Channel Table slots, guarded by `nv_rs_rmapi_node_lock`
+/// across activation publication (`publish_vbios_thermal_channel`), RM control reads, and GPU
+/// removal (`reset_vbios_thermal_channel_slot_locked`).
 #[cfg(not(nv_rs_edu_guest))]
 static mut VBIOS_THERMAL_CHANNEL: [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel;
     GP100_INFOROM_SLOTS] =
@@ -3637,30 +3639,21 @@ static mut VBIOS_THERMAL_CHANNEL: [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalCha
 #[cfg(not(nv_rs_edu_guest))]
 static mut VBIOS_THERMAL_CHANNEL_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
 
+/// Decodes a GPU's VBIOS Thermal Channel Table into heap scratch outside `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-fn read_vbios_thermal_channel_for_gpu(
-    gpu_id: u32,
+fn decode_vbios_thermal_channel(
     mut try_rd: impl FnMut(u64) -> Option<u32>,
-) -> Option<&'static nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel> {
-    if gpu_id == 0 {
-        return None;
-    }
-    // SAFETY: runs under the RM API lock (`activate_legacy_runtime`); a slot is owned by at most
-    // one `gpu_id`, cleared on failure, and only published after a complete read succeeds.
-    let (owners, idx, slot) = unsafe {
-        let owners = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_CHANNEL_OWNER);
-        let idx = owners
-            .iter()
-            .position(|&o| o == gpu_id)
-            .or_else(|| owners.iter().position(|&o| o == 0))?;
-        (
-            owners,
-            idx,
-            &mut (*ptr::addr_of_mut!(VBIOS_THERMAL_CHANNEL))[idx],
-        )
+) -> Option<crate::nvdec_bringup::Storage> {
+    use nv_rs_core::rmapi::nvml_ctrl::{
+        VbiosThermalChannel, read_prom_vbios_thermal_channel_into, reset_vbios_thermal_channel,
     };
+    let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<VbiosThermalChannel>())
+        .filter(|storage| storage.aligned_for::<VbiosThermalChannel>())?;
+    // SAFETY: `scratch` is exclusively owned, sized, and aligned for `VbiosThermalChannel`.
+    let tmp = unsafe { scratch.pointer.cast::<VbiosThermalChannel>().as_mut() };
+    reset_vbios_thermal_channel(tmp);
     let mut read_failed = false;
-    let decoded = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_thermal_channel_into(
+    let decoded = read_prom_vbios_thermal_channel_into(
         |off| match try_rd(off) {
             Some(v) => v,
             None => {
@@ -3668,37 +3661,72 @@ fn read_vbios_thermal_channel_for_gpu(
                 0
             }
         },
-        slot,
+        tmp,
     );
-    if !read_failed && decoded {
-        owners[idx] = gpu_id;
-        Some(slot)
-    } else {
-        owners[idx] = 0;
-        None
-    }
+    (!read_failed && decoded).then_some(scratch)
 }
 
-/// Releases a GPU's VBIOS thermal channel slot after GPU removal has retired `GpuFacts`.
+/// Releases a GPU's VBIOS thermal channel slot while `nv_rs_rmapi_node_lock` is held and after
+/// any referencing `GpuFacts::vbios_thermal_channel` has been cleared or retired.
 #[cfg(not(nv_rs_edu_guest))]
-fn reset_vbios_thermal_channel_slot(gpu_id: u32) {
+fn reset_vbios_thermal_channel_slot_locked(gpu_id: u32) {
     if gpu_id == 0 {
         return;
     }
-    // SAFETY: called under the RM API lock from `nv_rs_rmapi_gpu_remove` after `gpus.remove`
-    // has retired the `GpuFacts` instance holding `&'static VbiosThermalChannel`.
+    // SAFETY: caller holds `nv_rs_rmapi_node_lock`; slot contents are cleared before releasing
+    // ownership so no concurrent activator can claim a partially reset slot.
     unsafe {
         let owners = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_CHANNEL_OWNER);
         let slots = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_CHANNEL);
         for (owner, slot) in owners.iter_mut().zip(slots.iter_mut()) {
             if *owner == gpu_id {
-                *owner = 0;
                 nv_rs_core::rmapi::nvml_ctrl::reset_vbios_thermal_channel(slot);
+                *owner = 0;
             }
         }
     }
 }
 
+/// Publishes (or clears) `GpuFacts::vbios_thermal_channel` and the shared slot table atomically
+/// under `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn publish_vbios_thermal_channel(
+    node: *mut Node,
+    gpu_id: u32,
+    decoded: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel>,
+) {
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    if gpu_id == 0 || node.is_null() {
+        return;
+    }
+    let Some(facts) = (unsafe { (*node).gpus.facts_mut(gpu_id) }) else {
+        // GPU was removed concurrently: never claim a slot for a departed GPU.
+        return;
+    };
+    match decoded {
+        Some(src) => {
+            let owners = unsafe { &mut *ptr::addr_of_mut!(VBIOS_THERMAL_CHANNEL_OWNER) };
+            let Some(idx) = owners
+                .iter()
+                .position(|&o| o == gpu_id)
+                .or_else(|| owners.iter().position(|&o| o == 0))
+            else {
+                facts.vbios_thermal_channel = None;
+                return;
+            };
+            let slot = unsafe { &mut (*ptr::addr_of_mut!(VBIOS_THERMAL_CHANNEL))[idx] };
+            nv_rs_core::rmapi::nvml_ctrl::copy_vbios_thermal_channel(slot, src);
+            owners[idx] = gpu_id;
+            facts.vbios_thermal_channel = Some(slot);
+        }
+        None => {
+            facts.vbios_thermal_channel = None;
+            reset_vbios_thermal_channel_slot_locked(gpu_id);
+        }
+    }
+}
+
+/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     if gpu_id == 0 {
@@ -4062,20 +4090,21 @@ mod recovery_tests {
         }
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn vbios_thermal_channel_slot_rejects_failed_reads_and_zero_gpu() {
         use super::{
-            read_vbios_thermal_channel_for_gpu, reset_vbios_thermal_channel_slot,
-            VBIOS_THERMAL_CHANNEL, VBIOS_THERMAL_CHANNEL_OWNER,
+            add_test_gpu, decode_vbios_thermal_channel, nv_rs_rmapi_gpu_remove,
+            publish_vbios_thermal_channel, reset_vbios_thermal_channel_slot_locked,
+            test_after_next_node_lock, test_node_locks, test_rmapi_node, VBIOS_THERMAL_CHANNEL,
+            VBIOS_THERMAL_CHANNEL_OWNER,
         };
-        assert!(read_vbios_thermal_channel_for_gpu(0, |_| Some(0)).is_none());
-        assert!(read_vbios_thermal_channel_for_gpu(0x4141, |_| None).is_none());
-        unsafe {
-            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_CHANNEL_OWNER)).contains(&0x4141));
-            let _ = &*core::ptr::addr_of!(VBIOS_THERMAL_CHANNEL);
-        }
+        use nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel;
 
-        // Fill all 32 slots, verify a 33rd GPU fails, remove one GPU, then verify reuse succeeds.
+        assert!(decode_vbios_thermal_channel(|_| None).is_none());
+        let node = test_rmapi_node();
+        let raw = node.node;
+
         let mut rom = [0u32; 0xc0];
         let mut hdr = [0u8; 0x300];
         hdr[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
@@ -4096,15 +4125,76 @@ mod recovery_tests {
             let off = addr.checked_sub(0x0030_0000)? as usize;
             Some(rom.get(off / 4).copied().unwrap_or(0))
         };
-        let n = super::GP100_INFOROM_SLOTS as u32;
-        for i in 1..=n {
-            assert!(read_vbios_thermal_channel_for_gpu(0x7000 + i, rd_empty).is_some());
+        let storage = decode_vbios_thermal_channel(rd_empty).expect("valid empty table");
+        let decoded = unsafe { &*storage.pointer.cast::<VbiosThermalChannel>().as_ptr() };
+
+        // gpu_id=0 and absent/removed GPUs never claim a slot; publication takes the node lock.
+        let locks_before = test_node_locks();
+        unsafe { publish_vbios_thermal_channel(raw, 0, Some(decoded)) };
+        assert_eq!(test_node_locks(), locks_before + 1);
+        unsafe { publish_vbios_thermal_channel(raw, 0x4141, Some(decoded)) };
+        assert_eq!(test_node_locks(), locks_before + 2);
+        unsafe {
+            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_CHANNEL_OWNER)).contains(&0x4141));
+            let _ = &*core::ptr::addr_of!(VBIOS_THERMAL_CHANNEL);
         }
-        assert!(read_vbios_thermal_channel_for_gpu(0x7000 + n + 1, rd_empty).is_none());
-        reset_vbios_thermal_channel_slot(0x7001);
-        assert!(read_vbios_thermal_channel_for_gpu(0x7000 + n + 1, rd_empty).is_some());
-        for i in 2..=n + 1 {
-            reset_vbios_thermal_channel_slot(0x7000 + i);
+
+        // Simulate concurrent removal during decode: `publish_vbios_thermal_channel` takes the
+        // node lock and observes the removed GPU is gone before claiming a slot.
+        let race_id = add_test_gpu(raw, 40, 0x1bb3, 0x1340_00a1);
+        static mut RACE_NODE: *mut super::Node = core::ptr::null_mut();
+        unsafe { RACE_NODE = raw };
+        test_after_next_node_lock(|| unsafe {
+            let _ = (*RACE_NODE).gpus.remove(40u32 << 8);
+        });
+        unsafe { publish_vbios_thermal_channel(raw, race_id, Some(decoded)) };
+        unsafe {
+            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_CHANNEL_OWNER)).contains(&race_id));
+        }
+
+        // Fill all 32 slots, verify a 33rd GPU fails before slot release, then verify reuse via
+        // `nv_rs_rmapi_gpu_remove` succeeds.
+        let n = super::GP100_INFOROM_SLOTS as u8;
+        for bus in 1..=n {
+            let gid = add_test_gpu(raw, bus, 0x1bb3, 0x1340_00a1);
+            unsafe { publish_vbios_thermal_channel(raw, gid, Some(decoded)) };
+            assert!(unsafe { (*raw).gpus.facts(gid) }
+                .and_then(|f| f.vbios_thermal_channel)
+                .is_some());
+        }
+        // Remove bus 1 from `node.gpus` without releasing its thermal slot to test pool exhaustion.
+        assert_eq!(unsafe { (*raw).gpus.remove(1u32 << 8) }, Ok(()));
+        let extra = add_test_gpu(raw, n + 1, 0x1bb3, 0x1340_00a1);
+        unsafe { publish_vbios_thermal_channel(raw, extra, Some(decoded)) };
+        assert!(unsafe { (*raw).gpus.facts(extra) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_none());
+
+        reset_vbios_thermal_channel_slot_locked(1u32 << 8);
+        unsafe { publish_vbios_thermal_channel(raw, extra, Some(decoded)) };
+        assert!(unsafe { (*raw).gpus.facts(extra) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_some());
+
+        // Real `nv_rs_rmapi_gpu_remove` retires `GpuFacts` and frees the thermal slot.
+        assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, 2, 0) }, 0);
+        unsafe {
+            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_CHANNEL_OWNER)).contains(&(2u32 << 8)));
+        }
+        let extra2 = add_test_gpu(raw, n + 2, 0x1bb3, 0x1340_00a1);
+        unsafe { publish_vbios_thermal_channel(raw, extra2, Some(decoded)) };
+        assert!(unsafe { (*raw).gpus.facts(extra2) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_some());
+
+        // Failed decode (`None`) on an existing GPU clears facts and frees its slot under lock.
+        unsafe { publish_vbios_thermal_channel(raw, extra2, None) };
+        assert!(unsafe { (*raw).gpus.facts(extra2) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_none());
+
+        for bus in 3..=n + 2 {
+            assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, bus, 0) }, 0);
         }
         unsafe {
             assert!((&*core::ptr::addr_of!(VBIOS_THERMAL_CHANNEL_OWNER))
@@ -4772,6 +4862,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_pci_dev_id = 0u32;
         let mut bios = None;
         let mut decoded_thermal_device = None;
+        let mut decoded_thermal_channel = None;
         let mut legacy_arch = if profile.id.is_pascal() { 0x130u32 } else { 0x120u32 };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
@@ -4814,7 +4905,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 decoded_thermal_device = decode_vbios_thermal_device(try_rd);
-                facts.vbios_thermal_channel = read_vbios_thermal_channel_for_gpu(gpu_id, try_rd);
+                decoded_thermal_channel = decode_vbios_thermal_channel(try_rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
@@ -4967,18 +5058,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
                                     try_rd,
                                 );
                         }
-                        facts.vbios_thermal_channel = read_vbios_thermal_channel_for_gpu(
-                            gpu_id,
-                            |addr| {
-                                let v = acpi_cache.read32(addr, acpi_fetch);
-                                if acpi_cache.take_read_failure() {
-                                    None
-                                } else {
-                                    Some(v)
-                                }
-                            },
-                        )
-                        .or_else(|| read_vbios_thermal_channel_for_gpu(gpu_id, try_rd));
+                        decoded_thermal_channel = decode_vbios_thermal_channel(|addr| {
+                            let v = acpi_cache.read32(addr, acpi_fetch);
+                            if acpi_cache.take_read_failure() {
+                                None
+                            } else {
+                                Some(v)
+                            }
+                        })
+                        .or_else(|| decode_vbios_thermal_channel(try_rd));
                     }
                 }
                 if bios.is_none() {
@@ -4989,9 +5077,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     if decoded_thermal_device.is_none() {
                         decoded_thermal_device = decode_vbios_thermal_device(try_rd);
                     }
-                    if facts.vbios_thermal_channel.is_none() {
-                        facts.vbios_thermal_channel =
-                            read_vbios_thermal_channel_for_gpu(gpu_id, try_rd);
+                    if decoded_thermal_channel.is_none() {
+                        decoded_thermal_channel = decode_vbios_thermal_channel(try_rd);
                     }
                     facts.vbios_volt_pwm =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
@@ -5090,6 +5177,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         if let Err(err) = retired_pages {
             publish_vbios_thermal_device(node_ptr, gpu_id, None);
+            publish_vbios_thermal_channel(node_ptr, gpu_id, None);
             let _ = deactivate_runtime(pci);
             return Err(err);
         }
@@ -5102,6 +5190,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 &*storage
                     .pointer
                     .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice>()
+                    .as_ptr()
+            }),
+        );
+        publish_vbios_thermal_channel(
+            node_ptr,
+            gpu_id,
+            decoded_thermal_channel.as_ref().map(|storage| {
+                // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalChannel`.
+                &*storage
+                    .pointer
+                    .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel>()
                     .as_ptr()
             }),
         );
@@ -7976,7 +8075,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                 {
                     clear_live_fan_slot(None, gpu_id);
                     reset_vbios_thermal_device_slot_locked(gpu_id);
-                    reset_vbios_thermal_channel_slot(gpu_id);
+                    reset_vbios_thermal_channel_slot_locked(gpu_id);
                 }
                 0
             }
