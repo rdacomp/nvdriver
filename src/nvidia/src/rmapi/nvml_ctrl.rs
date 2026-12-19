@@ -2168,6 +2168,8 @@ impl ThermalEventRegs {
         };
         let any_valid = [
             regs.shutdown_20054,
+            regs.offset_204a0,
+            regs.offset_206f8,
             regs.evt_ext_overt_2070c,
             regs.evt_thermal0_20714,
             regs.evt_thermal1_20718,
@@ -10361,5 +10363,29 @@ mod tests {
             |_| 0xffff_ffff,
             &mut ch
         ));
+
+        // Readable programmed offset registers retain `ThermalEventRegs` even when all thresholds
+        // are 0/unreadable (preserving valid `0` in the sibling offset), while unprogrammed
+        // all-zero (`gpu_tests`) or all-unreadable captures return `None`.
+        let mixed_offsets_only = ThermalEventRegs::read_with(|off| match off {
+            0x2_0054 | 0x2_070c => Some(0),
+            0x2_04a0 => Some(0),
+            0x2_06f8 => Some(0x0000_0500),
+            _ => None,
+        })
+        .expect("programmed offset register must retain ThermalEventRegs");
+        assert_eq!(mixed_offsets_only.channel_offset_sw_fxp(1), Some(0));
+        assert_eq!(mixed_offsets_only.channel_offset_sw_fxp(9), Some(0x0500));
+        for ev in [0x0a, 0x0c, 0x0d, 0x16] {
+            assert!(mixed_offsets_only.decode_event(ev, false, false).is_none());
+        }
+
+        let nonzero_offset_only = ThermalEventRegs::read_with(|off| match off {
+            0x2_04a0 => Some(0x0000_0b00),
+            _ => None,
+        })
+        .expect("readable nonzero offset must be retained");
+        assert_eq!(nonzero_offset_only.channel_offset_sw_fxp(1), Some(0x0b00));
+        assert!(ThermalEventRegs::read_with(|_| None).is_none());
     }
 }
