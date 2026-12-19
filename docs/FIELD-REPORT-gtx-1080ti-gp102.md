@@ -64,7 +64,40 @@ mean 2063 MHz (min 1999 MHz); board power hwmon mean 272–287 W (max 392–432 
   the 2K result is inside the trial spread.
 - The stock driver version on this host is `580.95.05`, not the repository's `580.178.04`
   reference; the comparison is against the installed stock driver.
-- `nvidia-smi` `power.draw` under nvdriver clamps at 300 W; hwmon `power1_average` is the
-  live PMGR sample and is the number used above.
-- `gddr5x_timing_profile=1` was not enabled for these runs. Applying it changed `t0`/`t1`
-  and the next request failed; it remains opt-in and off.
+- `nvidia-smi` `power.draw` under nvdriver clamped at 300 W in the Part A build (the
+  `0x2080a613` builder clamped at 300 W); a later commit raises that ceiling to 500 W so
+  nvidia-smi matches the live PMGR/INA3221 sample. hwmon `power1_average` is the live
+  sample and is the number used above.
+- `gddr5x_timing_profile=1` was not enabled for these runs. On 2026-12-19 the signed
+  runtime logged `Pascal GDDR5X timings applied (profile=1): t0 12 -> 20, t1 3 -> 5`
+  before the engine started; one 10-token request completed (33.2 tok/s) and the next
+  request produced no engine completion (`reply ok: False`) with no kernel Xid. The
+  values are applied at first open, before any runtime baseline exists, so this is not a
+  restore-ordering problem; the timing values themselves are not verified against stock,
+  which leaves the VBIOS timings at P0. It remains opt-in and off.
+
+## Follow-up: proportional power backoff in the Boost 3.0 governor (2026-12-19) `[O]`
+
+The Part A A/B exposed the prefill gap: during 32K prefill nvdriver's GPC clock histogram
+spent 9/75 samples at the rated 1582 MHz floor and max power was 392-432 W on hwmon, while
+stock held a 2063 MHz mean (min 1999 MHz) at a 305 W mean. The governor's rule for a sample
+above `limit + 25 W` (400 W at the 375 W limit) dropped straight to the rated point; at the
+2100 MHz / 1062.5 mV ladder top a prefill burst reaches ~431 W, so the governor repeatedly
+cliff-dropped 14 bins to 1582 MHz and then ramped +6 bins per 200 ms tick back to the top.
+
+The governor now applies a proportional 4..=14-bin drop for a sample above `limit + 25 W`
+(a severe +150 W overshoot still reaches rated) and settles near the top of the ladder.
+Same-boot re-measurement after the fix (3 prefill trials per size):
+
+| Workload | nvdriver before fix | nvdriver after fix | stock `580.95.05` | after vs stock |
+|---|---:|---:|---:|---:|
+| prefill 2K, tok/s | 783.8 | 823.5 (803.0-827.2) | 757.0 | +8.8% |
+| prefill 8K, tok/s | 881.8 | 898.1 (878.9-899.7) | 905.8 | -0.9% |
+| prefill 32K, tok/s | 878.2 | 895.8 (894.7-897.3) | 912.4 | -1.8% |
+| prefill 100K, tok/s | 831.9 | 855.9 (855.4-856.0) | 879.7 | -2.7% |
+
+After the fix, 32K prefill clock mean was 2077.9 MHz (min 2012, max 2100; no 1582 MHz
+samples), power smi mean 284.9 W (max 348.7 W), temp max 41 C. Decode stayed at 2100 MHz
+core / 5508 MHz memory; its re-measurement was noisy (67.0 then 65.6 tok/s median) with a
+concurrent host `fastdiskrsync`/memory-pressure load, and the governor change does not
+affect a decode that stays below the power limit.
