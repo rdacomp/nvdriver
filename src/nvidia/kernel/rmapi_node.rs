@@ -526,6 +526,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_retain_removed_dma(pci: *mut core::ffi::c_void);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp10x_mclk_p0() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32, static_end: u64);
@@ -4186,6 +4188,23 @@ fn refresh_live_pcie_link_caps(
     facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
 }
 
+/// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
+            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
+            return;
+        }
+        let pci = (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(ptr::null_mut(), |e| e.pci);
+        if !pci.is_null() {
+            update_live_telemetry_with_guard(pci, 0, None, None, None, None);
+        }
+    }
+}
+
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 ///
@@ -4216,6 +4235,34 @@ pub(crate) unsafe fn update_live_telemetry(
         }) else {
             return;
         };
+        update_live_telemetry_with_guard(
+            pci,
+            mclk_khz,
+            hw_util,
+            hw_power_mw,
+            hw_volt_uv,
+            Some(node_guard),
+        );
+    }
+}
+
+/// Body of [`update_live_telemetry`]. `node_guard` is `Some` when this call acquired the
+/// node lock and `None` when the caller already holds it; either way the guard is dropped
+/// before hwmon is updated.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn update_live_telemetry_with_guard(
+    pci: *mut core::ffi::c_void,
+    mclk_khz: u32,
+    hw_util: Option<(u32, u32)>,
+    hw_power_mw: Option<u32>,
+    hw_volt_uv: Option<u32>,
+    node_guard: Option<RmapiNodeLockGuard>,
+) {
+    // SAFETY: The caller supplies a live handle or null and holds the node lock (directly
+    // or through `node_guard`). The guard serializes the node and facts borrow. hwmon
+    // receives a stack sample after the guard is dropped.
+    unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return;
@@ -4343,6 +4390,25 @@ pub(crate) unsafe fn update_live_telemetry(
                         }
                     },
                 ),
+                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de => {
+                    // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
+                    let sample = if nv_rs_gp10x_mclk_p0() != 0 {
+                        nv_rs_core::gpu::gp10x_mclk_p0::live_mclk_khz(|off| {
+                            let mut v = 0;
+                            (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+                        })
+                    } else {
+                        None
+                    };
+                    if sample.is_none() {
+                        // No sample (switch turned off again, failed or undecodable read): drop
+                        // the previous value so hwmon stops stamping it as current.
+                        f.live_mclk_khz = 0;
+                        f.live_mclk_observed = false;
+                        invalidate_hwmon_mem_clk = true;
+                    }
+                    (sample.is_some(), Ok(sample))
+                }
                 _ => (false, Ok(None)),
             };
             if decoder_attempted {
@@ -4418,7 +4484,10 @@ pub(crate) unsafe fn update_live_telemetry(
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
                 Some(f.temp_celsius.max(0) as u32),
                 Some(f.live_power_mw),
-                Some(f.live_gpc_khz),
+                // This poll's GPC sample only: hwmon stamps every published value as fresh,
+                // so a poll without a NAFLL sample publishes none (live_gpc_khz keeps the
+                // last value for NVML-style queries).
+                cur_gpc_khz,
                 f.reported_mclk_khz(),
                 Some(f.live_gpu_util_pct),
                 Some(f.live_mem_util_pct),
