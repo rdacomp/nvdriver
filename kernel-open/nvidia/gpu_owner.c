@@ -411,6 +411,55 @@ static unsigned int gp10x_boost3_assume_mw = 0;
 module_param(gp10x_boost3_assume_mw, uint, 0644);
 MODULE_PARM_DESC(gp10x_boost3_assume_mw, "Workaround for gp10x_boost3=2: constant board power in mW fed to the GP102 Boost 3.0 governor instead of a PMGR/INA3221 sample (0=VBIOS rated power minus 20000 mW; other values are clamped into the VBIOS min..=max power envelope; the assumed value is not published as hwmon/NVML board power). No real power protection: keep below the board power limit");
 u32 nv_rs_gp10x_boost3_assume_mw(void) { return READ_ONCE(gp10x_boost3_assume_mw); }
+static unsigned int gp10x_boost3_sm_offset_mhz = 0;
+module_param(gp10x_boost3_sm_offset_mhz, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost3_sm_offset_mhz, "Optional GP102 Boost 3.0 VF offset in SM MHz added on top of the VBIOS factory OC curve (0=stock VBIOS curve; allowed 0..=150 MHz, applied as 2x GPC2CLK; out-of-range values are ignored and the stock curve applies; overridable per-BDF via gp10x_boost3_sm_offset_mhz_map; read when Boost 3.0 starts with the runtime, so a change applies at the next runtime start)");
+u32 nv_rs_gp10x_boost3_sm_offset_mhz(void) { return READ_ONCE(gp10x_boost3_sm_offset_mhz); }
+static char gp10x_boost3_sm_offset_mhz_map[256] = "";
+static atomic_t gp10x_boost3_sm_offset_mhz_map_gen = ATOMIC_INIT(1);
+static int gp10x_boost3_sm_offset_mhz_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_boost3_sm_offset_mhz_map_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_boost3_sm_offset_mhz_map_ops = {
+    .set = gp10x_boost3_sm_offset_mhz_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string gp10x_boost3_sm_offset_mhz_map_kps = {
+    .maxlen = sizeof(gp10x_boost3_sm_offset_mhz_map),
+    .string = gp10x_boost3_sm_offset_mhz_map,
+};
+module_param_cb(gp10x_boost3_sm_offset_mhz_map, &gp10x_boost3_sm_offset_mhz_map_ops,
+                &gp10x_boost3_sm_offset_mhz_map_kps, 0644);
+MODULE_PARM_DESC(gp10x_boost3_sm_offset_mhz_map, "Optional per-PCI-BDF GP102 Boost 3.0 SM VF offset overrides in MHz, e.g. '0000:01:00.0=75,02:00.0=0' (0=stock curve; absent entry uses gp10x_boost3_sm_offset_mhz)");
+size_t nv_rs_gp10x_boost3_sm_offset_mhz_map_copy(u8 *out, size_t cap, u32 *gen_out)
+{
+    size_t n, i;
+    u32 gen;
+    if (!out || cap == 0) {
+        if (gen_out)
+            *gen_out = 0;
+        return 0;
+    }
+    kernel_param_lock(THIS_MODULE);
+    gen = (u32)atomic_read(&gp10x_boost3_sm_offset_mhz_map_gen);
+    n = strnlen(gp10x_boost3_sm_offset_mhz_map, sizeof(gp10x_boost3_sm_offset_mhz_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gp10x_boost3_sm_offset_mhz_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    if (gen_out)
+        *gen_out = gen;
+    return n;
+}
 static unsigned int gp10x_boost3_max_mv = 0;
 module_param(gp10x_boost3_max_mv, uint, 0644);
 MODULE_PARM_DESC(gp10x_boost3_max_mv, "Optional GP102 Boost 3.0 voltage ceiling in mV (0=stock V_rel(T) up to 1068 mV; allowed rated..=1068 mV, never below rated point or above stock; overridable per-BDF via gp10x_boost3_max_mv_map)");
@@ -2766,6 +2815,19 @@ void nv_rs_gp10x_thermal_target_applied_log(struct nv_rs_pci *pci, u32 eff_c, u3
         return;
     dev_info(dev, "gp10x_thermal_target_c: enforcing thermal target %u C (VBIOS %u C)\n",
              eff_c, vbios_c);
+}
+void nv_rs_gp10x_boost3_sm_offset_invalid_log(struct nv_rs_pci *pci, bool from_map,
+                                              u32 bad_mhz, u32 max_mhz)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_boost3_sm_offset_mhz: rejecting invalid SM VF offset %u MHz from %s (allowed 0..=%u MHz); falling back to the stock VBIOS curve\n",
+             bad_mhz,
+             from_map ? "gp10x_boost3_sm_offset_mhz_map" : "gp10x_boost3_sm_offset_mhz",
+             max_mhz);
 }
 void nv_rs_gp10x_boost3_max_mv_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_mv,
                                            u32 min_mv, u32 max_mv)

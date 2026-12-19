@@ -99,9 +99,55 @@ pub const MAX_BOOST3_VOLTAGE_UV: u32 = 1_068_750;
 /// Highest allowed user voltage ceiling in whole millivolts (`<= MAX_BOOST3_VOLTAGE_UV`).
 pub const MAX_BOOST3_VOLTAGE_MV: u32 = MAX_BOOST3_VOLTAGE_UV / 1000;
 pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
-/// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
-pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
+/// Hard ceiling on the Boost 3.0 ladder in GPC2CLK MHz. VBIOS 86.02.39.00.9E tops at
+/// 2037 MHz SM (4074 MHz GPC2CLK) at offset 0 and stock `nvidia-smi` Max Clocks reports
+/// 2176 MHz SM (4352 MHz GPC2CLK) at a +150 MHz VF offset.
+pub const MAX_BOOST3_GPC2_MHZ: u16 = 4_352;
+/// Highest allowed `gp10x_boost3_sm_offset_mhz` VF offset in whole SM MHz.
+pub const MAX_BOOST3_SM_OFFSET_MHZ: u32 = 150;
 pub const MIN_SUBRATED_GPC2_MHZ: u16 = 1_013;
+
+/// Resolve the opt-in `gp10x_boost3_sm_offset_mhz` VF offset against its ceiling.
+///
+/// - `0`: stock VBIOS factory-OC curve only.
+/// - `1..=MAX_BOOST3_SM_OFFSET_MHZ`: accepted (SM MHz, applied as 2x in GPC2CLK).
+/// - `> MAX_BOOST3_SM_OFFSET_MHZ`: rejected (`Err(raw)`), caller falls back to 0.
+pub const fn resolve_sm_offset_mhz(requested_mhz: u32) -> Result<u32, u32> {
+    if requested_mhz <= MAX_BOOST3_SM_OFFSET_MHZ {
+        Ok(requested_mhz)
+    } else {
+        Err(requested_mhz)
+    }
+}
+
+/// Resolve the `gp10x_boost3_assume_mw` workaround value against the VBIOS power envelope.
+///
+/// `0` selects the default (VBIOS rated power minus 20 W). Any other value is clamped into
+/// `[min_power_mw, max_power_mw]` so the fabricated governor input stays inside the board's
+/// plausible power window.
+pub const fn resolve_assume_power_mw(
+    min_power_mw: u32,
+    rated_power_mw: u32,
+    max_power_mw: u32,
+    requested_mw: u32,
+) -> u32 {
+    let mut default_mw = rated_power_mw.saturating_sub(20_000);
+    if default_mw < min_power_mw {
+        default_mw = min_power_mw;
+    }
+    if default_mw > max_power_mw {
+        default_mw = max_power_mw;
+    }
+    if requested_mw == 0 {
+        default_mw
+    } else if requested_mw < min_power_mw {
+        min_power_mw
+    } else if requested_mw > max_power_mw {
+        max_power_mw
+    } else {
+        requested_mw
+    }
+}
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
 pub const MAX_RATED_POWER_MW: u32 = 250_000;
@@ -145,35 +191,6 @@ pub const fn resolve_power_limit_mw(
         return Err(stored_user_limit_mw);
     }
     Ok(stored_user_limit_mw)
-}
-
-/// Resolve the `gp10x_boost3_assume_mw` workaround value against the VBIOS power envelope.
-///
-/// `0` selects the default (VBIOS rated power minus 20 W). Any other value is clamped into
-/// `[min_power_mw, max_power_mw]` so the fabricated governor input stays inside the board's
-/// plausible power window.
-pub const fn resolve_assume_power_mw(
-    min_power_mw: u32,
-    rated_power_mw: u32,
-    max_power_mw: u32,
-    requested_mw: u32,
-) -> u32 {
-    let mut default_mw = rated_power_mw.saturating_sub(20_000);
-    if default_mw < min_power_mw {
-        default_mw = min_power_mw;
-    }
-    if default_mw > max_power_mw {
-        default_mw = max_power_mw;
-    }
-    if requested_mw == 0 {
-        default_mw
-    } else if requested_mw < min_power_mw {
-        min_power_mw
-    } else if requested_mw > max_power_mw {
-        max_power_mw
-    } else {
-        requested_mw
-    }
 }
 
 /// Validation failure reason for `gp10x_thermal_target_c`.
@@ -997,6 +1014,9 @@ pub struct Boost3VbiosConfig {
     /// The Factory OC table was present but malformed and was tolerated as delta 0; the
     /// caller logs its raw words as bring-up notes `0x4c47_0286..0289`.
     pub factory_oc_malformed: bool,
+    /// Opt-in user VF offset in SM MHz (`gp10x_boost3_sm_offset_mhz`) applied on top of the
+    /// VBIOS factory OC delta; `0` leaves the ladder on the VBIOS curve.
+    pub sm_offset_mhz: u32,
     pub rel_vfe_idx: u8,
     pub min_power_mw: u32,
     pub rated_power_mw: u32,
@@ -1253,6 +1273,18 @@ pub fn vbios_table_diag(rom: &[u8]) -> Boost3VbiosDiag {
 }
 
 impl Boost3VbiosConfig {
+    /// GPC2CLK ladder delta in kHz: the VBIOS factory OC plus twice the user SM offset.
+    /// Saturates before the cast so an out-of-range `sm_offset_mhz` never wraps negative.
+    pub const fn gpc2_delta_khz(&self) -> i32 {
+        let offset_mhz = if self.sm_offset_mhz > i32::MAX as u32 {
+            i32::MAX
+        } else {
+            self.sm_offset_mhz as i32
+        };
+        self.factory_delta_khz
+            .saturating_add(offset_mhz.saturating_mul(2000))
+    }
+
     /// Parse and structurally validate all VBIOS inputs required for GP102 Boost 3.0.
     pub fn from_rom(rom: &[u8], boot0: u32, pci_id: u32) -> Result<Self, Boost3Refusal> {
         if !gp102_boost3_in_scope(boot0, pci_id) {
@@ -1262,7 +1294,8 @@ impl Boost3VbiosConfig {
         // A malformed factory-OC table is not fatal: `vbios_table_diag` logs its raw
         // header/entry words as `0x4c47_0286..0289`, and the delta falls back to 0 as on
         // a board whose VBIOS has no factory overclock.
-        let (factory_delta_khz, factory_oc_malformed) = match parse_factory_oc_delta_khz(rom, perf) {
+        let (factory_delta_khz, factory_oc_malformed) = match parse_factory_oc_delta_khz(rom, perf)
+        {
             Ok(v) => (v, false),
             Err(Boost3Refusal::FactoryOcTable) => (0, true),
             Err(e) => return Err(e),
@@ -1274,6 +1307,7 @@ impl Boost3VbiosConfig {
         Ok(Self {
             factory_delta_khz,
             factory_oc_malformed,
+            sm_offset_mhz: 0,
             rel_vfe_idx,
             min_power_mw,
             rated_power_mw,
@@ -1697,7 +1731,7 @@ impl Boost3Ladder {
         fll: &[u8],
         status: &[u8],
         rated_peak: OperatingPoint,
-        factory_delta_khz: i32,
+        gpc_delta_khz: i32,
         vrel_uv: u32,
     ) -> Result<usize, NvStatus> {
         let pstates = ClockPstates::from_rom(rom)?;
@@ -1711,7 +1745,9 @@ impl Boost3Ladder {
             .and_then(|d| d.program_range)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
 
-        let delta_mhz = u16::try_from(factory_delta_khz / 1000).unwrap_or(0);
+        // A negative delta is not a clock raise; `u16::try_from` maps it to 0 (unchanged
+        // ladder) rather than a two's-complement frequency.
+        let delta_mhz = u16::try_from(gpc_delta_khz / 1000).unwrap_or(0);
         let gpc_bounds = active.clocks[usize::from(GPC_DOMAIN)];
         let floor_gpc_mhz = gpc_bounds
             .nominal_mhz
@@ -3185,6 +3221,13 @@ mod tests {
         let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
         assert_eq!(cfg.factory_delta_khz, 152_000);
         assert!(!cfg.factory_oc_malformed);
+        assert_eq!(cfg.sm_offset_mhz, 0);
+        assert_eq!(cfg.gpc2_delta_khz(), 152_000);
+        let offset_cfg = Boost3VbiosConfig {
+            sm_offset_mhz: 75,
+            ..cfg
+        };
+        assert_eq!(offset_cfg.gpc2_delta_khz(), 152_000 + 150_000);
         assert_eq!(cfg.rel_vfe_idx, 0);
         assert_eq!(cfg.min_power_mw, 125_000);
         assert_eq!(cfg.rated_power_mw, 250_000);
@@ -3437,6 +3480,117 @@ mod tests {
     }
 
     #[test]
+    fn sm_offset_raises_ladder_top_and_is_bounded() {
+        assert_eq!(resolve_sm_offset_mhz(0), Ok(0));
+        assert_eq!(resolve_sm_offset_mhz(75), Ok(75));
+        assert_eq!(resolve_sm_offset_mhz(MAX_BOOST3_SM_OFFSET_MHZ), Ok(150));
+        assert_eq!(
+            resolve_sm_offset_mhz(MAX_BOOST3_SM_OFFSET_MHZ + 1),
+            Err(151)
+        );
+
+        let (rom, fll_group, status) = make_synthetic_ladder_fixture(0);
+        let rated = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_062_000,
+                sys_khz: 2_835_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
+        let mut base = Boost3Ladder::empty();
+        let n_base = base
+            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 1_068_750)
+            .unwrap();
+        let top_base = base.get(n_base - 1).unwrap().clocks.gpc_khz;
+        let mut offset = Boost3Ladder::empty();
+        let n_offset = offset
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                rated,
+                152_000 + 150_000,
+                1_068_750,
+            )
+            .unwrap();
+        let top_offset = offset.get(n_offset - 1).unwrap().clocks.gpc_khz;
+        assert_eq!(top_base, 3_948_000);
+        assert_eq!(top_offset, 4_100_000);
+        assert!(top_offset <= u32::from(MAX_BOOST3_GPC2_MHZ) * 1000);
+
+        // The 254 MHz factory delta this card declares plus a 150 MHz SM offset (300 MHz
+        // GPC2CLK) would top out at 3822 + 554 = 4376 MHz; the ladder clamps at
+        // MAX_BOOST3_GPC2_MHZ (4352 MHz).
+        let mut clamped = Boost3Ladder::empty();
+        let n_clamped = clamped
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                rated,
+                254_000 + 150_000 * 2,
+                1_068_750,
+            )
+            .unwrap();
+        let top_clamped = clamped.get(n_clamped - 1).unwrap().clocks.gpc_khz;
+        assert!(top_clamped <= u32::from(MAX_BOOST3_GPC2_MHZ) * 1000);
+        assert!(
+            top_clamped > 4_100_000,
+            "offset ladder must reach the clamp"
+        );
+    }
+
+    #[test]
+    fn gpc2_delta_khz_saturates_before_casting_a_large_sm_offset() {
+        let rom = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
+        for sm_offset_mhz in [u32::MAX, i32::MAX as u32 + 1, 1_073_741_824] {
+            let big = Boost3VbiosConfig {
+                sm_offset_mhz,
+                ..cfg
+            };
+            assert!(big.gpc2_delta_khz() > 0);
+        }
+        let max = Boost3VbiosConfig {
+            sm_offset_mhz: u32::MAX,
+            ..cfg
+        };
+        assert_eq!(max.gpc2_delta_khz(), i32::MAX);
+        assert_eq!(
+            Boost3VbiosConfig {
+                sm_offset_mhz: 75,
+                ..cfg
+            }
+            .gpc2_delta_khz(),
+            152_000 + 150_000
+        );
+    }
+
+    #[test]
+    fn assume_power_mw_defaults_and_clamps_into_the_power_envelope() {
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 0),
+            230_000
+        );
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 300_000),
+            300_000
+        );
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 1),
+            125_000
+        );
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 1_000_000),
+            375_000
+        );
+    }
+
+    #[test]
     fn pmgr_ina3221_serialization_and_status_parsing() {
         let cfg = Ina3221Config {
             port: 2,
@@ -3604,16 +3758,6 @@ mod tests {
         );
         assert!(!second.fail_closed);
         assert_eq!(second.target_idx, 22);
-        assert_eq!(resolve_assume_power_mw(125_000, 250_000, 375_000, 0), 230_000);
-        assert_eq!(
-            resolve_assume_power_mw(125_000, 250_000, 375_000, 300_000),
-            300_000
-        );
-        assert_eq!(resolve_assume_power_mw(125_000, 250_000, 375_000, 1), 125_000);
-        assert_eq!(
-            resolve_assume_power_mw(125_000, 250_000, 375_000, 1_000_000),
-            375_000
-        );
     }
 
     #[test]
