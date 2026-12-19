@@ -1063,8 +1063,13 @@ impl Transport {
         // acknowledgement before `ready = true` becomes visible, including if
         // `io.init_done()` subsequently returns `Err` (stock divergence SD-29).
         self.fan_cooling.on_queue_init();
+        // Same as the unusable-memory path above: a failed build-magic read
+        // is not a live transport, so stop resets instead of detaching.
+        if let Err(error) = io.init_done() {
+            self.failed = true;
+            return Err(error);
+        }
         self.ready = true;
-        io.init_done()?;
         Ok(NvStatus::OK)
     }
 
