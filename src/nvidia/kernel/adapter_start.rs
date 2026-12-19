@@ -85,12 +85,12 @@ unsafe extern "C" {
     ) -> usize;
     fn nv_rs_gp10x_boost3_max_mv() -> u32;
     fn nv_rs_gp10x_boost3_sm_offset_mhz() -> u32;
-    fn nv_rs_gp10x_boost3_sm_offset_mhz_map_copy(
+    fn nv_rs_gp10x_boost3_max_mv_map_copy(
         out: *mut u8,
         cap: usize,
         gen_out: *mut u32,
     ) -> usize;
-    fn nv_rs_gp10x_boost3_max_mv_map_copy(
+    fn nv_rs_gp10x_boost3_sm_offset_mhz_map_copy(
         out: *mut u8,
         cap: usize,
         gen_out: *mut u32,
@@ -2966,6 +2966,7 @@ fn park_legacy_runtime(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn serve_gp107_runtime(
+    lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     fb_bytes: u64,
@@ -3011,8 +3012,28 @@ fn serve_gp107_runtime(
         if events {
             crate::gp102_events::stop(pci, abandoned);
         }
+        // Restore the opt-in Pascal GDDR5X timing profile applied on open, as the legacy
+        // runtime path does before retiring. An abandoned runtime still owns the GPU and
+        // leaves the retained baseline for the next open, like the legacy path.
+        let mut restore_err: Option<i32> = None;
+        if !abandoned
+            && profile.id.is_pascal()
+            && load_retained_gddr5x_baseline(pci).is_some()
+        {
+            match lease.lock_register_io() {
+                Ok(mut g) => {
+                    if let Err(err) = restore_retained_gddr5x_baseline(pci, &mut g) {
+                        restore_err = Some(err);
+                    }
+                }
+                Err(err) => restore_err = Some(err),
+            }
+        }
         crate::rmapi_node::deactivate_runtime_checked(pci, abandoned)
             .map_err(Gp107RuntimeError::Uncertain)?;
+        if let Some(err) = restore_err {
+            return Err(Gp107RuntimeError::Clean(err));
+        }
         stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
     }
 }
@@ -3073,7 +3094,7 @@ fn try_gp107_runtime_pmu(
         graphics,
         board.as_ref(),
         |resources, golden, clock| {
-            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, clock)
+            serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, golden, clock)
         },
     );
     note_gp107_retirement(pci);
@@ -3159,9 +3180,8 @@ fn try_gp107_signed_runtime(
         return Ok(false);
     };
     // This signed runtime returns before the legacy bring-up that applies the opt-in PCIe
-    // link-speed override (#168). Apply it on the posted board before the runtime firmware
-    // takes ownership of the GPU; on Pascal, follow a config-mirror retrain that leaves the
-    // link below target with the PEX link-training command.
+    // link-speed (#168) and Pascal GDDR5X timing (#171) overrides. Apply them on the posted
+    // board before the runtime firmware takes ownership of the GPU.
     {
         let mut guard = unsafe { lease.lock_register_io()? };
         if let Some((before, target, after)) = apply_opt_in_pcie_gen_override(
@@ -3178,6 +3198,9 @@ fn try_gp107_signed_runtime(
                     (before as u32) | ((target as u32) << 4) | ((after as u32) << 8),
                 );
             }
+        }
+        if profile.id.is_pascal() {
+            apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
         }
     }
     unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
@@ -3208,7 +3231,7 @@ fn try_gp107_signed_runtime(
     };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None)
+        serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, golden, None)
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
@@ -3441,26 +3464,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
     // new tuning or ACR/FECS bring-up.
     if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
-            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(pci);
-            } else {
-                return Err(-5);
-            }
-        }
-        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
-            Gddr5xApplyOutcome::Unchanged => {}
-            Gddr5xApplyOutcome::Applied(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-            }
-            Gddr5xApplyOutcome::RollbackFailed(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-                return Err(-5);
-            }
-        }
+        apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
     }
 
     let init_res: Result<u64, i32> = (|| {
@@ -3546,11 +3550,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     lease.clear_gp100_hbm_baseline();
                 }
             }
-            if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-            }
+            let _ = restore_retained_gddr5x_baseline(pci, &mut guard);
             return Err(err);
         }
     };
@@ -3634,13 +3634,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 restore_err = Some(-5);
                             }
                         }
-                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
-                                .is_ok()
-                            {
-                                clear_retained_gddr5x_baseline(pci);
-                            } else if restore_err.is_none() {
-                                restore_err = Some(-5);
+                        if load_retained_gddr5x_baseline(pci).is_some() {
+                            if let Err(err) = restore_retained_gddr5x_baseline(pci, &mut g) {
+                                if restore_err.is_none() {
+                                    restore_err = Some(err);
+                                }
                             }
                         }
                         if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
@@ -3679,11 +3677,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         restore_err = Some(-5);
                     }
                 }
-                if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
-                        clear_retained_gddr5x_baseline(pci);
-                    } else if restore_err.is_none() {
-                        restore_err = Some(-5);
+                if load_retained_gddr5x_baseline(pci).is_some() {
+                    if let Err(err) = restore_retained_gddr5x_baseline(pci, &mut g) {
+                        if restore_err.is_none() {
+                            restore_err = Some(err);
+                        }
                     }
                 }
             }
@@ -3965,6 +3963,46 @@ fn apply_opt_in_gddr5x_timings(
         }
         Err(_) => Gddr5xApplyOutcome::Unchanged,
     }
+}
+
+/// Restores any retained GDDR5X timing baseline for `pci` through `guard` and clears the
+/// retained record only on a successful restore. Returns `Err(-5)` on a failed restore so
+/// the baseline stays retained for the next open.
+fn restore_retained_gddr5x_baseline(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    let Some(snap) = load_retained_gddr5x_baseline(pci) else {
+        return Ok(());
+    };
+    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+        clear_retained_gddr5x_baseline(pci);
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+/// Applies the opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (#171) after
+/// restoring any baseline retained from an earlier failed restore or rollback.
+/// Returns `Err(-5)` when a pending or new baseline cannot be restored.
+fn apply_opt_in_pascal_gddr5x_timings(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    restore_retained_gddr5x_baseline(pci, guard)?;
+    match apply_opt_in_gddr5x_timings(pci, guard) {
+        Gddr5xApplyOutcome::Unchanged => {}
+        Gddr5xApplyOutcome::Applied(snap) => {
+            retain_gddr5x_baseline(pci, snap);
+        }
+        Gddr5xApplyOutcome::RollbackFailed(snap) => {
+            retain_gddr5x_baseline(pci, snap);
+            let _ = restore_retained_gddr5x_baseline(pci, guard);
+            return Err(-5);
+        }
+    }
+    Ok(())
 }
 
 /// Resolves `(runtime_engines, bringup_level)` uniformly across GSP-RM, Maxwell/Pascal,
