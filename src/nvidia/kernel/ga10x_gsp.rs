@@ -523,7 +523,14 @@ fn free_retained_slot(slot: &mut RetainedLogs) {
         free(*m);
         *m = ptr::null_mut();
     }
-    *slot = EMPTY_RETAINED;
+    // Field stores: assigning `EMPTY_RETAINED` is 136 bytes and LLVM lowers that to `memset`.
+    slot.used = false;
+    slot.gpu_id = 0;
+    slot.gmc = false;
+    slot.tu = false;
+    for lost in slot.lost.iter_mut() {
+        *lost = 0;
+    }
 }
 
 /// Drops the capture retained for `gpu_id`, if any.
@@ -1510,7 +1517,9 @@ impl Ga10xGsp {
         slot.gpu_id = gpu_id;
         slot.gmc = self.gmc;
         slot.tu = self.tu_falcons();
-        slot.lost = self.log_lost;
+        for i in 0..self.log_lost.len() {
+            slot.lost[i] = self.log_lost[i];
+        }
         for i in 0..self.log_mirror.len() {
             slot.mirror[i] = self.log_mirror[i];
             self.log_mirror[i] = ptr::null_mut();
