@@ -59,6 +59,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct mutex runtime_lock;
+    struct mutex diagnostic_open;
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
@@ -71,6 +72,8 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    bool runtime_draining;
+    bool gp107;
     bool aer_recovering;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
@@ -107,6 +110,15 @@ static bool set_aer_on_runtime_lock;
 static struct nv_rs_gpu_owner *aer_hook_owner;
 
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
+{
+    mutex_unlock(&owner->diagnostic_open);
+}
+static bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return false;
+}
 
 static void mutex_lock(struct mutex *m)
 {
@@ -116,6 +128,14 @@ static void mutex_lock(struct mutex *m)
         nv_rs_gpu_owner_set_aer_recovering(aer_hook_owner, true);
     }
     m->locked = true;
+}
+
+static bool mutex_trylock(struct mutex *m)
+{
+    if (m->locked)
+        return false;
+    m->locked = true;
+    return true;
 }
 
 static void mutex_unlock(struct mutex *m)
