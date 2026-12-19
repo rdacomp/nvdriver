@@ -43,6 +43,13 @@ const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 #[cfg(not(nv_rs_edu_guest))]
 const RETAINED_GSP_CLOSE_OWNER: u64 = u64::MAX - 1;
 
+// Kernel C functions called from more than one function in this file, declared once
+// (AGENTS.md section 4). New callers use these; do not re-declare them inside a function.
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+}
+
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`,
 /// `GSP_ABI`, and `VERSION_CONFIG_GEN`.
 #[cfg(test)]
@@ -672,6 +679,13 @@ unsafe extern "C" {
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_update_pwm(gpu_id: u32, pwm: i32);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_set_fan_curve(
+        gpu_id: u32,
+        info: *const nv_rs_core::gpu::gp10x_fan::FanCurveInfo,
+    );
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     fn nv_rs_rmapi_set_laptop_tgp_status(
         gpu_id: u32,
@@ -4464,6 +4478,11 @@ unsafe fn update_live_telemetry_with_guard(
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
+        // For readings where a refused access (frozen or removed BAR0) must not pass as 0.
+        let checked_read = |off: u32| {
+            let mut v = 0;
+            (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+        };
         // Fail-safe (#141): no usable reading clears a stale temperature.
         let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
         let temp_reading =
@@ -4662,6 +4681,13 @@ unsafe fn update_live_telemetry_with_guard(
         }
         #[cfg(test)]
         let _ = invalidate_hwmon_mem_clk;
+        let fan_pwm = if let Some(inverted) = f.fan_pwm_inverted {
+            let pwm = nv_rs_core::gpu::fan_cooler::read_gm107_pwm_255(checked_read, inverted);
+            f.live_fan_pwm = pwm;
+            pwm
+        } else {
+            None
+        };
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -4700,6 +4726,7 @@ unsafe fn update_live_telemetry_with_guard(
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
+            nv_rs_hwmon_update_pwm(gpu_id, fan_pwm.map_or(-1, i32::from));
         }
     }
 }
@@ -4743,6 +4770,32 @@ unsafe fn read_p4_ce_topology(
     // All-zero is a valid empty Topology. The allocation is exclusive and outlives the read.
     let table = unsafe { scratch.pointer.cast::<Topology>().as_mut() };
     unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
+}
+
+/// Publishes or clears (`None`) the active GP102 PMU effective fan curve summary in hwmon.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_publish_fan_curve(
+    pci: *mut core::ffi::c_void,
+    info: Option<&nv_rs_core::gpu::gp10x_fan::FanCurveInfo>,
+) {
+    #[cfg(not(test))]
+    unsafe {
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                let ptr = match info {
+                    Some(summary) => summary as *const _,
+                    None => core::ptr::null(),
+                };
+                nv_rs_hwmon_set_fan_curve(gpu_id, ptr);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, info);
+    }
 }
 
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
@@ -5082,6 +5135,37 @@ pub(crate) unsafe fn activate_legacy_runtime(
             let ecc_ctl = rd(0x9a_050c);
             if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
+            }
+            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
+            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
+                // None (refused read or priv-error word) is not cached; polarity stays unknown.
+                if let Some(inverted) =
+                    nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(try_rd)
+                {
+                    facts.fan_pwm_inverted = Some(inverted);
+                }
+                #[cfg(not(test))]
+                {
+                    unsafe extern "C" {
+                        fn nv_rs_bringup_note(
+                            pci: *mut core::ffi::c_void,
+                            code: u32,
+                            value: u32,
+                        );
+                    }
+                    nv_rs_bringup_note(pci, 0x4c47_0210, rd(0x10_eb10));
+                    nv_rs_bringup_note(pci, 0x4c47_0211, rd(0x10_eb20));
+                    nv_rs_bringup_note(pci, 0x4c47_0212, rd(0x10_eb24));
+                    nv_rs_bringup_note(pci, 0x4c47_0213, rd(0x00_e720));
+                    nv_rs_bringup_note(pci, 0x4c47_0214, rd(0x00_e728));
+                    nv_rs_bringup_note(pci, 0x4c47_0217, rd(0x10_eb14));
+                    nv_rs_hwmon_set_limits(
+                        gpu_id,
+                        0,
+                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
+                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
+                    );
+                }
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
