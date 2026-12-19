@@ -210,6 +210,11 @@ const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
 /// Stock divergence SD-13 (stock decodes into the RM log).
 const LOG_MIRROR_RINGS: u64 = 128;
 const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
+/// Written into mirror slots of qwords GSP-RM overwrote before the copy. Zero is a legal LibOS2 argument, so a
+/// decoder cannot tell a zeroed gap from zero args; this value is not a metadata VA or a plausible timestamp.
+const LOG_LOST_POISON: u64 = 0x4c4f_5354_0000_0001;
+/// Matches `ga10x::MAX_GPUS`: one retained capture per GPU slot.
+const LOG_RETAIN_SLOTS: usize = 8;
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -402,7 +407,7 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 /// Copies log qwords `[from, to)` (absolute ring indices, after each ring's `put` qword) from `ring` into
-/// `mirror`, or zeroes them there when `ring` is `None`; each side wraps at its own capacity.
+/// `mirror`, or fills them with [`LOG_LOST_POISON`] when `ring` is `None`; each side wraps at its own capacity.
 fn mirror_span(mirror: &mut [u8], ring: Option<&[u8]>, mut j: u64, to: u64) {
     let mirror_cap = (mirror.len() / 8 - 1) as u64;
     let ring_cap = ring.map_or(u64::MAX, |r| (r.len() / 8 - 1) as u64);
@@ -412,7 +417,13 @@ fn mirror_span(mirror: &mut [u8], ring: Option<&[u8]>, mut j: u64, to: u64) {
         let d = &mut mirror[(8 + h * 8) as usize..(8 + (h + n) * 8) as usize];
         match ring {
             Some(r) => nv_rs_core::le::idx::copy(d, &r[(8 + g * 8) as usize..(8 + (g + n) * 8) as usize]),
-            None => nv_rs_core::le::idx::zero(d),
+            None => {
+                let mut off = 0usize;
+                while off < d.len() {
+                    let _ = fw::wr64(d, off, LOG_LOST_POISON);
+                    off += 8;
+                }
+            }
         }
         j += n;
     }
@@ -427,13 +438,130 @@ fn log_intact_from(from: u64, put: u64, put_after: u64, cap: u64) -> u64 {
     from.max(put.min(put_after.saturating_add(RECORD_MAX_QWORDS).saturating_sub(cap)))
 }
 
-/// After a ring's `[from, put)` was copied into `mirror`: zeroes the qwords from `seen` on that GSP-RM overwrote
-/// before or during the copy (those still in the mirror's window below `put`), and returns how many were lost.
+/// After a ring's `[from, put)` was copied into `mirror`: fills the qwords from `seen` on that GSP-RM overwrote
+/// before or during the copy (those still in the mirror's window below `put`) with [`LOG_LOST_POISON`], and
+/// returns how many were lost.
 fn log_commit_lost(mirror: &mut [u8], seen: u64, from: u64, put: u64, put_after: u64, ring_cap: u64) -> u64 {
     let intact = log_intact_from(from, put, put_after, ring_cap);
     let mirror_cap = (mirror.len() / 8 - 1) as u64;
     mirror_span(mirror, None, seen.max(put.saturating_sub(mirror_cap)), intact);
     intact - seen
+}
+
+fn log_ring_name(gmc: bool, tu: bool, i: usize) -> Option<&'static [u8]> {
+    if gmc {
+        LOGS_GMC.get(i).map(|l| l.0)
+    } else if tu {
+        LOGS_TU.get(i).copied()
+    } else {
+        LOGS_580.get(i).copied()
+    }
+}
+
+/// Copies one header+ring segment of the debugfs stream into `dst` at file offset `off`.
+fn copy_log_seg(seg: &[u8], pos: &mut u64, off: u64, done: &mut usize, dst: &mut [u8]) {
+    let end = *pos + seg.len() as u64;
+    let at = off + *done as u64;
+    if at >= *pos && at < end && *done < dst.len() {
+        let from = (at - *pos) as usize;
+        let n = (seg.len() - from).min(dst.len() - *done);
+        nv_rs_core::le::idx::copy(&mut dst[*done..*done + n], &seg[from..from + n]);
+        *done += n;
+    }
+    *pos = end;
+}
+
+fn emit_log_ring(
+    name: &[u8],
+    ring: &[u8],
+    lost: u64,
+    pos: &mut u64,
+    off: u64,
+    done: &mut usize,
+    dst: &mut [u8],
+) {
+    let mut hdr = [0u8; 24];
+    nv_rs_core::le::idx::copy(&mut hdr[..8], name);
+    if fw::wr64(&mut hdr, 8, ring.len() as u64).is_err() || fw::wr64(&mut hdr, 16, lost).is_err() {
+        return;
+    }
+    copy_log_seg(&hdr, pos, off, done, dst);
+    copy_log_seg(ring, pos, off, done, dst);
+}
+
+/// Host mirrors kept after GSP-RM teardown so debugfs can still read the capture. Caller holds the RM API
+/// node lock. Freed when the GPU is removed or a later boot starts a new capture.
+#[derive(Clone, Copy)]
+struct RetainedLogs {
+    used: bool,
+    gpu_id: u32,
+    gmc: bool,
+    tu: bool,
+    mirror: [*mut u8; 8],
+    lost: [u64; 8],
+}
+
+const EMPTY_RETAINED: RetainedLogs = RetainedLogs {
+    used: false,
+    gpu_id: 0,
+    gmc: false,
+    tu: false,
+    mirror: [ptr::null_mut(); 8],
+    lost: [0; 8],
+};
+
+static mut RETAINED_LOGS: [RetainedLogs; LOG_RETAIN_SLOTS] = [EMPTY_RETAINED; LOG_RETAIN_SLOTS];
+
+fn retained_logs_mut() -> &'static mut [RetainedLogs; LOG_RETAIN_SLOTS] {
+    // SAFETY: every reader and writer of `RETAINED_LOGS` holds `nv_rs_rmapi_node_lock` (debugfs read, boot,
+    // teardown, remove). Host tests are single-threaded.
+    unsafe { &mut *ptr::addr_of_mut!(RETAINED_LOGS) }
+}
+
+fn free_retained_slot(slot: &mut RetainedLogs) {
+    for m in slot.mirror.iter_mut() {
+        free(*m);
+        *m = ptr::null_mut();
+    }
+    *slot = EMPTY_RETAINED;
+}
+
+/// Drops the capture retained for `gpu_id`, if any.
+pub(crate) fn drop_retained_logs(gpu_id: u32) {
+    for slot in retained_logs_mut() {
+        if slot.used && slot.gpu_id == gpu_id {
+            free_retained_slot(slot);
+        }
+    }
+}
+
+/// Drops every retained capture (module unload after some GPUs already tore down).
+pub(crate) fn drop_all_retained_logs() {
+    for slot in retained_logs_mut() {
+        if slot.used {
+            free_retained_slot(slot);
+        }
+    }
+}
+
+/// Serves the capture retained for `gpu_id` after GSP-RM teardown. `None` when none is held.
+pub(crate) fn retained_log_read(gpu_id: u32, off: u64, dst: &mut [u8]) -> Option<usize> {
+    let slot = retained_logs_mut().iter().find(|s| s.used && s.gpu_id == gpu_id)?;
+    let mut pos = 0u64;
+    let mut done = 0usize;
+    for i in 0..slot.mirror.len() {
+        let Some(name) = log_ring_name(slot.gmc, slot.tu, i) else {
+            continue;
+        };
+        if slot.mirror[i].is_null() {
+            continue;
+        }
+        // SAFETY: the mirror is a live `LOG_MIRROR_BYTES` allocation retained until remove or the next boot;
+        // the caller holds the RM API node lock.
+        let ring = unsafe { core::slice::from_raw_parts(slot.mirror[i].cast_const(), LOG_MIRROR_BYTES) };
+        emit_log_ring(name, ring, slot.lost[i], &mut pos, off, &mut done, dst);
+    }
+    Some(done)
 }
 
 /// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
@@ -1359,19 +1487,40 @@ impl Ga10xGsp {
     }
 
     fn log_name(&self, i: usize) -> Option<&'static [u8]> {
-        if self.gmc {
-            LOGS_GMC.get(i).map(|l| l.0)
-        } else if self.tu_falcons() {
-            LOGS_TU.get(i).copied()
-        } else {
-            LOGS_580.get(i).copied()
+        log_ring_name(self.gmc, self.tu_falcons(), i)
+    }
+
+    /// Moves this GPU's host mirrors into the retained store. A previous capture of the same GPU is freed.
+    fn retain_logs(&mut self) {
+        if self.log_mirror.iter().all(|m| m.is_null()) {
+            return;
+        }
+        // SAFETY: `pci` is this GPU's live lease for the life of `Ga10xGsp`.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+        drop_retained_logs(gpu_id);
+        let slots = retained_logs_mut();
+        let Some(slot) = slots.iter_mut().find(|s| !s.used) else {
+            for m in self.log_mirror.iter_mut() {
+                free(*m);
+                *m = ptr::null_mut();
+            }
+            return;
+        };
+        slot.used = true;
+        slot.gpu_id = gpu_id;
+        slot.gmc = self.gmc;
+        slot.tu = self.tu_falcons();
+        slot.lost = self.log_lost;
+        for i in 0..self.log_mirror.len() {
+            slot.mirror[i] = self.log_mirror[i];
+            self.log_mirror[i] = ptr::null_mut();
         }
     }
 
     /// Copies the log records GSP-RM wrote since the last call into the host mirrors (`kgspDumpGspLogs`).
-    /// Records it overwrote first, before or during the copy, are counted in `log_lost` and their slots zeroed,
-    /// so a decoder stops there. A slot below the mirror's `put` does not change until the mirror laps it or
-    /// GSP-RM boots again.
+    /// Records it overwrote first, before or during the copy, are counted in `log_lost` and their slots filled
+    /// with [`LOG_LOST_POISON`], so a decoder stops there. A slot below the mirror's `put` does not change until
+    /// the mirror laps it or GSP-RM boots again.
     #[inline(never)]
     fn drain_logs(&mut self) {
         for i in 0..self.logs.len() {
@@ -1420,8 +1569,8 @@ impl Ga10xGsp {
 
     /// Reads `dst.len()` bytes at `off` of the `gsp_logs` debugfs stream: per log ring a 24-byte header (name
     /// NUL-padded to 8 bytes, then the byte size of what follows and the qwords lost before they were copied,
-    /// both LE) and the ring: the host mirror when there is one (it outlives GSP-RM), else the live ring (no
-    /// mirror: a GMC profile, or its allocation failed; SD-13). Decoding is left to the host
+    /// both LE) and the ring: the host mirror when there is one (it outlives GSP-RM teardown), else the live
+    /// ring (no mirror: a GMC profile, or its allocation failed; SD-13). Decoding is left to the host
     /// (`tools/gsp_log_decode.py`): the format strings live in `gsp_log_*.bin`, which is not shipped. Returns the
     /// bytes copied, 0 past the end.
     ///
@@ -1442,6 +1591,7 @@ impl Ga10xGsp {
             };
             let log = &self.logs[i];
             let ring: &[u8] = if !self.log_mirror[i].is_null() {
+                // SAFETY: the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
                 unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) }
             } else if log.live
                 // SAFETY: the ring is live (mapped) for the rest of this call, which holds `&mut self`.
@@ -1453,22 +1603,7 @@ impl Ga10xGsp {
             } else {
                 continue;
             };
-            let mut hdr = [0u8; 24];
-            nv_rs_core::le::idx::copy(&mut hdr[..8], name);
-            if fw::wr64(&mut hdr, 8, ring.len() as u64).is_err() || fw::wr64(&mut hdr, 16, self.log_lost[i]).is_err() {
-                continue;
-            }
-            for seg in [&hdr[..], ring] {
-                let end = pos + seg.len() as u64;
-                let at = off + done as u64;
-                if at >= pos && at < end && done < dst.len() {
-                    let from = (at - pos) as usize;
-                    let n = (seg.len() - from).min(dst.len() - done);
-                    nv_rs_core::le::idx::copy(&mut dst[done..done + n], &seg[from..from + n]);
-                    done += n;
-                }
-                pos = end;
-            }
+            emit_log_ring(name, ring, self.log_lost[i], &mut pos, off, &mut done, dst);
         }
         done
     }
@@ -2391,6 +2526,8 @@ impl Ga10xGsp {
         let args = &mut elem[..GSP_PAGE as usize];
         fw::zero(args);
         if self.gmc {
+            // SAFETY: `pci` is this GPU's live lease for the life of `Ga10xGsp`.
+            drop_retained_logs(unsafe { nv_rs_pci_gpu_id(self.pci) });
             // No host mirrors here (8 MiB per ring, 64 MiB for the eight): debugfs serves the live rings, which
             // hold only the last ring's worth and go with GSP-RM at teardown (SD-13).
             // _setupLogBufferBaremetal: a zeroed contiguous buffer whose word 1 holds its own address
@@ -2415,6 +2552,11 @@ impl Ga10xGsp {
                 break;
             }
             self.logs[i].alloc_into(&mut self.dma, fw::LIBOS_LOG_BYTES)?;
+            // a new boot replaces the capture retained from the previous GSP-RM session
+            if i == 0 {
+                // SAFETY: `pci` is this GPU's live lease for the life of `Ga10xGsp`.
+                drop_retained_logs(unsafe { nv_rs_pci_gpu_id(self.pci) });
+            }
             // a mirror that cannot be had leaves debugfs serving the live ring
             if self.log_mirror[i].is_null() {
                 self.log_mirror[i] = alloc_zeroed(LOG_MIRROR_BYTES);
@@ -5878,10 +6020,8 @@ impl Ga10xGsp {
             unsafe { nv_rs_clock_store_free(self.elem.cast()) };
             self.elem = ptr::null_mut();
         }
-        for m in self.log_mirror.iter_mut() {
-            free(*m);
-            *m = ptr::null_mut();
-        }
+        // Mirrors outlive GSP-RM: debugfs keeps serving them until the GPU is removed or the next boot.
+        self.retain_logs();
     }
 
     /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped and
@@ -8182,23 +8322,29 @@ mod log_mirror_tests {
         let mut m = std::vec![0xffu8; 8 + 40 * 8];
         mirror_span(&mut m, Some(&src), 70, 100);
         assert_eq!(log_commit_lost(&mut m, 0, 70, 100, 100, 30), 92);
-        // 70..92 may have been overwritten in flight (one record); 92..100 survive the zeroing
-        assert!((60..92).all(|i| word(&m, i) == 0));
+        // 70..92 may have been overwritten in flight (one record); 92..100 survive the poison fill
+        assert!((60..92).all(|i| word(&m, i) == super::LOG_LOST_POISON));
         assert!((92..100).all(|i| word(&m, i) == 0x1000 + i));
-        // a gap inside the mirror's window: the gap is zeroed, the copy kept
+        // a gap inside the mirror's window: the gap is poisoned, the copy kept
         let mut m = std::vec![0xffu8; 8 + 200 * 8];
         let src = ring(100, &[(150, 0x150), (199, 0x199)]);
         mirror_span(&mut m, Some(&src), 100, 200);
         assert_eq!(log_commit_lost(&mut m, 90, 100, 200, 200, 100), 32);
-        assert_eq!((word(&m, 90), word(&m, 121), word(&m, 122)), (0, 0, 0));
+        // 90 and 121 are in the lost span; 122 was copied from a never-written source slot (0).
+        assert_eq!(
+            (word(&m, 90), word(&m, 121), word(&m, 122)),
+            (super::LOG_LOST_POISON, super::LOG_LOST_POISON, 0)
+        );
         assert_eq!((word(&m, 150), word(&m, 199), word(&m, 89)), (0x150, 0x199, u64::MAX));
     }
 
     #[test]
-    fn zero_span_clears_a_gap_that_wraps() {
-        let mut m = std::vec![0xffu8; 8 + 5 * 8];
+    fn poison_span_marks_a_gap_that_wraps() {
+        let mut m = std::vec![0xfeu8; 8 + 5 * 8];
         mirror_span(&mut m, None, 3, 7); // slots 3, 4, 0, 1
-        let cleared: std::vec::Vec<u64> = (0..5).map(|i| word(&m, i)).collect();
-        assert_eq!(cleared, [0, 0, u64::MAX, 0, 0]);
+        let marked: std::vec::Vec<u64> = (0..5).map(|i| word(&m, i)).collect();
+        let p = super::LOG_LOST_POISON;
+        let untouched = u64::from_le_bytes([0xfe; 8]);
+        assert_eq!(marked, [p, p, untouched, p, p]);
     }
 }

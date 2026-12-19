@@ -5,7 +5,8 @@ The stream is what `Ga10xGsp::log_read` emits: per LibOS log ring a 24-byte head
 to 8 bytes, ring byte size LE, qwords lost LE) and the ring: `put: u64` (qwords ever written), then a
 circular `data[(size >> 3) - 1]`. The kernel serves its host mirror of each ring (128 GSP rings long,
 copied at every RPC wait and event drain), so a read holds minutes of records, not one burst; `lost`
-counts qwords GSP-RM overwrote before the driver copied them (their slots are zeroed, which ends a walk). A record is `args..., metadata VA, timestamp` (liblogdecode.c, libos_log.h).
+counts qwords GSP-RM overwrote before the driver copied them (their slots hold LOG_LOST_POISON, which
+ends a walk). A record is `args..., metadata VA, timestamp` (liblogdecode.c, libos_log.h).
 
 Two record formats exist. LibOS3 GSP-RM packs [63:56] task id and [55:48] record qwords into the metadata
 word (`LIBOS_LOG_METADATA_TOTAL_ARGS`, the walk of `gsp_boot::LibosLogCursor::drain`). LibOS2 (580 GSP-RM on
@@ -30,13 +31,27 @@ import struct
 import sys
 
 
+# Mirror slots of qwords GSP-RM overwrote before the copy (`LOG_LOST_POISON` in ga10x_gsp.rs). Zero is a
+# legal LibOS2 argument, so lost slots cannot be zero if a split is to keep zero-valued arguments.
+LOG_LOST_POISON = 0x4C4F_5354_0000_0001
+
+
+class TruncatedRing(ValueError):
+    """The capture ends before a ring's declared payload."""
+
+
 def rings(data):
     off = 0
     while off + 24 <= len(data):
         name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
         size, lost = struct.unpack_from("<QQ", data, off + 8)
-        yield name, data[off + 24:off + 24 + size], lost
-        off += 24 + size
+        body = off + 24
+        if body + size > len(data):
+            raise TruncatedRing(f"{name}: declared {size} bytes, {len(data) - body} present")
+        yield name, data[body:body + size], lost
+        off = body + size
+    if off != len(data):
+        raise TruncatedRing(f"trailing {len(data) - off} bytes are not a complete ring")
 
 
 # The stripped logging metadata sits above every section the GSP-RM image keeps (.fwimage ELF ends near
@@ -62,26 +77,44 @@ def records(ring, lost=0):
     packed = 2 <= (q(put - 2) >> 48) & 0xFF <= 22
     out = []
     cur = put
-    while cur >= floor + 2:
-        ts, meta = q(cur - 1), q(cur - 2)
-        if packed:
-            n = (meta >> 48) & 0xFF
-            # a timestamp newer than the record after it: slots refilled since `put` was read
-            if not 2 <= n <= 22 or cur < floor + n or out and ts > out[-1][0]:
-                break
-            task, site = meta >> 56, meta & 0xFFFF_FFFF_FFFF
-        else:
-            if not META_LO <= meta < META_HI:
-                break
-            n = _unpacked_len(q, cur, floor, ts, start)
-            if n is None:
-                break
-            task, site = 0, meta
-        base = cur - n
-        out.append((ts, task, site, [q(base + i) for i in range(n - 2)]))
-        cur = base
+    while True:
+        while cur >= floor + 2:
+            ts, meta = q(cur - 1), q(cur - 2)
+            if packed:
+                n = (meta >> 48) & 0xFF
+                # a timestamp newer than the record after it: slots refilled since `put` was read
+                if not 2 <= n <= 22 or cur < floor + n or out and ts > out[-1][0]:
+                    break
+                task, site = meta >> 56, meta & 0xFFFF_FFFF_FFFF
+            else:
+                if not META_LO <= meta < META_HI:
+                    break
+                n = _unpacked_len(q, cur, floor, ts, start)
+                if n is None:
+                    break
+                task, site = 0, meta
+            base = cur - n
+            out.append((ts, task, site, [q(base + i) for i in range(n - 2)]))
+            cur = base
+        lo = _poison_floor(q, cur, floor)
+        if lo is None:
+            break
+        cur = lo
     out.reverse()
     return out if packed else _vote(out)
+
+
+def _poison_floor(q, end, stop):
+    """Absolute index of the oldest qword in the nearest poison run below `end` (not below `stop`), or None.
+    The walk resumes with `put` at that index, so records below the gap are still decoded."""
+    i = end - 1
+    while i >= stop:
+        if q(i) == LOG_LOST_POISON:
+            while i > stop and q(i - 1) == LOG_LOST_POISON:
+                i -= 1
+            return i
+        i -= 1
+    return None
 
 
 def _unpacked_len(q, cur, floor, ts, start=None):
@@ -97,6 +130,11 @@ def _unpacked_len(q, cur, floor, ts, start=None):
                 continue  # no room for a pair, but the known start is further down
             return None
         pts, pmeta = q(end - 1), q(end - 2)
+        # a newer predecessor: oldest slots were refilled during the capture
+        if META_LO <= pmeta < META_HI and pts > ts:
+            return None
+        if pmeta == LOG_LOST_POISON or pts == LOG_LOST_POISON:
+            return None
         if META_LO <= pmeta < META_HI and 0 < pts <= ts:
             return nargs + 2
     return None
@@ -182,7 +220,12 @@ def main():
     guess = site_guesses(SITES_DB, firmware_version(a.fw)) if a.fw else {}
     show = lambda x: f'"{text(x)}"' if text(x) else f"0x{x:x}"
     data = open(a.stream, "rb").read()
-    for name, ring, lost in rings(data):
+    try:
+        ring_list = list(rings(data))
+    except TruncatedRing as e:
+        print(f"gsp_log_decode: incomplete capture: {e}", file=sys.stderr)
+        return 1
+    for name, ring, lost in ring_list:
         if a.ring and name != a.ring:
             continue
         recs = records(ring, lost)

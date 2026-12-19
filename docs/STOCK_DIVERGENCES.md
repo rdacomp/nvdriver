@@ -628,7 +628,8 @@ a new entry starts at SD-26.
 ### SD-13: GSP logs go to a host mirror, not to the kernel log
 - **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
 - **nvdriver:** copies the raw rings at the same points into a fixed 128-ring host mirror, read out by tools; nothing
-  at frame rate reaches dmesg.
+  at frame rate reaches dmesg. The mirrors stay readable through debugfs after GSP-RM teardown until the GPU is
+  removed or GSP-RM boots again.
 - **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_decode.py`,
   `tools/gsp_log_sites.tsv`).
 - **Not mirrored:** a GMC profile (`LOGS_GMC`, eight rings, would cost 64 MiB of mirrors per GPU) and a ring

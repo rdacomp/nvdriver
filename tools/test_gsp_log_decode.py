@@ -42,5 +42,36 @@ class LibOS3Walk(unittest.TestCase):
         self.assertEqual([r[0] for r in g.records(bytes(data))], [20, 30, 40])
 
 
+class StreamLayout(unittest.TestCase):
+    def test_truncated_ring_is_rejected(self):
+        payload = ring(8, [v for ts in (10, 20, 30, 40, 50) for v in (SITE, ts)])
+        hdr = b"LOGRM\0\0\0" + struct.pack("<QQ", len(payload), 0)
+        truncated = hdr + payload[: 8 + 6 * 8]  # put plus six of eight slots
+        with self.assertRaises(g.TruncatedRing):
+            list(g.rings(truncated))
+        recs = g.records(ring(16, [SITE, 10, SITE, 20]))
+        self.assertEqual([r[0] for r in recs], [10, 20])
+
+
+class LibOS2CaptureRaces(unittest.TestCase):
+    def test_refilled_oldest_slots_are_an_overwritten_boundary(self):
+        qwords = [v for ts in (10, 20, 30, 40) for v in (SITE, ts)]
+        data = bytearray(ring(8, qwords))
+        struct.pack_into("<QQ", data, 8, SITE, 50)
+        # LibOS2 needs the previous pair; the refilled SITE/50 is newer than timestamp 20, so that record
+        # is dropped with the overwritten edge. 30 and 40 still decode.
+        self.assertEqual([r[0] for r in g.records(bytes(data))], [30, 40])
+
+    def test_poison_gap_is_not_read_as_zero_arguments(self):
+        poison = g.LOG_LOST_POISON
+        recs = g.records(ring(16, [SITE, 5, SITE, 10, poison, poison, SITE, 30]), lost=2)
+        self.assertEqual([(r[0], r[3]) for r in recs], [(10, [])])
+        self.assertFalse(any(r[0] == 30 for r in recs))
+
+    def test_legitimate_zero_arguments_survive(self):
+        recs = g.records(ring(16, [SITE, 10, 0, 0, SITE, 30]))
+        self.assertEqual([(r[0], r[3]) for r in recs], [(10, []), (30, [0, 0])])
+
+
 if __name__ == "__main__":
     unittest.main()

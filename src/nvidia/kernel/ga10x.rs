@@ -6172,16 +6172,23 @@ pub(crate) fn hwmon_poll(
 }
 
 /// Copies part of GPU `gpu_id`'s GSP log stream ([`Ga10xGsp::log_read`]) into `dst[..len]`.
+/// After GSP-RM teardown the live GPU is unpublished; the host mirrors retained from that session are served
+/// until the GPU is removed or GSP-RM boots again.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize) -> isize {
     if dst.is_null() {
         return EINVAL as isize;
     }
-    let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) else {
-        return -19; // -ENODEV
-    };
+    // SAFETY: `dst` is non-null and the caller (`gsp_log_adapter.c`) allocated `len` writable bytes.
     let dst = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-    unsafe { (*g.gsp).log_read(off, dst) as isize }
+    if let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) {
+        // SAFETY: `g.gsp` is this published GPU's live `Ga10xGsp`; the caller holds the RM API node lock.
+        return unsafe { (*g.gsp).log_read(off, dst) as isize };
+    }
+    match ga10x_gsp::retained_log_read(gpu_id, off, dst) {
+        Some(n) => n as isize,
+        None => -19, // -ENODEV
+    }
 }
 
 #[inline(never)]
@@ -6949,6 +6956,9 @@ fn end_with_restore(
             result = Err(EIO);
         }
     }
+    if removing {
+        ga10x_gsp::drop_retained_logs(gpu_id);
+    }
     result
 }
 
@@ -7043,6 +7053,8 @@ pub(crate) fn end_all() {
             let _ = end(s.gpu_id.load(Ordering::Relaxed), true);
         }
     }
+    // Suspend leaves the GPU unpublished with its capture retained; unload must still free it.
+    ga10x_gsp::drop_all_retained_logs();
 }
 
 pub(crate) fn status_to_errno(st: u32) -> i32 {
