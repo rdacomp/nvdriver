@@ -2088,12 +2088,16 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
 /// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+/// On Pascal (`pex_fallback`), a config-mirror retrain that leaves the link below `target` is
+/// followed by the PEX link-training command (`_nv017105`), which is what actually switches the
+/// GP102 PHY: the config-mirror retrain alone leaves this board at its boot Gen1.
 #[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    delay_us: impl FnMut(u32),
+    pex_fallback: bool,
+    mut delay_us: impl FnMut(u32),
 ) -> Option<(
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
@@ -2101,15 +2105,23 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 )> {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
-        req_gen,
-        device_max,
-        upstream_raw,
-        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
-        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
-        io,
-        delay_us,
-    )
+    let (before, target, after) =
+        nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+            req_gen,
+            device_max,
+            upstream_raw,
+            || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+            |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+            io,
+            &mut delay_us,
+        )?;
+    if !pex_fallback || after >= target {
+        return Some((before, target, after));
+    }
+    let observed = nv_rs_core::gpu::pcie_bif::PcieBifState::new(device_max)
+        .force_link_speed_with_pex(io, target, &mut delay_us)
+        .unwrap_or(after);
+    Some((before, target, observed))
 }
 
 #[inline(never)]
@@ -2136,6 +2148,7 @@ fn run_first_open_stages(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                false,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
         }
@@ -2189,6 +2202,8 @@ const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
+/// `before | target << 4 | after << 8` of the opt-in PCIe generation override.
+const NOTE_PCIE_GEN_OVERRIDE: u32 = 0x4c47_028c;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -3143,6 +3158,28 @@ fn try_gp107_signed_runtime(
     let Some(shadow) = nv_rs_core::mmu::vram::gp107_signed_shadow(fb_bytes, runtime_floor)? else {
         return Ok(false);
     };
+    // This signed runtime returns before the legacy bring-up that applies the opt-in PCIe
+    // link-speed override (#168). Apply it on the posted board before the runtime firmware
+    // takes ownership of the GPU; on Pascal, follow a config-mirror retrain that leaves the
+    // link below target with the PEX link-training command.
+    {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        if let Some((before, target, after)) = apply_opt_in_pcie_gen_override(
+            pci,
+            &mut guard,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            profile.id.is_pascal(),
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        ) {
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_PCIE_GEN_OVERRIDE,
+                    (before as u32) | ((target as u32) << 4) | ((after as u32) << 8),
+                );
+            }
+        }
+    }
     unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
     let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
@@ -3365,6 +3402,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        profile.id.is_pascal(),
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
@@ -4627,5 +4665,94 @@ mod pm_verify_tests {
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod pcie_gen_override_tests {
+    use super::apply_opt_in_pcie_gen_override;
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::gpu::pcie_bif::{
+        NV_XVE_LINK_CONTROL_STATUS, NV_XVE_LINK_CONTROL_STATUS_2, NV_XVE_LINK_SPEED_CONTROL,
+        NV_XVE_PEX_LINK_CONTROL, PcieSpeed,
+    };
+    use nv_rs_core::gpu::registers::RegisterIo;
+
+    /// Config-mirror retrain leaves the link at Gen1; only the PEX link-training command
+    /// switches it, as on the GP102 board.
+    struct MockRetrainPex {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+    }
+
+    impl RegisterIo for MockRetrainPex {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control,
+                NV_XVE_PEX_LINK_CONTROL => self.pex,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex = value;
+                    if value & 15 == 1 {
+                        let generation = 3 - ((value >> 18) & 0x3);
+                        self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
+                        self.pex = value & !31;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn mock() -> MockRetrainPex {
+        MockRetrainPex {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0x8008_5800,
+        }
+    }
+
+    #[test]
+    fn pex_fallback_trains_the_link_when_the_config_mirror_retrain_does_not() {
+        let mut with_pex = mock();
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut with_pex,
+            PcieSpeed::Gen3,
+            true,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(with_pex.link_control, 0x0064_0003, "hold bit restored");
+
+        let mut without_pex = mock();
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut without_pex,
+            PcieSpeed::Gen3,
+            false,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen1)),
+            "non-Pascal paths keep the config-mirror result"
+        );
     }
 }

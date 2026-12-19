@@ -13,6 +13,21 @@ pub const NV_XVE_LINK_CONTROL_STATUS: u32 = 0x0008_8088;
 pub const NV_XVE_LINK_CONTROL_STATUS_2: u32 = 0x0008_80a8;
 /// `NV_XVE_PRIV_XV_0` (ASPM CYAs / L0s & L1 hardware disables).
 pub const NV_XVE_PRIV_XV_0: u32 = 0x0008_8150;
+/// PEX link-training command register (BAR0 `0x0008c040`) programmed by stock's
+/// link-speed change (`_nv017105`).
+pub const NV_XVE_PEX_LINK_CONTROL: u32 = 0x0008_c040;
+/// XVE link-speed control word (BAR0 `0x0008b8c0`) whose bit 2 is held while the
+/// link-speed change runs and restored afterwards.
+pub const NV_XVE_LINK_SPEED_CONTROL: u32 = 0x0008_b8c0;
+
+/// PEX command bits `19:18`: generation target (`3 - generation`, so Gen3 = 0).
+const PEX_SPEED_SHIFT: u32 = 18;
+const PEX_SPEED_MASK: u32 = 0x3 << PEX_SPEED_SHIFT;
+/// PEX command bits `22:20`: lane-width selector.
+const PEX_WIDTH_SHIFT: u32 = 20;
+const PEX_WIDTH_MASK: u32 = 0x7 << PEX_WIDTH_SHIFT;
+/// Low five bits of the command are the trigger/status field; zero means idle.
+const PEX_COMMAND_MASK: u32 = 31;
 
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
 pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
@@ -197,6 +212,95 @@ impl PcieBifState {
         };
         let speed = PcieSpeed::from_raw(raw_speed).unwrap_or(PcieSpeed::Gen1);
         Ok(PcieLinkStatus { speed, width, aspm })
+    }
+
+    /// Forces the link to `target` through the PEX link-training command register
+    /// (`NV_XVE_PEX_LINK_CONTROL`), the register protocol of stock `_nv017105`. The GV100
+    /// load path (`gpu::gv100_link`) drives the same protocol through its load timers and
+    /// BIF policy callbacks; this compact helper serves the opt-in link override outside
+    /// that load context.
+    ///
+    /// Returns the speed observed after the attempt: a link that never reaches `target`
+    /// is reported as the lower speed, not as an error. The XVE link-speed control word
+    /// (`NV_XVE_LINK_SPEED_CONTROL` bit 2) is held for the attempt and restored on both
+    /// success and every error path.
+    ///
+    /// Deliberately omitted from the full `_nv017105` sequence: the
+    /// `NV_XVE_PRIV_XV_0` bits 7/8 force-and-restore (the controls are already set on
+    /// this board and the helper has no BIF policy callbacks to restore them) and the
+    /// `0x137450 = 3` write when `gpu_4de5` is absent.
+    pub fn force_link_speed_with_pex(
+        &self,
+        io: &mut impl RegisterIo,
+        target: PcieSpeed,
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<PcieSpeed, NvStatus> {
+        if !matches!(target, PcieSpeed::Gen1 | PcieSpeed::Gen2 | PcieSpeed::Gen3) {
+            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+        }
+        let saved = io.read32(NV_XVE_LINK_SPEED_CONTROL)?;
+        io.write32(NV_XVE_LINK_SPEED_CONTROL, saved | 4)?;
+        let result = (|| -> Result<PcieSpeed, NvStatus> {
+            let mut initial = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+            for _ in 0..200 {
+                if initial & PEX_COMMAND_MASK == 0 {
+                    break;
+                }
+                delay_us(500);
+                initial = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+            }
+            let lanes = (io.read32(NV_XVE_LINK_CONTROL_STATUS)? >> 20) & 0x3f;
+            let width = match lanes {
+                1 => 7,
+                2 => 6,
+                4 => 5,
+                8 => 4,
+                _ => 0,
+            };
+            let speed = (3 - target as u32) << PEX_SPEED_SHIFT;
+            let command = (initial & !(PEX_SPEED_MASK | PEX_WIDTH_MASK))
+                | (speed & PEX_SPEED_MASK)
+                | ((width << PEX_WIDTH_SHIFT) & PEX_WIDTH_MASK);
+            for _ in 0..200 {
+                io.write32(NV_XVE_PEX_LINK_CONTROL, command)?;
+                if io.read32(NV_XVE_PEX_LINK_CONTROL)? == command {
+                    break;
+                }
+                delay_us(500);
+            }
+            // Stock clears bits[3:0] only before setting the trigger bit (gv100_link.rs).
+            let trigger = (command & !15) | 1;
+            let mut observed = self.read_link_status(io)?.speed;
+            for _ in 0..11 {
+                io.write32(NV_XVE_PEX_LINK_CONTROL, trigger)?;
+                for _ in 0..200 {
+                    let value = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+                    if value != u32::MAX && value & PEX_COMMAND_MASK == 0 {
+                        break;
+                    }
+                    delay_us(500);
+                }
+                observed = self.read_link_status(io)?.speed;
+                if observed == target {
+                    break;
+                }
+            }
+            if observed != target {
+                let value = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+                let speed = match observed {
+                    PcieSpeed::Gen2 => 1,
+                    PcieSpeed::Gen3 => 0,
+                    _ => 2,
+                } << PEX_SPEED_SHIFT;
+                io.write32(NV_XVE_PEX_LINK_CONTROL, (value & !PEX_SPEED_MASK) | speed)?;
+            }
+            Ok(observed)
+        })();
+        let restore = io.write32(NV_XVE_LINK_SPEED_CONTROL, saved);
+        match result {
+            Ok(observed) => restore.map(|()| observed),
+            Err(err) => Err(err),
+        }
     }
 
     /// Programs target PCIe generation in `NV_XVE_LINK_CONTROL_STATUS_2` and triggers link retrain.
@@ -783,5 +887,188 @@ mod tests {
         assert_eq!(err, Err((NvStatus(0x20), Some(PcieSpeed::Gen3))));
         assert_eq!(rf.lcs2_writes, 2);
         assert_eq!(rf.retrain_strobes, 1);
+    }
+
+    struct MockPexRegs {
+        lcs: u32,
+        link_control: u32,
+        pex: u32,
+        trigger_writes: u32,
+        trigger_value: u32,
+        /// PEX reads that report the command register still busy before it goes idle.
+        busy_reads: u32,
+        /// Whether a trigger trains the link to the commanded generation.
+        train_speed: bool,
+    }
+
+    impl MockPexRegs {
+        fn new(lcs: u32, link_control: u32) -> Self {
+            Self {
+                lcs,
+                link_control,
+                pex: 0x8008_5800,
+                trigger_writes: 0,
+                trigger_value: 0,
+                busy_reads: 0,
+                train_speed: true,
+            }
+        }
+    }
+
+    impl RegisterIo for MockPexRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                NV_XVE_PEX_LINK_CONTROL => {
+                    if self.busy_reads > 0 {
+                        self.busy_reads -= 1;
+                        Ok(self.pex | 1)
+                    } else {
+                        Ok(self.pex)
+                    }
+                }
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex = value;
+                    if value & 15 == 1 {
+                        self.trigger_writes += 1;
+                        self.trigger_value = value;
+                        if self.train_speed {
+                            // Model the PHY completing training at the commanded generation.
+                            let generation = 3 - ((value >> PEX_SPEED_SHIFT) & 0x3);
+                            self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
+                        }
+                        self.pex = value & !PEX_COMMAND_MASK;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct FaultPexRegs {
+        inner: MockPexRegs,
+        fail_at: usize,
+        calls: usize,
+    }
+
+    impl FaultPexRegs {
+        fn check(&mut self) -> Result<(), NvStatus> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                Err(NvStatus(0x56))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RegisterIo for FaultPexRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.check()?;
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.check()?;
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn pex_training_programs_generation_and_width_and_restores_control() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| {}),
+            Ok(PcieSpeed::Gen3)
+        );
+        assert_eq!(regs.link_control, 0x0064_0003, "bit 2 restored");
+        assert_eq!(regs.trigger_writes, 1);
+        assert_eq!(regs.trigger_value, 0x8000_5801);
+        assert_eq!((regs.lcs >> 16) & 0xf, 3);
+
+        let mut x8 = MockPexRegs::new((8 << 20) | (1 << 16), 0x0064_0003);
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut x8, PcieSpeed::Gen2, |_| {}),
+            Ok(PcieSpeed::Gen2)
+        );
+        // Gen2 sets command bits 19:18 to 1; an x8 link sets the width field bits
+        // 22:20 to 4 (0x400000).
+        assert_eq!(x8.trigger_value, 0x8044_5801);
+    }
+
+    #[test]
+    fn pex_training_rejects_gen4_and_gen5_targets() {
+        let bif = PcieBifState::new(PcieSpeed::Gen5);
+        let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
+        for target in [PcieSpeed::Gen4, PcieSpeed::Gen5] {
+            assert_eq!(
+                bif.force_link_speed_with_pex(&mut regs, target, |_| {}),
+                Err(NvStatus(0x1f))
+            );
+        }
+        assert_eq!(regs.link_control, 0x0064_0003);
+        assert_eq!(regs.trigger_writes, 0);
+    }
+
+    #[test]
+    fn pex_training_restores_link_control_after_register_errors() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // Hold write is operation 2; the restore write is the last operation.
+        for fail_at in 3..=9 {
+            let mut regs = FaultPexRegs {
+                inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
+                fail_at,
+                calls: 0,
+            };
+            assert_eq!(
+                bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| {}),
+                Err(NvStatus(0x56)),
+                "failure at operation {fail_at}"
+            );
+            assert_eq!(
+                regs.inner.link_control, 0x0064_0003,
+                "link-speed control restored after failure at operation {fail_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn pex_training_reports_lower_observed_speed_and_restores_its_encoding() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // The PHY never leaves Gen1: all 11 retries run and the PEX command is rolled
+        // back to the observed generation (Gen1 = 2 << PEX_SPEED_SHIFT).
+        let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
+        regs.train_speed = false;
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| {}),
+            Ok(PcieSpeed::Gen1)
+        );
+        assert_eq!(regs.trigger_writes, 11);
+        assert_eq!(regs.pex & PEX_SPEED_MASK, 2 << PEX_SPEED_SHIFT);
+        assert_eq!(regs.link_control, 0x0064_0003);
+    }
+
+    #[test]
+    fn pex_training_waits_for_a_busy_command_register_before_programming() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
+        regs.busy_reads = 3;
+        let mut delays = 0u32;
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| delays += 1),
+            Ok(PcieSpeed::Gen3)
+        );
+        assert!(delays >= 3, "busy reads must delay between polls");
+        assert_eq!(regs.trigger_writes, 1);
+        assert_eq!(regs.trigger_value, 0x8000_5801);
     }
 }
