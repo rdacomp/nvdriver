@@ -2846,6 +2846,8 @@ pub struct GpuFacts {
     /// Non-zero activation generation binding this GPU's RM fan fields to its active runtime
     /// publication slot (`0` when stopped/retired so stale samples are never applied).
     pub live_fan_gen: u32,
+    pub live_fan_pwm: Option<u8>,
+    pub fan_pwm_inverted: Option<bool>,
     /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
@@ -3181,6 +3183,8 @@ impl GpuFacts {
             live_fan_cooler_identity: None,
             live_fan_pmu_status: None,
             live_fan_gen: 0,
+            live_fan_pwm: None,
+            fan_pwm_inverted: None,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
