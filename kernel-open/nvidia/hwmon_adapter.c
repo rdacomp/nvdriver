@@ -1809,6 +1809,43 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
+/* One live channel of a direct publication: a value that is valid is
+ * stamped fresh, and a set or a clear both count as a publication, so a
+ * poll in flight cannot overwrite either with its older sample. Caller
+ * holds sample_lock. */
+static void nv_rs_hwmon_publish_live(struct nv_rs_hwmon_slot *slot, u32 *mask,
+                                     enum nv_rs_hwmon_live_channel c, bool valid)
+{
+    *mask &= ~nv_rs_hwmon_live_bits[c];
+    if (valid) {
+        *mask |= nv_rs_hwmon_live_bits[c];
+        slot->live_stamps[c] = jiffies;
+    }
+    slot->pub_seq[c]++;
+}
+
+void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+    u32 mask;
+
+    if (!slot)
+        return;
+    slot->mirror_seq++;
+    mask = (u32)atomic_read(&slot->valid_mask);
+    atomic64_set(&slot->power_uw, (s64)power_mw * 1000LL);
+    atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
+    nv_rs_hwmon_publish_live(slot, &mask, NV_RS_HWMON_LIVE_POWER, power_mw > 0);
+    nv_rs_hwmon_publish_live(slot, &mask, NV_RS_HWMON_LIVE_VOLT, volt_uv >= 1000u);
+    if (gpc_mhz != U32_MAX) {
+        atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
+        nv_rs_hwmon_publish_live(slot, &mask, NV_RS_HWMON_LIVE_GPC_CLK, gpc_mhz > 0);
+    }
+    atomic_set(&slot->valid_mask, (int)mask);
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
     unsigned long flags;
@@ -1940,6 +1977,11 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
 void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
 {
     (void)gpu_id; (void)pwm;
+}
+
+void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz)
+{
+    (void)gpu_id; (void)power_mw; (void)volt_uv; (void)gpc_mhz;
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
