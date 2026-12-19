@@ -141,6 +141,8 @@ u32 nv_rs_gp10x_thermal_target_c(void);
 size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_gp10x_boost3(void);
 u32 nv_rs_gp10x_boost3_assume_mw(void);
+u32 nv_rs_gp10x_boost3_sm_offset_mhz(void);
+size_t nv_rs_gp10x_boost3_sm_offset_mhz_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_gp10x_boost3_max_mv(void);
 size_t nv_rs_gp10x_boost3_max_mv_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_gp10x_boost3_inject_fault(void);
@@ -155,6 +157,8 @@ void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_nam
 void nv_rs_gp10x_thermal_target_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_c,
                                             u32 min_c, u32 vbios_c);
 void nv_rs_gp10x_thermal_target_applied_log(struct nv_rs_pci *pci, u32 eff_c, u32 vbios_c);
+void nv_rs_gp10x_boost3_sm_offset_invalid_log(struct nv_rs_pci *pci, bool from_map,
+                                              u32 bad_mhz, u32 max_mhz);
 void nv_rs_gp10x_boost3_max_mv_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_mv,
                                            u32 min_mv, u32 max_mv);
 void nv_rs_gp10x_boost3_max_mv_applied_log(struct nv_rs_pci *pci, u32 cap_mv, u32 top_gpc_mhz,
@@ -240,7 +244,6 @@ size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_ga100_hbm_ndiv(void);
 size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
-u32 nv_rs_force_pcie_gen(void);
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
 u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);

@@ -136,8 +136,15 @@ unsafe extern "C" {
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_gp10x_boost3() -> u32;
     fn nv_rs_gp10x_boost3_assume_mw() -> u32;
+    fn nv_rs_gp10x_boost3_sm_offset_mhz() -> u32;
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
     fn nv_rs_gp10x_boost3_consume_inject_fault(observed: u32) -> bool;
+    fn nv_rs_gp10x_boost3_sm_offset_invalid_log(
+        pci: *mut c_void,
+        from_map: bool,
+        bad_mhz: u32,
+        max_mhz: u32,
+    );
     fn nv_rs_gp10x_boost3_power_invalid_log(
         pci: *mut c_void,
         bad_mw: u32,
@@ -2110,6 +2117,36 @@ impl Session {
             io.note(0x4c47_0288, diag.factory_oc_entry0_lo);
             io.note(0x4c47_0289, diag.factory_oc_entry0_hi);
         }
+        let pci = io.aperture.guard.pci_token();
+        let mut sm_offset_map_warn_gen = 0u32;
+        let (offset_raw, from_map) =
+            crate::adapter_start::effective_gp10x_boost3_sm_offset_mhz_raw(
+                pci,
+                &mut sm_offset_map_warn_gen,
+            )
+            .unwrap_or((0, false));
+        let sm_offset_mhz = match gp10x_boost3::resolve_sm_offset_mhz(offset_raw) {
+            Ok(mhz) => mhz,
+            Err(bad_mhz) => {
+                unsafe {
+                    nv_rs_gp10x_boost3_sm_offset_invalid_log(
+                        pci,
+                        from_map,
+                        bad_mhz,
+                        gp10x_boost3::MAX_BOOST3_SM_OFFSET_MHZ,
+                    );
+                }
+                0
+            }
+        };
+        let cfg = gp10x_boost3::Boost3VbiosConfig {
+            sm_offset_mhz,
+            ..cfg
+        };
+        if offset_raw != 0 {
+            io.note(0x4c47_028a, offset_raw);
+            io.note(0x4c47_028b, cfg.gpc2_delta_khz() as u32);
+        }
         let power = if mode == gp10x_boost3::Boost3Mode::AssumePower {
             // Workaround (`gp10x_boost3=2`): no PMGR ownership and no INA3221 sample at all.
             // The governor sees a constant assumed board power, so nothing protects the board
@@ -2216,7 +2253,7 @@ impl Session {
             tables.fll,
             status.bytes(),
             rated_peak,
-            cfg.factory_delta_khz,
+            cfg.gpc2_delta_khz(),
             vrel_uv,
         ) {
             Ok(n) if n > ladder.rated_idx() + 1 => n,
@@ -3146,9 +3183,8 @@ impl ClockHardware {
                                 path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
                             );
                         }
-                        publish_boost3_live(
+                        crate::rmapi_node::gp10x_publish_power_volt(
                             pci,
-                            b3.assume_power_mw != 0,
                             Some(self.baseline.rail.target_uv),
                             mw,
                             eff_cap_mw,
@@ -3514,7 +3550,7 @@ impl ClockHardware {
             peak_gpc_khz,
             |uv| vid.expected_duty(uv).is_ok(),
         );
-        let delta = b3.cfg.factory_delta_khz;
+        let delta = b3.cfg.gpc2_delta_khz();
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         ladder.populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)?;
         b3.rated_point = rated_point;

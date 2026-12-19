@@ -84,6 +84,12 @@ unsafe extern "C" {
         gen_out: *mut u32,
     ) -> usize;
     fn nv_rs_gp10x_boost3_max_mv() -> u32;
+    fn nv_rs_gp10x_boost3_sm_offset_mhz() -> u32;
+    fn nv_rs_gp10x_boost3_sm_offset_mhz_map_copy(
+        out: *mut u8,
+        cap: usize,
+        gen_out: *mut u32,
+    ) -> usize;
     fn nv_rs_gp10x_boost3_max_mv_map_copy(
         out: *mut u8,
         cap: usize,
@@ -286,6 +292,20 @@ pub(crate) fn effective_gp10x_boost3_max_mv_raw(
         unsafe { nv_rs_gp10x_boost3_max_mv() },
         nv_rs_gp10x_boost3_max_mv_map_copy,
         b"gp10x_boost3_max_mv_map\0",
+        last_warned_map_gen,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_boost3_sm_offset_mhz_raw(
+    pci: *mut core::ffi::c_void,
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    resolve_gp10x_bdf_u32_strict(
+        pci,
+        unsafe { nv_rs_gp10x_boost3_sm_offset_mhz() },
+        nv_rs_gp10x_boost3_sm_offset_mhz_map_copy,
+        b"gp10x_boost3_sm_offset_mhz_map\0",
         last_warned_map_gen,
     )
 }
