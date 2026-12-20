@@ -33,6 +33,46 @@ fn words(slice: &[u8], count: usize) -> impl Iterator<Item = u32> + '_ {
 }
 
 #[test]
+fn direct_remove_stops_the_signed_runtime_before_rmapi_teardown() {
+    let owner = include_str!("../../../../kernel-open/nvidia/gpu_owner.c");
+    let start = owner
+        .find("void nv_rs_gpu_owner_begin_remove(")
+        .expect("begin_remove");
+    let body = &owner[start..];
+    let end = body
+        .find("\nbool nv_rs_gpu_owner_quiesce_retained_dma(")
+        .expect("quiesce_retained_dma");
+    let body = &body[..end];
+    let stop = body
+        .find("nv_rs_gpu_owner_runtime_stop_for_remove(owner)")
+        .expect("direct remove must stop the runtime worker");
+    let drain = body
+        .find("smp_store_release(&owner->runtime_draining, true)")
+        .expect("runtime_draining");
+    let unregister = body
+        .find("misc_deregister(&owner->open_device)")
+        .expect("open device must be withdrawn before teardown");
+    assert!(
+        drain < stop && unregister < stop,
+        "the worker must stop after new opens are blocked and joined"
+    );
+
+    let pci = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+    let remove = pci.find("static void nv_rs_remove(").expect("nv_rs_remove");
+    let body = &pci[remove..];
+    let begin = body
+        .find("nv_rs_gpu_owner_begin_remove(owner)")
+        .expect("remove must begin via gpu_owner");
+    let rmapi = body
+        .find("nv_rs_rmapi_node_gpu_remove(pdev)")
+        .expect("rmapi node removal");
+    assert!(
+        begin < rmapi,
+        "the runtime worker must stop before the RMAPI node is withdrawn"
+    );
+}
+
+#[test]
 fn prepare_remove_reports_the_stored_error_only_after_a_finished_quarantined_stop() {
     assert_eq!(
         super::prepare_remove_quarantine_error(0, true, -5),

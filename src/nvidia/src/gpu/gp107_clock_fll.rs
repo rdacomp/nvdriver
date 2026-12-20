@@ -51,27 +51,38 @@ impl FllScale {
     }
 }
 
-/// Bit 0 of a GP10x FLL request word (`+0x58`), outside the mode (`[3:2]`) and
-/// coefficient (`[12:4]`) fields. On a GP102 (EVGA FTW3, `#483`) the PMU firmware
-/// sets it in all eight controllers while the board-object groups load, with no
-/// clock transition requested, and it stays set after the PMU is reset. No CPU
-/// code in 580.178.04 `nv-kernel.o_binary` reads or writes the GP10x GPC request
-/// words (`0x1e0258`...), and its only `0x136458`/`0x136e58` accesses are in the
-/// GV100-layout functions that also address `0x132a58` (`_nv020630rm`..
-/// `_nv020637rm`, `_nv060155rm`), so stock never restores it.
-pub const REQUEST_FIRMWARE_BIT: u32 = 1;
+/// FLL request-word mode field (`[3:2]`): 1 and 3 are the valid request modes.
+const REQUEST_MODE_SHIFT: u32 = 2;
+const REQUEST_MODE_MASK: u32 = 0x3 << REQUEST_MODE_SHIFT;
+/// FLL request-word coefficient field (`[12:4]`), the ndiv value the frequency is
+/// decoded from.
+const REQUEST_COEFFICIENT_MASK: u32 = 0x1ff << 4;
 
-/// Whether word `index` of the pre-PMU clock snapshot reads back unchanged at
-/// teardown. Layout: 0-1 VID period and duty, then one `(control & lock-enable,
-/// request)` pair per FLL controller. Every bit is compared except
-/// [`REQUEST_FIRMWARE_BIT`] of the request words.
+/// Whether word `index` of the pre-PMU clock snapshot reads back at the same
+/// clock state at teardown. Layout: 0-1 VID period and duty, then one
+/// `(control & lock-enable, request)` pair per FLL controller.
+///
+/// VID and control words are compared exactly. A request word is compared by
+/// its coefficient field and a valid mode: the firmware owns bit 0 (set on a
+/// GP102 while the board-object groups load, `#483`), and the remaining
+/// out-of-field bits are status/encoding bits that differ between the boot P8
+/// bypass encoding (`0x3020_00bd`) and the P0/P5 FLL encoding (`0x1020_0xxx`)
+/// observed on stock 580.95.05 for the same controller. Both modes 1 and 3 are
+/// accepted by [`read_fll_requests`](crate::gpu::gp107_pmu), so requiring the
+/// raw mode/high bits to equal the pre-PMU snapshot failed teardown on a
+/// firmware-normalized but frequency-identical restore.
 pub fn clock_snapshot_word_matches(index: usize, observed: u32, baseline: u32) -> bool {
-    let ignored = if index >= 2 && index % 2 == 1 {
-        REQUEST_FIRMWARE_BIT
-    } else {
-        0
-    };
-    (observed ^ baseline) & !ignored == 0
+    if observed == baseline {
+        return true;
+    }
+    if index < 2 || index.is_multiple_of(2) {
+        return false;
+    }
+    let coefficient = observed & REQUEST_COEFFICIENT_MASK;
+    let mode = (observed & REQUEST_MODE_MASK) >> REQUEST_MODE_SHIFT;
+    coefficient != 0
+        && coefficient == (baseline & REQUEST_COEFFICIENT_MASK)
+        && matches!(mode, 1 | 3)
 }
 pub fn frequency_scale(
     group: &[u8],
@@ -318,42 +329,57 @@ mod tests {
     }
 
     #[test]
-    fn clock_snapshot_accepts_the_ftw3_firmware_request_bit() {
+    fn clock_snapshot_accepts_firmware_and_encoding_request_bits() {
         let baseline = ftw3_baseline();
         let mut observed = baseline;
         for request in observed[2..].iter_mut().skip(1).step_by(2) {
-            *request = 0x3020_030d;
+            // FTW3 bit 0 plus a stock-observed P0/P5 encoding of the same
+            // coefficient: bit 29 cleared and mode 3 -> 1.
+            *request = 0x1020_0305;
         }
         assert!(snapshot_matches(&observed, &baseline));
-        // The bit is not restored by stock, so a later session's baseline may carry it.
+        // A later session's baseline may carry the firmware bit instead.
         assert!(snapshot_matches(&baseline, &observed));
     }
 
     #[test]
-    fn clock_snapshot_fails_closed_on_every_other_bit() {
+    fn clock_snapshot_fails_closed_on_control_vid_and_coefficient_changes() {
         let baseline = ftw3_baseline();
-        for index in 0..18 {
+        for index in 0..18usize {
+            let request_word = index >= 2 && !index.is_multiple_of(2);
             for bit in 0..32 {
                 let mut observed = baseline;
                 observed[index] ^= 1 << bit;
-                let expected = index >= 2 && index % 2 == 1 && bit == 0;
+                let coefficient_changed = (REQUEST_COEFFICIENT_MASK & (1 << bit)) != 0;
+                let expected = if !request_word || coefficient_changed {
+                    false
+                } else if (REQUEST_MODE_MASK & (1 << bit)) != 0 {
+                    // 3 ^ 1 == 2 (invalid), 3 ^ 2 == 1 (valid).
+                    (observed[index] & REQUEST_MODE_MASK) >> REQUEST_MODE_SHIFT == 1
+                } else {
+                    true
+                };
                 assert_eq!(
                     snapshot_matches(&observed, &baseline),
                     expected,
                     "word {index} bit {bit}"
                 );
-                if expected {
-                    continue;
-                }
-                // The FTW3 firmware bit on every request word does not hide a real change.
-                for request in observed[2..].iter_mut().skip(1).step_by(2) {
-                    *request |= REQUEST_FIRMWARE_BIT;
-                }
-                assert!(
-                    !snapshot_matches(&observed, &baseline),
-                    "word {index} bit {bit} with bit 0 set"
-                );
             }
         }
+    }
+
+    #[test]
+    fn clock_snapshot_rejects_an_uninitialized_request_or_invalid_mode() {
+        let mut baseline = ftw3_baseline();
+        for request in baseline[2..].iter_mut().skip(1).step_by(2) {
+            *request = 0;
+        }
+        assert!(snapshot_matches(&baseline, &baseline));
+        let mut observed = baseline;
+        observed[3] = 0x0000_000c; // mode 3, zero coefficient
+        assert!(!snapshot_matches(&observed, &baseline));
+        let mut observed = baseline;
+        observed[3] = 0x1020_0300; // valid coefficient, invalid mode 0
+        assert!(!snapshot_matches(&observed, &baseline));
     }
 }
