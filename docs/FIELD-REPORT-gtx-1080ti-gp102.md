@@ -101,3 +101,38 @@ samples), power smi mean 284.9 W (max 348.7 W), temp max 41 C. Decode stayed at 
 core / 5508 MHz memory; its re-measurement was noisy (67.0 then 65.6 tok/s median) with a
 concurrent host `fastdiskrsync`/memory-pressure load, and the governor change does not
 affect a decode that stays below the power limit.
+
+## Follow-up: 3-trial same-boot A/B and boosted slave clocks (2026-12-20) `[O]`
+
+The earlier single-sample prefill comparison above put the gap at 8%; a 3-trial same-boot
+A/B at RAM 3200 MT/s (`/root/nvdriver-ab-results-20261220/`, decode 5 trials, prefill 3
+trials per size, stock and nvdriver and the post-change nvdriver build) shows decode and
+2K clearly ahead, 8K equal, and 32K/100K ~1.2% behind:
+
+| Workload | stock `580.95.05` | nvdriver before | nvdriver after | after vs stock |
+|---|---:|---:|---:|---:|
+| decode 600 tok, tok/s | 77.7 | 80.3 | 81.2 | +4.5% |
+| prefill 2K, tok/s | 767.4 | 839.1 | 838.7 | +9.3% |
+| prefill 8K, tok/s | 907.6 | 906.8 | 910.7 | +0.3% |
+| prefill 32K, tok/s | 914.4 | 899.6 | 903.3 | -1.2% |
+| prefill 100K, tok/s | 871.7 | 857.2 | 861.3 | -1.2% |
+
+Root cause of the remaining 32K/100K delta: the Boost 3.0 ladder clamped the slave clocks
+(XBAR/SYS) to the P-state maxima (P0 max 3695/3417 MHz), while stock raises them with the
+master (XBAR 4050-4126 MHz, SYS 3569-3645 MHz at 2100+ MHz GPC; stock also reaches 4278 MHz
+GPC2 = 2139 MHz SM during a prefill boost, above P0's 3822 MHz maximum plus the 404 MHz
+ladder delta). The boosted ladder now follows the evaluated VF point plus the delta up to
+`MAX_BOOST3_GPC2_MHZ` and passes a higher slave upper bound, so XBAR/SYS rise above their
+P-state maxima with the master. Temp max stayed <= 42 C under the A/B.
+
+## Follow-up: teardown clock-snapshot acceptance and direct-unbind stop (2026-12-20) `[O]`
+
+A direct unbind/module unload in boot `-1` failed teardown on the pre-PMU clock snapshot
+compare (`runtime worker teardown failed (-5); GPU session quarantined`, `GP107 retirement
+failed, reboot required before reuse or unload`): after the PMU/firmware normalized the
+FLL request words (mode 3 -> 1, bit 29 cleared, GP102 has no bit 16 lock bit) the raw
+snapshot no longer matched even though the frequency was restored. The request words are
+now compared by coefficient with a valid mode 1|3 (VID/control exact, GP102 control uses
+the enable bit only), the mismatch words are logged through bring-up notes
+`0x4c47_02b0..02b3`, and `nv_rs_gpu_owner_begin_remove` stops and joins the runtime worker
+before `nv_rs_rmapi_node_gpu_remove` withdraws the RMAPI node.
