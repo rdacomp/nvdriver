@@ -76,6 +76,9 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> R
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
     let disabled_gpcs = read(guard, gp107_clock_fll::GPC_DISABLE_FUSE)?;
+    // GP102 tracks the enable bit only; bit 16 is a GP107 lock bit and stays
+    // clear on GP102 across PMU transitions (ab754fae).
+    let lock_mask = if gp102 { 1 } else { FLL_LOCK_ENABLED };
     for ((pair, base), (_, id)) in state[2..]
         .chunks_exact_mut(2)
         .zip(FLL_BASES)
@@ -84,12 +87,12 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> R
         if !gp107_clock_fll::controller_present(id, disabled_gpcs) {
             continue;
         }
-        pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
+        pair[0] = read(guard, base)? & lock_mask;
         pair[1] = read(guard, base + 0x58)?;
     }
     if gp102 {
         for (pair, &(_, _, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..6]) {
-            pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
+            pair[0] = read(guard, base)? & lock_mask;
             pair[1] = read(guard, base + 0x58)?;
         }
     }
@@ -102,6 +105,7 @@ pub(super) fn verify_clock_state(
     state: &ClockState,
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard, state.gp102)?;
+    let pci = guard.pci_token();
     for (index, (actual, expected)) in observed.words.iter().zip(&state.words).enumerate() {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
         let actual = unsafe { core::ptr::read_volatile(actual) };
@@ -113,7 +117,15 @@ pub(super) fn verify_clock_state(
             actual == *expected
         };
         if !matches {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_02b0, index as u32);
+                nv_rs_bringup_note(pci, 0x4c47_02b1, actual);
+                nv_rs_bringup_note(pci, 0x4c47_02b2, *expected);
+            }
             return Err(INVALID_STATE);
+        }
+        if actual != *expected {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_02b3, 1) };
         }
     }
     Ok(())

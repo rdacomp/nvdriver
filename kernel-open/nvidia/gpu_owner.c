@@ -2603,6 +2603,14 @@ void nv_rs_gpu_owner_begin_remove(struct nv_rs_gpu_owner *owner)
             misc_deregister(&owner->open_device);
             owner->open_registered = false;
         }
+        /* A direct unbind or module unload does not pass through
+         * prepare_remove. Stop and join the signed-PMU runtime worker here,
+         * before nv_rs_rmapi_node_gpu_remove() withdraws the RMAPI GPU and
+         * its devices, so the normal unload path retires the session exactly
+         * like prepare_remove+unbind instead of running teardown after the
+         * node is gone. A failed retirement remains tracked on the owner and
+         * is handled by the removal path below. */
+        (void)nv_rs_gpu_owner_runtime_stop_for_remove(owner);
     }
 }
 
