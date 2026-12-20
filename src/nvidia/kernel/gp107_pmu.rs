@@ -17,8 +17,9 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
-    pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_pmgr, pmu_unload, pmu_volt,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan,
+    gp10x_idle_park, gp10x_mclk_p0, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
+    pmu_level, pmu_ls_start, pmu_pmgr, pmu_unload, pmu_volt,
 };
 
 use super::{
@@ -193,6 +194,11 @@ unsafe extern "C" {
         top_volt_mv: u32,
     );
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
+    fn nv_rs_runtime_set_wake_tick(pci: *mut c_void, wake: bool);
+    fn nv_rs_idle_pstate() -> bool;
+    fn nv_rs_idle_pstate_delay_s() -> u32;
+    fn nv_rs_idle_pcie_gen() -> bool;
+    fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
@@ -369,6 +375,19 @@ struct ClockHardware {
     thermal_last_sample_ns: u64,
     boost_tick_last_ns: u64,
     boost3: Option<Boost3Box>,
+    idle_park: gp10x_idle_park::IdleParkGovernor,
+    /// Lowest P8 core point below the boot baseline, from the VBIOS P8 state's
+    /// minimum clocks and the baseline rail.
+    deep_idle_point: Option<OperatingPoint>,
+    /// Core FLL is at `deep_idle_point`; `baseline` still holds the boot point.
+    deep_idle: bool,
+    /// Boosted point to resume when waking from the idle P8 park.
+    park_resume: Option<OperatingPoint>,
+    /// The one-shot deep-idle domain clocks and P8 bounds note has been logged.
+    deep_idle_notes_logged: bool,
+    /// PCIe link speed to restore when leaving the idle park. Stock's P8 transition
+    /// steps the OBJBIF link down to Gen1; the forced or boot speed is saved here.
+    saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 }
 
 struct Boost3Box {
@@ -1767,6 +1786,7 @@ impl Session {
             saved_gating: self.gating,
             bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
+            quiet_transition: false,
         };
         let result = gp107_pmu_init::start(
             &mut io,
@@ -1809,6 +1829,7 @@ impl Session {
             saved_gating: self.gating,
             bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
+            quiet_transition: false,
         };
         let baseline = read_clock_state(io.aperture.guard, board.is_gp102())
             .map_err(|status| StartError::Init(errno(status)))?;
@@ -2386,6 +2407,28 @@ impl Session {
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
+        let deep_idle_point = if board.is_gp102() {
+            match gp107_clock_transition::p8_min_operating_point(
+                tables.rom,
+                tables.fll,
+                baseline,
+                status.bytes(),
+            ) {
+                Ok(point) => {
+                    if let Some(point) = point {
+                        io.note(0x4c47_02d3, point.rail.target_uv);
+                        io.note(0x4c47_02d4, point.rail.minimum_uv);
+                    }
+                    point
+                }
+                Err(status) => {
+                    io.note(0x4c47_02c5, status.0);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
         let (boost3, first_sample) = if board.gp102 {
             self.try_init_boost3(io, tables, status, point)?.unzip()
@@ -2402,6 +2445,7 @@ impl Session {
             board.gp102,
             thermal_hard_latched,
             boost3,
+            deep_idle_point,
         );
         if clock.is_err() {
             // The Boost3 state went down with the failed allocation; release PMGR if owned.
@@ -2442,6 +2486,7 @@ impl Session {
             saved_gating: self.gating,
             bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
+            quiet_transition: false,
         };
         if !clock.data().hardware.gp102 {
             let hardware = &mut clock.data().hardware;
@@ -2466,6 +2511,7 @@ impl Session {
         let latched_before = hardware.mclk_restore_failed;
         let restored = hardware.restore(&mut io, &mut self.transport);
         let pci = io.aperture.guard.pci_token();
+        hardware.cancel_idle_park(pci);
         hardware.report_new_mclk_latch(pci, latched_before);
         crate::rmapi_node::gp10x_publish_power_volt(pci, Some(0), 0, 0, None);
         crate::rmapi_node::gp10x_clear_vid_calibration(pci);
@@ -2555,6 +2601,7 @@ impl Session {
             saved_gating: self.gating,
             bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
+            quiet_transition: false,
         };
         // Before the latch return below: a latched MCLK failure idles every transition, but
         // the temperature guard has to keep sampling through it.
@@ -2618,10 +2665,15 @@ impl Session {
             }
             result
         } else {
+            if policy.hardware.gp102 {
+                policy
+                    .hardware
+                    .service_idle_park(policy.io, policy.transport);
+            }
             policy.hardware.service_boost3(policy.io, policy.transport);
             let fast_tick = policy.hardware.boost3_fast_tick();
             let now = if policy.hardware.gp102 { policy.io.clock.monotonic_ns() } else { 0 };
-            let run_boost_tick = if !fast_tick {
+            let run_boost_tick = if !policy.hardware.gp102 && !fast_tick {
                 policy.hardware.boost_tick_last_ns = now;
                 true
             } else if policy.hardware.boost_tick_last_ns == 0
@@ -2673,6 +2725,7 @@ impl Session {
             saved_gating: self.gating,
             bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
+            quiet_transition: false,
         };
         for (index, falcon) in [pmu_fbq::FALCON_FECS, pmu_fbq::FALCON_GPCCS]
             .into_iter()
@@ -2724,6 +2777,7 @@ impl Session {
             saved_gating: self.gating,
             bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
+            quiet_transition: false,
         };
         let was_fan_loaded = self.fan_loaded;
         if was_fan_loaded {
@@ -2794,6 +2848,7 @@ impl RuntimeClock {
         gp102: bool,
         thermal_hard_latched: bool,
         boost3: Option<Boost3Box>,
+        deep_idle_point: Option<OperatingPoint>,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -2852,6 +2907,13 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost_tick_last_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost3).write(boost3);
+            core::ptr::addr_of_mut!((*hardware).idle_park)
+                .write(gp10x_idle_park::IdleParkGovernor::new());
+            core::ptr::addr_of_mut!((*hardware).deep_idle_point).write(deep_idle_point);
+            core::ptr::addr_of_mut!((*hardware).deep_idle).write(false);
+            core::ptr::addr_of_mut!((*hardware).park_resume).write(None);
+            core::ptr::addr_of_mut!((*hardware).deep_idle_notes_logged).write(false);
+            core::ptr::addr_of_mut!((*hardware).saved_idle_pcie_gen).write(None);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -2892,6 +2954,18 @@ impl ClockHardware {
             && !self.mclk_restore_failed
     }
 
+    /// True when a boost demand left work to roll back: a raised point, a saved wake
+    /// point or any pending clock/voltage/MCLK change. A baseline or no-owner deep
+    /// park has none of these and must not be reset by the periodic no-demand tick.
+    fn boost_demand_was_applied(&self) -> bool {
+        self.raised
+            || self.park_resume.is_some()
+            || self.clock_changed
+            || self.voltage_changed
+            || self.mclk_p0_active
+            || self.mclk_restore_failed
+    }
+
     fn rated_point(&self) -> OperatingPoint {
         gp10x_boost3::select_rated_operating_point(
             self.peak,
@@ -2901,26 +2975,440 @@ impl ClockHardware {
         )
     }
 
+    /// Whether the GP102 idle park may run: Boost 3.0 present, hardware healthy, and
+    /// the thermal/MCLK/rollback latches clear.
+    fn idle_park_allowed(&self, transport_failed: bool) -> bool {
+        self.gp102
+            && self.boost3.is_some()
+            && !transport_failed
+            && !self.mclk_restore_failed
+            && !self.thermal_guard.is_latched()
+            && !self.has_pending_rollback()
+            && !self
+                .boost3
+                .as_ref()
+                .is_some_and(|b3| b3.faulted || b3.retire_requested)
+    }
+
+    fn set_live_pstate_flag(pci: *mut c_void, low_power: bool) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+            crate::rmapi_node::set_live_pstate_low_power(gpu_id, low_power);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (pci, low_power);
+    }
+
+    fn cancel_idle_park(&mut self, pci: *mut c_void) {
+        if self.park_resume.is_some() || self.idle_park.is_parked() {
+            self.park_resume = None;
+            unsafe { nv_rs_runtime_set_wake_tick(pci, false) };
+        }
+        Self::set_live_pstate_flag(pci, false);
+        self.idle_park.reset();
+    }
+
+    /// Steps the PCIe link down to Gen1 when the GPU enters the idle park, as stock's
+    /// P8 transition does through `_nv043038rm(a0, Lpwr, pstate, 2)` (`OBJBIF`
+    /// per-P-state link configuration). The previous link speed is saved for the wake,
+    /// owner release and teardown paths. Best effort: a failed retrain leaves the link
+    /// where it is and the park continues.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn park_pcie_gen(&mut self, io: &mut PmuIo<'_, '_>) {
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        if self.saved_idle_pcie_gen.is_some() || !unsafe { nv_rs_idle_pcie_gen() } {
+            return;
+        }
+        match crate::pmu_bringup::step_idle_pcie_speed(io.aperture.guard, PcieSpeed::Gen1, true, true) {
+            Ok((before, after)) if before > after => {
+                self.saved_idle_pcie_gen = Some(before);
+                io.note(0x4c47_02cc, (u32::from(before as u8) << 8) | u32::from(after as u8));
+            }
+            Err(Some(prior)) if prior > PcieSpeed::Gen1 => {
+                // The retrain may have completed at Gen1 despite a read or poll error:
+                // retain the prior speed so wake and teardown restore it.
+                self.saved_idle_pcie_gen = Some(prior);
+                io.note(0x4c47_02cc, (u32::from(prior as u8) << 8) | 1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Restores the PCIe link speed saved by [`Self::park_pcie_gen`] before clocks or
+    /// the rail move. Keeps the saved speed when the restore is not confirmed so a later
+    /// wake, owner release or teardown retries it.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn restore_pcie_gen(&mut self, io: &mut PmuIo<'_, '_>) {
+        let Some(original) = self.saved_idle_pcie_gen else {
+            return;
+        };
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                unsafe { nv_rs_os_busy_us(10_000) };
+            }
+            match crate::pmu_bringup::step_idle_pcie_speed(io.aperture.guard, original, false, true) {
+                Ok((_, after)) if after >= original => {
+                    self.saved_idle_pcie_gen = None;
+                    io.note(0x4c47_02cd, (u32::from(original as u8) << 8) | u32::from(after as u8));
+                    return;
+                }
+                Err(Some(prior)) if prior >= original => {
+                    self.saved_idle_pcie_gen = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(nv_rs_edu_guest)]
+    fn park_pcie_gen(&mut self, _io: &mut PmuIo<'_, '_>) {}
+
+    #[cfg(nv_rs_edu_guest)]
+    fn restore_pcie_gen(&mut self, _io: &mut PmuIo<'_, '_>) {}
+
+    /// Samples GPU activity for the idle park from the engine, context and status
+    /// words used by the hwmon utilization fallback. The RM activity epoch is not
+    /// used: an idle GPU with no resident context still services telemetry polls,
+    /// and those must not keep it out of the P8 park. `None` means the sample is
+    /// unreadable and must be treated as active.
+    fn sample_idle_activity(&mut self, io: &mut PmuIo<'_, '_>) -> Option<bool> {
+        let pmc = io.register(gp10x_idle_park::PMC_ENABLE_REG).ok();
+        let ctx = io
+            .register(gp10x_idle_park::GRAPHICS_CURRENT_CONTEXT_REG)
+            .ok();
+        let gr = io
+            .register(gp10x_idle_park::GRAPHICS_STATUS_REG)
+            .ok();
+        let eng = io
+            .register(gp10x_idle_park::ENGINE_STATUS_REG)
+            .ok();
+        gp10x_idle_park::decode_register_activity(pmc, ctx, gr, eng)
+    }
+
+    /// Boosted point a parked GPU wakes to: the saved point rounded to the live ladder
+    /// and clamped by the voltage ceiling, or rated when the governor is latched.
+    fn idle_wake_point(&mut self, io: &mut PmuIo<'_, '_>) -> OperatingPoint {
+        let Some(b3) = self.boost3.as_mut() else {
+            return self.rated_point();
+        };
+        let rated = b3.rated_point();
+        if b3.faulted || b3.gov.is_latched() {
+            return rated;
+        }
+        let saved = self.park_resume.unwrap_or(self.current);
+        let cap_uv = b3.effective_voltage_cap_uv(io);
+        let point = b3.ladder().select_wake_point(saved, cap_uv);
+        if point.clocks.gpc_khz < rated.clocks.gpc_khz {
+            rated
+        } else {
+            point
+        }
+    }
+
+    /// Steps the core FLL down from the restored P8 baseline to `deep_idle_point`
+    /// (the VBIOS P8 minimum clocks at the V/F-curve rail for those clocks) in one
+    /// descending CLK_0b request, as stock does: the request carries the lower rail
+    /// with the lower clocks. Returns the active deep point, or `None` when no lower
+    /// point is configured.
+    ///
+    /// The target rail is the maximum evaluated V/F point voltage of the parked
+    /// domains (GPC at the P8-min clock, MCLK at 405 MHz, video at 1080 MHz), never
+    /// the GPC-only 450 mV floor (requesting that at 278/1088/1088 MHz hung the GP102
+    /// with a PCIe completion timeout and PMU error 0x40 on 2026-12-20) and never
+    /// above the boot baseline rail.
+    #[inline(never)]
+    fn enter_deep_idle(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<Option<OperatingPoint>, NvStatus> {
+        let Some(target) = self.deep_idle_point else {
+            return Ok(None);
+        };
+        if self.deep_idle {
+            return Ok(Some(target));
+        }
+        if self.raised || self.has_pending_rollback() || self.mclk_p0_active {
+            return Err(INVALID_STATE);
+        }
+        let baseline = self.baseline;
+        if target.rail.target_uv > baseline.rail.target_uv
+            || target.rail.minimum_uv == 0
+            || target.rail.minimum_uv > target.rail.target_uv
+        {
+            return Err(INVALID_STATE);
+        }
+        if target.clocks == baseline.clocks {
+            return Ok(None);
+        }
+        let gp102 = self.gp102;
+        let fll = self.fll.bytes();
+        let rail_changed = target.rail != baseline.rail;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let step = (|| {
+            BoardGroups::request_fll(io, transport, target, false, packet)?;
+            BoardGroups::verify_fll(io, fll, target.clocks, gp102)?;
+            if rail_changed {
+                let duty = self.vid.expected_duty(target.rail.target_uv)?;
+                BoardGroups::verify_voltage(
+                    io,
+                    transport,
+                    &self.vid,
+                    duty,
+                    target.rail.target_uv,
+                )?;
+            }
+            Ok(())
+        })();
+        match step {
+            Ok(()) => {
+                self.current = target;
+                self.deep_idle = true;
+                Ok(Some(target))
+            }
+            Err(status) => {
+                // The descending request may have applied clocks and/or the lower rail
+                // before its readback failed: return to the verified boot baseline and
+                // report the failure. Clocks rise back to the baseline, so the baseline
+                // request uses the ascending order.
+                let fallback =
+                    BoardGroups::set_fll_requests(io, transport, fll, baseline, true, packet);
+                let rail_verified = !rail_changed
+                    || BoardGroups::verify_voltage(
+                        io,
+                        transport,
+                        &self.vid,
+                        self.vid.expected_duty(baseline.rail.target_uv)?,
+                        baseline.rail.target_uv,
+                    )
+                    .is_ok();
+                if fallback.is_err() || !rail_verified {
+                    self.clock_changed = true;
+                    self.voltage_changed = true;
+                }
+                Err(status)
+            }
+        }
+    }
+
+    /// Logs, once per runtime start after the first verified deep park, the live
+    /// NAFLL status words of every domain the park does not program and the VBIOS P8
+    /// bounds of the two P8-bounded domains its three-domain CLK_0b request does not
+    /// carry (HAL domain 4 and video domain 7).
+    ///
+    /// Notes: `0x4c4702c6`..`0x4c4702c9` are the GPC2CLK (`0x132a58`), XBAR2CLK
+    /// (`0x136458`), SYS2CLK (`0x136e58`) and NVDCLK (`0x136658`) NAFLL words (ndiv
+    /// in bits 12:4, 1x clock = ndiv * 405 MHz / 32); `0x4c4702ca` and `0x4c4702cb`
+    /// are the P8 `(min_mhz << 16) | max_mhz` of domain 4 and domain 7.
+    fn log_deep_idle_domains(&mut self, io: &mut PmuIo<'_, '_>) {
+        for (code, register) in [
+            (0x4c47_02c6, 0x13_2a58),
+            (0x4c47_02c7, 0x13_6458),
+            (0x4c47_02c8, 0x13_6e58),
+            (0x4c47_02c9, 0x13_6658),
+        ] {
+            let word = io.register(register).unwrap_or(0);
+            io.note(code, word);
+        }
+        let rom = match self.rom.as_ref() {
+            Some(rom) => rom.bytes(),
+            None => return,
+        };
+        for (code, domain) in [(0x4c47_02ca, 4usize), (0x4c47_02cb, 7)] {
+            if let Ok((min, max)) = gp107_clock_transition::p8_domain_bounds(rom, domain) {
+                io.note(code, (u32::from(min) << 16) | u32::from(max));
+            }
+        }
+    }
+
+    fn publish_deep_idle_point(&mut self, io: &PmuIo<'_, '_>, target: OperatingPoint) {
+        let pci = io.aperture.guard.pci_token();
+        let cap_mw = self
+            .boost3
+            .as_mut()
+            .map_or(0, |b3| b3.effective_power_limit_mw(io));
+        crate::rmapi_node::gp10x_publish_transition_volt(
+            pci,
+            target.rail.target_uv,
+            cap_mw,
+            Some(target.clocks.gpc_khz / 2000),
+        );
+    }
+
+    #[inline(never)]
+    fn park_for_idle(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) {
+        let pci = io.aperture.guard.pci_token();
+        // A boosted runtime restores its P8 baseline first and saves the boosted point
+        // for the wake; an idle GPU without a boost owner is already at the baseline.
+        let resume = if self.raised {
+            let resume = self.current;
+            match self.restore(io, transport) {
+                Ok(()) => Some(resume),
+                Err(status) => {
+                    io.note(0x4c47_02c2, status.0);
+                    self.park_resume = None;
+                    self.idle_park.abort_transition();
+                    Self::set_live_pstate_flag(pci, false);
+                    unsafe { nv_rs_runtime_set_wake_tick(pci, false) };
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.park_resume = resume;
+        match self.enter_deep_idle(io, transport) {
+            Ok(Some(target)) => {
+                io.note(0x4c47_02c4, target.clocks.gpc_khz);
+                self.publish_deep_idle_point(io, target);
+                if !self.deep_idle_notes_logged {
+                    self.deep_idle_notes_logged = true;
+                    io.note(0x4c47_02d5, target.rail.target_uv);
+                    self.log_deep_idle_domains(io);
+                }
+            }
+            Ok(None) => {}
+            Err(status) => io.note(0x4c47_02c5, status.0),
+        }
+        self.park_pcie_gen(io);
+        Self::set_live_pstate_flag(pci, true);
+        io.note(
+            0x4c47_02c0,
+            resume.map_or(self.baseline.clocks.gpc_khz, |point| point.clocks.gpc_khz),
+        );
+        unsafe { nv_rs_runtime_set_wake_tick(pci, true) };
+    }
+
+    #[inline(never)]
+    fn wake_from_idle(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        let pci = io.aperture.guard.pci_token();
+        unsafe { nv_rs_runtime_set_wake_tick(pci, false) };
+        self.restore_pcie_gen(io);
+        // A park with a saved boosted point wakes straight back to that ladder point;
+        // a no-owner park was entered from the P8 baseline, so wake restores the
+        // baseline and stays there until a boost demand raises it.
+        let boosted = self.park_resume;
+        let target = boosted.map_or(self.baseline, |_| self.idle_wake_point(io));
+        // The verbose per-transition bring-up notes cost ~6 ms each on the
+        // serial console; suppress them for this wake so the rail and MCLK
+        // complete quickly. The 02c1/02c2 result note is still printed.
+        io.quiet_transition = true;
+        let result = if boosted.is_some() {
+            self.raise_to(io, transport, target, true)
+        } else if self.raised {
+            // A boost demand already woke the GPU; keep its raised point.
+            Ok(())
+        } else {
+            self.restore(io, transport)
+        };
+        io.quiet_transition = false;
+        match result {
+            Ok(()) => {
+                self.park_resume = None;
+                self.idle_park.reset();
+                Self::set_live_pstate_flag(pci, false);
+                io.note(0x4c47_02c1, target.clocks.gpc_khz);
+            }
+            Err(status) => {
+                io.note(0x4c47_02c2, status.0);
+                self.park_resume = None;
+                Self::set_live_pstate_flag(pci, false);
+                self.idle_park.abort_transition();
+            }
+        }
+        result
+    }
+
+    /// Advises the idle park once per runtime tick (request=None). It samples GPU
+    /// activity and parks at the verified P8 baseline after `idle_pstate_delay_s` of
+    /// quiet samples, with or without a held CUDA boost owner (stock idles a GPU with
+    /// no open CUDA context at the same P8 clocks); the saved boosted point is kept
+    /// only when the park was entered from a raised state.
+    #[inline(never)]
+    fn service_idle_park(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) {
+        if !self.gp102 || self.boost3.is_none() {
+            return;
+        }
+        let pci = io.aperture.guard.pci_token();
+        if !self.idle_park_allowed(transport.has_failed()) {
+            self.restore_pcie_gen(io);
+            self.cancel_idle_park(pci);
+            return;
+        }
+        let enabled = unsafe { nv_rs_idle_pstate() };
+        let delay_s = unsafe { nv_rs_idle_pstate_delay_s() };
+        let now = io.clock.monotonic_ns();
+        let previous_sample_ns = self.idle_park.last_sample_ns();
+        let active = match self.sample_idle_activity(io) {
+            Some(active) => active,
+            // An unknown sample is activity: an unreadable register must never park a
+            // busy GPU or keep a parked one down.
+            None => true,
+        };
+        match self.idle_park.tick(now, enabled, delay_s, active) {
+            gp10x_idle_park::IdleParkAction::None => {}
+            gp10x_idle_park::IdleParkAction::Park => self.park_for_idle(io, transport),
+            gp10x_idle_park::IdleParkAction::Wake => {
+                let gap_ms = previous_sample_ns
+                    .map_or(0, |prev| now.wrapping_sub(prev) / 1_000_000)
+                    .min(0x00ff_ffff) as u32;
+                io.note(0x4c47_02c3, gap_ms << 8);
+                let _ = self.wake_from_idle(io, transport);
+            }
+        }
+    }
+
     fn raise(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), gp107_boost::DemandError> {
         if self.mclk_restore_failed || self.thermal_guard.is_latched() {
+            if self.idle_park.is_parked() || self.park_resume.is_some() {
+                let pci = io.aperture.guard.pci_token();
+                self.restore_pcie_gen(io);
+                self.cancel_idle_park(pci);
+            }
             return Err(gp107_boost::latched_demand_error(
                 INVALID_STATE,
                 self.thermal_guard.is_latched(),
                 self.at_baseline(),
             ));
         }
-        self.raise_unlatched(io, transport)
+        if self.idle_park.is_parked() {
+            io.note(0x4c47_02c3, 1);
+            if self.park_resume.is_some() {
+                return self
+                    .wake_from_idle(io, transport)
+                    .map_err(gp107_boost::DemandError::Unverified);
+            }
+            // A no-owner park only wakes to the baseline; a boost demand then raises
+            // from that baseline to the rated point.
+            self.wake_from_idle(io, transport)
+                .map_err(gp107_boost::DemandError::Unverified)?;
+        }
+        let target = self.rated_point();
+        self.raise_to(io, transport, target, false)
             .map_err(gp107_boost::DemandError::Unverified)
     }
 
-    fn raise_unlatched(
+    fn raise_to(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
+        target: OperatingPoint,
+        wake: bool,
     ) -> Result<(), NvStatus> {
         if self.raised {
             return Ok(());
@@ -2928,13 +3416,22 @@ impl ClockHardware {
         if self.has_pending_rollback() && !self.can_retry_rollback(transport) {
             return Err(gp107_boost::RESET_REQUIRED);
         }
-        self.restore(io, transport)?;
+        if self.at_baseline() {
+            // Already at the verified boot point: skip the restore's PMGR sample so a
+            // wake does not spend a firmware round trip before the rail starts raising.
+            if let Some(b3) = self.boost3.as_mut() {
+                b3.fast_tick_on = false;
+                b3.inject_transition_56 = false;
+                b3.last_unmet_power_limit_mw = 0;
+            }
+        } else {
+            self.restore(io, transport)?;
+        }
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
         let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3
             && !self.thermal_guard.p0_denied()
             && self.mclk_in_scope(io)?;
-        let target = self.rated_point();
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
@@ -2949,13 +3446,17 @@ impl ClockHardware {
         {
             return Err(INVALID_STATE);
         }
-        self.baseline = OperatingPoint {
-            clocks,
-            rail: LogicRail {
-                target_uv: actual_uv,
-                minimum_uv: actual_uv,
-            },
-        };
+        // A wake from deep idle reads the P8-minimum clocks; keep the boot baseline
+        // so restore and teardown still return to the pre-PMU snapshot.
+        if !self.deep_idle {
+            self.baseline = OperatingPoint {
+                clocks,
+                rail: LogicRail {
+                    target_uv: actual_uv,
+                    minimum_uv: actual_uv,
+                },
+            };
+        }
         io.note(0x4c47_01a6, duty);
         let result = (|| {
             let raised = BoardGroups::set_verified_voltage(
@@ -2995,16 +3496,28 @@ impl ClockHardware {
         }
         self.raised = true;
         self.current = target;
+        self.deep_idle = false;
         if let Some(b3) = self.boost3.as_mut() {
             if !b3.faulted {
                 let rated_idx = b3.ladder().rated_idx();
-                b3.rated_point = target;
+                let ladder_rated = b3.ladder().rated_point().unwrap_or(target);
+                let wake_idx = if wake {
+                    Some(b3.ladder().index_at_or_below(target.clocks.gpc_khz))
+                } else {
+                    None
+                };
+                b3.rated_point = ladder_rated;
                 b3.last_logged_khz = target.clocks.gpc_khz;
                 if b3.gov.on_raise_at(rated_idx) {
+                    if let Some(idx) = wake_idx {
+                        b3.gov.rebase(idx);
+                    }
                     b3.inject_transition_56 = false;
                     b3.last_unmet_power_limit_mw = 0;
                     b3.last_step_ns = 0;
-                    b3.last_refresh_ns = io.clock.monotonic_ns();
+                    // A wake refreshes the ladder on its first boost tick so a changed
+                    // temperature or voltage ceiling applies immediately.
+                    b3.last_refresh_ns = if wake { 0 } else { io.clock.monotonic_ns() };
                     b3.fast_tick_on = true;
                     unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), true) };
                 } else {
@@ -3121,11 +3634,26 @@ impl ClockHardware {
 
 impl ClockHardware {
     fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
+        let pci = io.aperture.guard.pci_token();
+        self.restore_pcie_gen(io);
+        unsafe {
+            nv_rs_runtime_set_fast_tick(pci, false);
+            nv_rs_runtime_set_wake_tick(pci, false);
+        }
+        Self::set_live_pstate_flag(pci, false);
         if let Some(b3) = self.boost3.as_mut() {
             b3.fast_tick_on = false;
             b3.inject_transition_56 = false;
             b3.last_unmet_power_limit_mw = 0;
+        }
+        // A parked deep-idle FLL and rail are below the baseline snapshot: force both
+        // restore steps so the boot clocks and rail come back before the baseline
+        // readback. The baseline clocks are above the deep-idle clocks, so the
+        // baseline CLK_0b request uses the ascending order.
+        let restoring_from_deep = self.deep_idle;
+        if restoring_from_deep {
+            self.clock_changed = true;
+            self.voltage_changed = true;
         }
         let transport_failed = transport.has_failed();
         let mclk_p0_active = self.mclk_p0_active;
@@ -3154,7 +3682,14 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                BoardGroups::set_fll_requests(
+                    io,
+                    transport,
+                    fll,
+                    baseline,
+                    restoring_from_deep,
+                    packet,
+                )?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
@@ -3165,6 +3700,7 @@ impl ClockHardware {
         if res.is_ok() {
             let (io_ref, transport_ref, _, _, _) = ctx;
             self.current = self.baseline;
+            self.deep_idle = false;
             if let Some(b3) = self.boost3.as_mut() {
                 let b3: &mut Boost3State = b3;
                 let sample = if b3.assume_power_mw != 0 {
@@ -3921,6 +4457,7 @@ impl ClockHardware {
     ) -> gp10x_mclk_p0::TeardownOutcome {
         let transport_failed = transport.has_failed();
         let retry_mclk = latched_before && self.mclk_p0_active;
+        let restoring_from_deep = self.deep_idle;
         let fll = self.fll.bytes();
         let vid = &self.vid;
         let baseline = self.baseline;
@@ -3957,7 +4494,14 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                BoardGroups::set_fll_requests(
+                    io,
+                    transport,
+                    fll,
+                    baseline,
+                    restoring_from_deep,
+                    packet,
+                )?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
@@ -4585,7 +5129,16 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
         demand: gp107_boost::Demand,
     ) -> Result<(), gp107_boost::DemandError> {
         if demand.highest_target.is_some() {
+            if self.hardware.idle_park.is_parked() {
+                // The owner still holds boost demand but the GPU is idle-parked at the
+                // P8 baseline; activity sampling wakes it (see `service_idle_park`).
+                return Ok(());
+            }
             self.hardware.raise(self.io, self.transport)
+        } else if !self.hardware.boost_demand_was_applied() {
+            // No owner and nothing was raised (baseline or no-owner deep park): leave
+            // the idle park's accumulator alone so it can enter the deep park.
+            Ok(())
         } else {
             let res = self
                 .hardware
@@ -4602,6 +5155,8 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
                 });
             if res.is_ok() {
                 self.hardware.clear_boost3_session_latch();
+                let pci = self.io.aperture.guard.pci_token();
+                self.hardware.cancel_idle_park(pci);
             }
             res
         }
@@ -4615,10 +5170,43 @@ struct PmuIo<'a, 'b> {
     saved_gating: [u32; GATING_REGISTERS.len()],
     bootstrap_only: bool,
     clock: LinuxClock,
+    /// Set during an idle-park wake so the per-step raise notes do not add
+    /// serial-console latency to the latency-critical transition.
+    quiet_transition: bool,
+}
+
+/// Success-path bring-up notes of a Boost 3.0 raise that are only diagnostic:
+/// the wake path suppresses them (the 02c1 result note records the wake).
+const fn is_verbose_raise_note(stage: u32) -> bool {
+    matches!(
+        stage,
+        0x4c47_01a6
+            | 0x4c47_01a7
+            | 0x4c47_01aa
+            | 0x4c47_01b3
+            | 0x4c47_01d5
+            | 0x4c47_01d9
+            | 0x4c47_01da
+            | 0x4c47_0205
+            | 0x4c47_0206
+            | 0x4c47_01dc
+            | 0x4c47_01d0
+            | 0x4c47_01d1
+            | 0x4c47_01d2
+            | 0x4c47_01d3
+            | 0x4c47_01d4
+            | 0x4c47_01d6
+            | 0x4c47_01d7
+            | 0x4c47_01d8
+            | 0x4c47_01ea
+    )
 }
 
 impl PmuIo<'_, '_> {
     fn note(&self, stage: u32, value: u32) {
+        if self.quiet_transition && is_verbose_raise_note(stage) {
+            return;
+        }
         unsafe { nv_rs_bringup_note(self.aperture.guard.pci_token(), stage, value) }
     }
 

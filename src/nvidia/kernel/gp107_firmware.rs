@@ -3046,6 +3046,82 @@ fn start_acr_transaction(
     Ok(())
 }
 
+/// GP102 register provider for the clock-gating table loads the signed
+/// runtime performs in place of the stock per-engine PreInitLocked routines.
+struct Gp102ClockIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for Gp102ClockIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        self.guard
+            .read(offset)
+            .map_err(|_| nv_rs_abi::NvStatus(0xffff))
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        self.guard
+            .write(offset, value)
+            .map_err(|_| nv_rs_abi::NvStatus(0xffff))
+    }
+}
+
+impl nv_rs_core::gpu::clock_gating::Services for Gp102ClockIo<'_> {
+    // No RM registry overrides are loaded by the signed runtime, so the
+    // feature query returns the GV100 default and the first value column is
+    // written.
+    fn feature_state(
+        &mut self,
+        _feature: u32,
+        _descriptor: u32,
+    ) -> Result<u32, nv_rs_abi::NvStatus> {
+        Ok(0)
+    }
+    fn record_feature(
+        &mut self,
+        _feature: u32,
+        _descriptor: u32,
+        _flag: bool,
+    ) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
+    fn graphics_select(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
+    fn graphics_write32(
+        &mut self,
+        offset: u32,
+        value: u32,
+    ) -> Result<(), nv_rs_abi::NvStatus> {
+        nv_rs_core::gpu::registers::RegisterIo::write32(self, offset, value)
+    }
+    // The Lpwr object's byte 269 and byte 280 are clear, as on GV100, so the
+    // gated and child-object paths are not reached.
+    fn nv042890(&mut self) -> Result<bool, nv_rs_abi::NvStatus> {
+        Ok(false)
+    }
+    fn nv042924(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
+    fn nv042925(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
+    fn child_slot_118(&mut self, _flag: bool) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
+    fn child_slot_178(&mut self, _offset: u32) -> Result<bool, nv_rs_abi::NvStatus> {
+        Ok(false)
+    }
+    /// _nv032989rm returns the GraphicsManager record's GPC count; the loader
+    /// only tests it for zero. GP102 has GPCs, so any nonzero value selects
+    /// tables 0x400002 and 0x400003.
+    fn graphics_slot_c78(&mut self) -> Result<u32, nv_rs_abi::NvStatus> {
+        Ok(1)
+    }
+    fn graphics_slot_1038(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
+}
+
 #[inline(never)]
 fn start_graphics(
     aperture: &mut Aperture<'_>,
@@ -3070,6 +3146,34 @@ fn start_graphics(
     aperture.guard.write(PMC_ENABLE, u32::MAX)?;
     let enabled = aperture.guard.read(PMC_ENABLE)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0152, enabled) };
+    if graphics.chip() == ChipId::Gp102 {
+        // Best effort: a failed register access is logged through 02d0 and the
+        // GR start continues with the registers at their reset values rather
+        // than refusing the engine.
+        let clock_status = nv_rs_core::gpu::clock_gating::gp102_clock_gating(
+            &mut Gp102ClockIo {
+                guard: aperture.guard,
+            },
+            nv_rs_core::gpu::clock_gating::Inputs {
+                // The GP102 Lpwr object starts in the GV100 state: +11c0 set,
+                // bytes 269/280 and the +11d8 object bytes clear.
+                gpu_22c8: Some(nv_rs_core::gpu::clock_gating_providers::GV100_OBJECT_22C8),
+                gpu_6d41: false,
+            },
+            nv_rs_core::gpu::clock_gating::GraphicsInputs {
+                gr_160c: true,
+                gr_1596: false,
+            },
+        )
+        .map_or_else(|status| status.0, |status| status.0);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_02d0, clock_status) };
+        let pgraph = aperture.guard.read(0x40_41f0).unwrap_or(0);
+        let fb = aperture.guard.read(0x10_0d10).unwrap_or(0);
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_02d1, pgraph);
+            nv_rs_bringup_note(pci, 0x4c47_02d2, fb);
+        }
+    }
     channel.stage(aperture)?;
     state.channel = Some(channel);
     let channel = state.channel.as_ref().ok_or(-5)?;
