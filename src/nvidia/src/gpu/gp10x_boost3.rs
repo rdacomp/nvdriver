@@ -1753,10 +1753,11 @@ impl Boost3Ladder {
             .nominal_mhz
             .max(gpc_bounds.min_mhz)
             .max(MIN_SUBRATED_GPC2_MHZ);
-        let max_gpc_mhz = gpc_bounds
-            .max_mhz
-            .saturating_add(delta_mhz)
-            .min(MAX_BOOST3_GPC2_MHZ);
+        // Stock 580.95.05 reaches 4278 MHz GPC2 (2139 MHz SM) during a
+        // prefill boost on this card, above P0's 3822 MHz maximum plus the
+        // 404 MHz ladder delta, so the boosted ladder follows the evaluated
+        // VF point plus the delta and is bounded only by the product ceiling.
+        let max_gpc_mhz = MAX_BOOST3_GPC2_MHZ;
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
         let sub_rated_cap = MAX_LADDER_POINTS / 2;
@@ -1804,12 +1805,15 @@ impl Boost3Ladder {
                 let Ok(rounded_u16) = u16::try_from(rounded_gpc_mhz) else {
                     continue;
                 };
+                let xbar_bounds = active.clocks[usize::from(XBAR_DOMAIN)];
+                let sys_bounds = active.clocks[usize::from(SYS_DOMAIN)];
                 let Ok(xbar_khz) = slave_frequency(
                     fll,
                     XBAR2CLK,
                     rounded_u16,
                     xbar_ratio,
-                    active.clocks[usize::from(XBAR_DOMAIN)],
+                    xbar_bounds,
+                    xbar_bounds.max_mhz,
                 ) else {
                     continue;
                 };
@@ -1818,7 +1822,8 @@ impl Boost3Ladder {
                     SYS2CLK,
                     rounded_u16,
                     sys_ratio,
-                    active.clocks[usize::from(SYS_DOMAIN)],
+                    sys_bounds,
+                    sys_bounds.max_mhz,
                 ) else {
                     continue;
                 };
@@ -1869,12 +1874,15 @@ impl Boost3Ladder {
                 }
                 let rounded_u16 =
                     u16::try_from(rounded_gpc_mhz).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+                // Boost 3.0 raises the slave clocks with the master above
+                // their P0/P2/P5 state maxima, as the stock driver does.
                 let xbar_khz = slave_frequency(
                     fll,
                     XBAR2CLK,
                     rounded_u16,
                     xbar_ratio,
                     active.clocks[usize::from(XBAR_DOMAIN)],
+                    MAX_BOOST3_GPC2_MHZ,
                 )?;
                 let sys_khz = slave_frequency(
                     fll,
@@ -1882,6 +1890,7 @@ impl Boost3Ladder {
                     rounded_u16,
                     sys_ratio,
                     active.clocks[usize::from(SYS_DOMAIN)],
+                    MAX_BOOST3_GPC2_MHZ,
                 )?;
                 self.points[len] = OperatingPoint {
                     clocks: FllClocks {
@@ -3467,8 +3476,11 @@ mod tests {
         assert!(top.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV);
         assert!(top.clocks.gpc_khz <= u32::from(MAX_BOOST3_GPC2_MHZ) * 1000);
         assert!(top.clocks.gpc_khz > 3_822_000);
-        assert!(top.clocks.xbar_khz <= 3_695_000);
-        assert!(top.clocks.sys_khz <= 3_417_000);
+        // Boosted slaves follow the master ratio above their P0 maxima.
+        assert!(top.clocks.xbar_khz > 3_695_000);
+        assert!(top.clocks.sys_khz > 3_417_000);
+        assert!(top.clocks.xbar_khz <= top.clocks.gpc_khz);
+        assert!(top.clocks.sys_khz <= top.clocks.gpc_khz);
         for i in 1..n {
             assert!(
                 ladder.get(i).unwrap().clocks.gpc_khz > ladder.get(i - 1).unwrap().clocks.gpc_khz

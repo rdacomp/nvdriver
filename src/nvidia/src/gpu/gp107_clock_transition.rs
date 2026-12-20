@@ -158,19 +158,23 @@ fn point_at_or_above(
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
+/// Slave clock for a master frequency and VBIOS slave ratio. The P-state
+/// `bounds.max_mhz` is only a floor-state limit: during Boost 3.0 the stock
+/// 580.95.05 driver raises XBAR/SYS above it with the master (observed XBAR
+/// 4050-4126 MHz and SYS 3569-3645 MHz at 2100+ MHz GPC where P0 max is
+/// 3695/3417 MHz), so boosted ladder points pass a higher `upper_mhz`.
 pub(crate) fn slave_frequency(
     fll: &[u8],
     mask: u32,
     master_mhz: u16,
     ratio: u8,
     bounds: ClockBounds,
+    upper_mhz: u16,
 ) -> Result<u32, NvStatus> {
     let ratio_mhz = u32::from(master_mhz) * u32::from(ratio) / 100;
-    let target = ratio_mhz.clamp(u32::from(bounds.min_mhz), u32::from(bounds.max_mhz));
+    let target = ratio_mhz.clamp(u32::from(bounds.min_mhz), u32::from(upper_mhz));
     let frequency = gp107_clock_fll::frequency_scale(fll, mask, None)?.round_down(target as u16);
-    if frequency == 0
-        || !(u32::from(bounds.min_mhz)..=u32::from(bounds.max_mhz)).contains(&frequency)
-    {
+    if frequency == 0 || !(u32::from(bounds.min_mhz)..=u32::from(upper_mhz)).contains(&frequency) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     Ok(frequency * 1000)
@@ -229,6 +233,7 @@ pub fn boost_operating_point(
             point.frequency_mhz,
             ratio,
             active.clocks[usize::from(domain)],
+            active.clocks[usize::from(domain)].max_mhz,
         )
     };
     let clocks = FllClocks {
@@ -300,8 +305,39 @@ mod tests {
                 min_mhz,
                 max_mhz,
             };
-            assert_eq!(slave_frequency(&fll, XBAR2CLK, 6, 100, bounds), expected);
+            assert_eq!(
+                slave_frequency(&fll, XBAR2CLK, 6, 100, bounds, max_mhz),
+                expected
+            );
         }
+    }
+
+    #[test]
+    fn boosted_slave_upper_bound_allows_exceeding_the_pstate_maximum() {
+        let mut fll = [0; gp107_clock_fll::GROUP_BYTES];
+        fll[..3].copy_from_slice(&[1, 1, 4]);
+        let xbar = &mut fll[0x30..0x70];
+        xbar[0] = 1;
+        xbar[5] = 16;
+        xbar[0xa..0xc].copy_from_slice(&405u16.to_le_bytes());
+        xbar[0xc] = 1;
+        xbar[0x10..0x14].copy_from_slice(&XBAR2CLK.to_le_bytes());
+        let bounds = ClockBounds {
+            nominal_mhz: 25,
+            min_mhz: 25,
+            max_mhz: 40,
+        };
+        // 100 MHz master at 90%: 75 MHz, above the 40 MHz state maximum. The
+        // rated path clamps to the state maximum; a boosted ladder point
+        // passes a higher upper bound and gets the ratio frequency.
+        assert_eq!(
+            slave_frequency(&fll, XBAR2CLK, 100, 90, bounds, 40),
+            Ok(25_000)
+        );
+        assert_eq!(
+            slave_frequency(&fll, XBAR2CLK, 100, 90, bounds, 100),
+            Ok(75_000)
+        );
     }
 
     #[test]
