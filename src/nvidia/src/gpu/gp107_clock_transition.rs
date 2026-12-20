@@ -5,7 +5,7 @@ use super::{
     gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::{evaluated_point, VfPair},
     gp107_clock_programs::ClockPrograms,
-    gp107_clock_pstate::{ClockBounds, ClockPstates},
+    gp107_clock_pstate::{ClockBounds, ClockPstates, Pstate},
 };
 use nv_rs_abi::NvStatus;
 
@@ -249,6 +249,142 @@ pub fn boost_operating_point(
     Ok(OperatingPoint { clocks, rail })
 }
 
+/// Lowest P8 point below `baseline`: the VBIOS boot P-state's minimum GPC2CLK,
+/// XBAR2CLK and SYS2CLK rounded down to the FLL grid, at the V/F-curve rail for
+/// those clocks.
+///
+/// Stock idles the GPU at this P8 minimum (GTX 1080 Ti VBIOS 86.02.39.00.9E
+/// P8: 278 MHz GPC2CLK, 1088 MHz XBAR2CLK, 1088 MHz SYS2CLK = 139 MHz SM) and
+/// lowers the logic rail with the same descending CLK_0b transition request: the
+/// stock GP107 transition fixture pairs the P8-min clocks with a lower rail than
+/// the baseline request (`668.75 mV` vs `706.25 mV`), and stock 580.95.05 idles
+/// this board at 650.0 mV (VID duty 0x38 on the 300 mV + 6.25 mV-step map).
+/// The rail is therefore the maximum of the evaluated V/F point voltages the
+/// board's PMU VFE returns for the clocks the parked domains keep: GPC at the
+/// P8-min GPC2CLK, MCLK at the P8 nominal 405 MHz and video at the P8 nominal
+/// 1080 MHz (the P8-min request only moves GPC/XBAR/SYS). On this board the
+/// video 1080 MHz V/F point equals the boot rail (693.75 mV), so the guard
+/// keeps the baseline rail until the display clock is also lowered; it drops
+/// the rail only when every parked domain's V/F point is below it. The GPC-only
+/// 450 mV floor is below the memory/video points and requesting it hung the
+/// GP102 on 2026-12-20 (PCIe Completion Timeout, PMU error 0x40). Never lower
+/// the rail below the computed V/F maximum or raise it above `baseline`.
+/// Returns `Ok(None)` when no domain is below the baseline.
+pub fn p8_min_operating_point(
+    rom: &[u8],
+    fll: &[u8],
+    baseline: OperatingPoint,
+    status: &[u8],
+) -> Result<Option<OperatingPoint>, NvStatus> {
+    let pstates = ClockPstates::from_rom(rom)?;
+    let p8 = pstates
+        .state_by_id(pstates.initial_id())
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let Some(clocks) = p8_min_clocks(&p8, fll, baseline.clocks)? else {
+        return Ok(None);
+    };
+    let rail = p8_min_rail(rom, status, &p8, clocks, baseline.rail)?;
+    Ok(Some(OperatingPoint { clocks, rail }))
+}
+
+/// Maximum evaluated V/F point voltage for the domains that stay clocked at
+/// the P8 minimum. GPC uses the target P8-min GPC2CLK; the other master
+/// domains keep their P8 nominal clocks (MCLK 405 MHz, video 1080 MHz).
+fn p8_min_rail(
+    rom: &[u8],
+    status: &[u8],
+    p8: &Pstate,
+    clocks: FllClocks,
+    baseline: LogicRail,
+) -> Result<LogicRail, NvStatus> {
+    let domains = ClockDomains::from_rom(rom)?;
+    let programs = ClockPrograms::from_rom(rom)?;
+    let mut gpc_uv = 0u32;
+    let mut minimum_uv = 0u32;
+    for domain in domains.domains() {
+        if domain.master_index.is_some() || domain.program_range.is_none() {
+            continue;
+        }
+        let target_mhz = if domain.index == GPC_DOMAIN {
+            u16::try_from(clocks.gpc_khz / 1000).map_err(|_| NvStatus::NOT_SUPPORTED)?
+        } else {
+            p8.clocks
+                .get(usize::from(domain.index))
+                .map(|bounds| bounds.nominal_mhz)
+                .ok_or(NvStatus::NOT_SUPPORTED)?
+        };
+        if target_mhz == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let (_, point) = point_at_or_above(&domains, &programs, status, domain.index, target_mhz)?;
+        if domain.index == GPC_DOMAIN {
+            gpc_uv = point.voltage_uv;
+        } else {
+            minimum_uv = minimum_uv.max(point.voltage_uv);
+        }
+    }
+    if gpc_uv == 0 || minimum_uv == 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    if minimum_uv > baseline.target_uv {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    Ok(LogicRail {
+        target_uv: gpc_uv.max(minimum_uv).min(baseline.target_uv),
+        minimum_uv,
+    })
+}
+
+fn p8_min_clocks(
+    p8: &Pstate,
+    fll: &[u8],
+    baseline: FllClocks,
+) -> Result<Option<FllClocks>, NvStatus> {
+    let lower = |domain: usize, mask: u32, baseline_khz: u32| -> Result<u32, NvStatus> {
+        let min_mhz = p8.clocks[domain].min_mhz;
+        if min_mhz == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let scale = gp107_clock_fll::frequency_scale(fll, mask, None)?;
+        let mhz = scale.round_down(min_mhz);
+        if mhz == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let khz = mhz.checked_mul(1000).ok_or(NvStatus::NOT_SUPPORTED)?;
+        Ok(khz.min(baseline_khz))
+    };
+    let clocks = FllClocks {
+        gpc_khz: lower(usize::from(GPC_DOMAIN), GPC2CLK, baseline.gpc_khz)?,
+        xbar_khz: lower(usize::from(XBAR_DOMAIN), XBAR2CLK, baseline.xbar_khz)?,
+        sys_khz: lower(usize::from(SYS_DOMAIN), SYS2CLK, baseline.sys_khz)?,
+    };
+    if clocks == baseline {
+        return Ok(None);
+    }
+    if clocks.gpc_khz > baseline.gpc_khz
+        || clocks.xbar_khz > baseline.xbar_khz
+        || clocks.sys_khz > baseline.sys_khz
+    {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    Ok(Some(clocks))
+}
+
+/// `(min_mhz, max_mhz)` of clock domain `domain` in the VBIOS boot P-state (P8).
+///
+/// The idle park's descending CLK_0b request carries only GPC2CLK, XBAR2CLK and
+/// SYS2CLK; the other P8-bounded domains (HAL domain 4, video domain 7) keep
+/// whatever clock the PMU left them at. This reads their P8 bounds from the same
+/// boot P-state `p8_min_operating_point` uses, for the park diagnostic note.
+pub fn p8_domain_bounds(rom: &[u8], domain: usize) -> Result<(u16, u16), NvStatus> {
+    let pstates = ClockPstates::from_rom(rom)?;
+    let p8 = pstates
+        .state_by_id(pstates.initial_id())
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let bounds = p8.clocks.get(domain).ok_or(NvStatus::NOT_SUPPORTED)?;
+    Ok((bounds.min_mhz, bounds.max_mhz))
+}
+
 /// Restore the FLL clocks, then the logic-rail voltage. Clocks come first and gate the
 /// rail: when the clock restore fails the clocks may still be above what the baseline
 /// voltage supports, so the voltage restore is not attempted and both flags stay set for
@@ -337,6 +473,194 @@ mod tests {
         assert_eq!(
             slave_frequency(&fll, XBAR2CLK, 100, 90, bounds, 100),
             Ok(75_000)
+        );
+    }
+
+    /// Minimal GP102 BIT 'P' v2 ROM whose P8 state bounds every clock domain, as
+    /// the board VBIOS does (P8 id 8, initial_level 7, P0 level 15).
+    fn p8_domain_bounds_rom(bounds: [(u16, u16); 8]) -> std::vec::Vec<u8> {
+        // 3-byte base plus 9 six-byte domain slots (gp107_clock_pstate::PSTATE_BYTES).
+        const PSTATE_BYTES: usize = 3 + 9 * 6;
+        let mut rom = std::vec![0u8; 0x1000];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'P';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        rom[0x200..0x204].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x0500u32.to_le_bytes());
+        // PState 5.0: P8 (lvl 7) and P0 (lvl 15), initial_level = 7.
+        rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 7, 0, 5]);
+        for (slot, lvl) in [(0usize, 7u8), (1, 15)] {
+            let off = 0x30a + slot * PSTATE_BYTES;
+            rom[off] = lvl;
+            for (domain, &(min, max)) in bounds.iter().enumerate() {
+                let co = off + 3 + domain * 6;
+                let (nominal, min, max) = if slot == 0 {
+                    (max, min, max)
+                } else {
+                    (3822, 3822, 3822)
+                };
+                rom[co..co + 2].copy_from_slice(&nominal.to_le_bytes());
+                let limits = u32::from(min) | (u32::from(max) << 14);
+                rom[co + 2..co + 6].copy_from_slice(&limits.to_le_bytes());
+            }
+            // PCIe domain (slot 8) stores a rate code, not MHz.
+            let pcie = off + 3 + 8 * 6;
+            rom[pcie..pcie + 6].fill(0);
+        }
+        // VPState 2.0 at 0x500: 3 records, boost index 0 (P0 level 15), no turbo.
+        rom[0x500..0x508].copy_from_slice(&[0x20, 0x10, 1, 3, 4, 10, 0, 0xff]);
+        rom[0x510] = 15;
+        rom[0x510 + 41] = 0xff;
+        rom[0x510 + 82] = 0xff;
+        rom
+    }
+
+    #[test]
+    fn p8_domain_bounds_reads_the_boot_pstate_bounds_of_every_domain() {
+        let bounds = [
+            (278, 1215),  // GPC2CLK
+            (1088, 1215), // XBAR2CLK
+            (405, 405),   // MCLK
+            (1088, 1215), // SYS2CLK
+            (810, 1296),  // HAL domain 4
+            (0, 0),
+            (0, 0),
+            (405, 1080), // video domain 7
+        ];
+        let rom = p8_domain_bounds_rom(bounds);
+        for (domain, expected) in bounds.into_iter().enumerate() {
+            assert_eq!(
+                p8_domain_bounds(&rom, domain),
+                Ok(expected),
+                "domain {domain}"
+            );
+        }
+        assert_eq!(p8_domain_bounds(&rom, 9), Err(NvStatus::NOT_SUPPORTED));
+        // A ROM without the Perf token is refused, not answered zero.
+        assert_eq!(p8_domain_bounds(&[], 4), Err(NvStatus::INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn p8_minimum_operating_point_rounds_to_the_fll_grid_and_keeps_the_p8_rail() {
+        use super::super::gp107_clock_pstate::PcieBounds;
+
+        let mut fll = [0; gp107_clock_fll::GROUP_BYTES];
+        fll[..3].copy_from_slice(&[1, 1, 4]);
+        for (index, mask) in [GPC2CLK, XBAR2CLK, SYS2CLK].into_iter().enumerate() {
+            let row = &mut fll[0x30 + index * 0x40..0x30 + (index + 1) * 0x40];
+            row[0] = 1;
+            row[5] = 16;
+            row[0xa..0xc].copy_from_slice(&405u16.to_le_bytes());
+            row[0xc] = 1;
+            row[0x10..0x14].copy_from_slice(&mask.to_le_bytes());
+        }
+        // GTX 1080 Ti VBIOS 86.02.39.00.9E P8 (id 8): GPC2CLK 278..=1215,
+        // XBAR2CLK 1088..=1215, SYS2CLK 1088..=1215 MHz.
+        let mut p8 = Pstate {
+            id: 8,
+            clocks: core::array::from_fn(|_| ClockBounds {
+                nominal_mhz: 0,
+                min_mhz: 0,
+                max_mhz: 0,
+            }),
+            pcie: PcieBounds {
+                nominal: 0,
+                min: 0,
+                max: 0,
+            },
+        };
+        p8.clocks[usize::from(GPC_DOMAIN)] = ClockBounds {
+            nominal_mhz: 1215,
+            min_mhz: 278,
+            max_mhz: 1215,
+        };
+        p8.clocks[usize::from(XBAR_DOMAIN)] = ClockBounds {
+            nominal_mhz: 1215,
+            min_mhz: 1088,
+            max_mhz: 1215,
+        };
+        p8.clocks[usize::from(SYS_DOMAIN)] = ClockBounds {
+            nominal_mhz: 1215,
+            min_mhz: 1088,
+            max_mhz: 1215,
+        };
+        let baseline = FllClocks {
+            gpc_khz: 1_215_000,
+            xbar_khz: 1_215_000,
+            sys_khz: 1_215_000,
+        };
+        let deep = p8_min_clocks(&p8, &fll, baseline).unwrap();
+        assert_eq!(
+            deep,
+            Some(FllClocks {
+                gpc_khz: 278_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            })
+        );
+        // A P8 minimum off the FLL grid rounds down to it (278.4375 MHz grid).
+        p8.clocks[usize::from(GPC_DOMAIN)].min_mhz = 280;
+        assert_eq!(
+            p8_min_clocks(&p8, &fll, baseline).unwrap().unwrap().gpc_khz,
+            278_000
+        );
+        // A baseline already at or below the P8 minimum needs no step.
+        let deep_clocks = FllClocks {
+            gpc_khz: 278_000,
+            xbar_khz: 1_088_000,
+            sys_khz: 1_088_000,
+        };
+        assert_eq!(p8_min_clocks(&p8, &fll, deep_clocks), Ok(None));
+        // Missing domain scale is refused rather than guessing a frequency.
+        let mut missing = fll;
+        missing[0x30 + 2 * 0x40] = 0;
+        assert_eq!(
+            p8_min_clocks(&p8, &missing, baseline),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // The deep idle target's descending request encodes SYS, XBAR, GPC with
+        // the unchanged P8 rail, as the stock P8-min transition does.
+        let rail = LogicRail {
+            target_uv: 693_750,
+            minimum_uv: 693_750,
+        };
+        let mut packet = [0u8; REQUEST_BYTES];
+        deep_clocks.clock_request(rail, false, &mut packet).unwrap();
+        for (slot, domain, khz) in [
+            (0, SYS2CLK, 1_088_000u32),
+            (1, XBAR2CLK, 1_088_000),
+            (2, GPC2CLK, 278_000),
+        ] {
+            let start = 0x14 + slot * 12;
+            assert_eq!(
+                u32::from_le_bytes(packet[start..start + 4].try_into().unwrap()),
+                domain
+            );
+            assert_eq!(
+                u32::from_le_bytes(packet[start + 4..start + 8].try_into().unwrap()),
+                khz
+            );
+        }
+        assert_eq!(
+            u32::from_le_bytes(packet[0xac..0xb0].try_into().unwrap()),
+            693_750
+        );
+        assert_eq!(
+            u32::from_le_bytes(packet[0xb0..0xb4].try_into().unwrap()),
+            693_750
         );
     }
 
@@ -582,5 +906,239 @@ mod tests {
             Ok(())
         );
         assert!(log.is_empty());
+    }
+
+    /// BIT P (P8/P0) + BIT C (nine domains, 30 clock programs) ROM with a P8
+    /// state whose GPC/XBAR/SYS minimums are 278/1088/1088 MHz, MCLK 405 MHz
+    /// and video nominal 1080 MHz.
+    fn p8_rail_rom() -> std::vec::Vec<u8> {
+        const PSTATE_BYTES: usize = 3 + 9 * 6;
+        let mut rom = std::vec![0u8; 0x2000];
+        let bit = 0x100usize;
+        rom[bit..bit + 12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 2, 0]);
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'P', 2, 0x40, 0, 0x00, 0x02]);
+        rom[bit + 18..bit + 24].copy_from_slice(&[b'C', 2, 0x1c, 0, 0x40, 0x02]);
+        // P token data at 0x200: pstate table at 0x300, VPState at 0x500.
+        rom[0x200..0x204].copy_from_slice(&0x300u32.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x500u32.to_le_bytes());
+        rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 7, 0, 5]);
+        let bounds = [
+            (278u16, 1215u16),
+            (1088, 1215),
+            (405, 405),
+            (1088, 1215),
+            (810, 1296),
+            (0, 0),
+            (0, 0),
+            (405, 1080),
+        ];
+        for (slot, level) in [(0usize, 7u8), (1, 15)] {
+            let off = 0x30a + slot * PSTATE_BYTES;
+            rom[off] = level;
+            for (domain, &(min, max)) in bounds.iter().enumerate() {
+                let co = off + 3 + domain * 6;
+                let (nominal, min, max) = if slot == 0 {
+                    (max, min, max)
+                } else {
+                    (3822, 3822, 3822)
+                };
+                rom[co..co + 2].copy_from_slice(&nominal.to_le_bytes());
+                let limits = u32::from(min) | (u32::from(max) << 14);
+                rom[co + 2..co + 6].copy_from_slice(&limits.to_le_bytes());
+            }
+            let pcie = off + 3 + 8 * 6;
+            rom[pcie..pcie + 6].fill(0);
+        }
+        rom[0x500..0x508].copy_from_slice(&[0x20, 0x10, 1, 3, 4, 10, 0, 0xff]);
+        rom[0x510] = 15;
+        rom[0x510 + 41] = 0xff;
+        rom[0x510 + 82] = 0xff;
+        // C token data at 0x240: clocks table 0x700, programs 0x800.
+        rom[0x248..0x24c].copy_from_slice(&0x700u32.to_le_bytes());
+        rom[0x24c..0x250].copy_from_slice(&0x800u32.to_le_bytes());
+        rom[0x700..0x707].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 0x03]);
+        let usages = [1u8, 2, 1, 2, 2, 0, 0, 1, 2];
+        let ranges = [
+            (12u8, 12u8),
+            (25, 25),
+            (7, 11),
+            (26, 26),
+            (13, 19),
+            (0xff, 0xff),
+            (0xff, 0xff),
+            (0, 6),
+            (20, 24),
+        ];
+        let masters = [0u8, 0, 0, 0, 7, 0, 0, 0, 2];
+        for (index, (usage, (first, last))) in usages.into_iter().zip(ranges).enumerate() {
+            let row = &mut rom[0x707 + index * 9..0x707 + (index + 1) * 9];
+            row[0] = usage;
+            row[1] = first;
+            row[2] = last;
+            row[3] = masters[index];
+        }
+        rom[0x800..0x808].copy_from_slice(&[0x10, 8, 13, 30, 3, 4, 2, 1]);
+        let mut program = |index: usize, flags: u8, max_mhz: u16, vfe: u8| {
+            let row = &mut rom[0x808 + index * 27..0x808 + (index + 1) * 27];
+            row[0] = flags;
+            row[1..3].copy_from_slice(&max_mhz.to_le_bytes());
+            row[25] = vfe;
+        };
+        for (index, (max_mhz, vfe)) in [
+            (405u16, 23u8),
+            (540, 27),
+            (648, 31),
+            (810, 35),
+            (945, 39),
+            (1080, 43),
+            (1325, 47),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            program(index, 0x01, max_mhz, vfe);
+        }
+        for (index, (max_mhz, vfe)) in [
+            (405u16, 71u8),
+            (810, 54),
+            (3003, 53),
+            (5005, 52),
+            (5505, 51),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            program(7 + index, 0x01, max_mhz, vfe);
+        }
+        program(12, 0xa0, 3822, 8);
+        drop(program);
+        rom
+    }
+
+    fn p8_rail_fll() -> [u8; gp107_clock_fll::GROUP_BYTES] {
+        let mut fll = [0; gp107_clock_fll::GROUP_BYTES];
+        fll[..3].copy_from_slice(&[1, 1, 4]);
+        for (index, mask) in [GPC2CLK, XBAR2CLK, SYS2CLK].into_iter().enumerate() {
+            let row = &mut fll[0x30 + index * 0x40..0x30 + (index + 1) * 0x40];
+            row[0] = 1;
+            row[5] = 16;
+            row[0xa..0xc].copy_from_slice(&405u16.to_le_bytes());
+            row[0xc] = 1;
+            row[0x10..0x14].copy_from_slice(&mask.to_le_bytes());
+        }
+        fll
+    }
+
+    fn p8_rail_status(video_1080_uv: u32) -> std::vec::Vec<u8> {
+        const STATUS_BYTES: usize = 0x110 + 2048 * 0xa0;
+        let mut status = std::vec![0u8; STATUS_BYTES];
+        status[..3].copy_from_slice(&[5, 0xff, 5]);
+        fn set_point(status: &mut [u8], index: usize, frequency: u16, uv: u32) {
+            status[8 + index / 8] |= 1 << (index % 8);
+            let row = 0x110 + index * 0xa0;
+            status[row] = 3;
+            status[row + 12..row + 14].copy_from_slice(&frequency.to_le_bytes());
+            status[row + 16..row + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        // GPC program 12 (FLL): 80 points, the lowest at 607 MHz / 450 mV.
+        for index in 0..80usize {
+            set_point(
+                &mut status,
+                index,
+                607 + (index as u16) * 38,
+                450_000 + (index as u32) * 10_000,
+            );
+        }
+        // MCLK programs 7..11: points 80..84, 405 MHz at 600 mV.
+        for (offset, (frequency, uv)) in [
+            (405u16, 600_000u32),
+            (810, 650_000),
+            (3003, 700_000),
+            (5005, 800_000),
+            (5505, 850_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            set_point(&mut status, 80 + offset, frequency, uv);
+        }
+        // Video programs 0..6: points 85..91, 1080 MHz at the caller's voltage.
+        for (offset, frequency) in [405u16, 540, 648, 810, 945, 1080, 1325]
+            .into_iter()
+            .enumerate()
+        {
+            let uv = if frequency == 1080 {
+                video_1080_uv
+            } else if frequency > 1080 {
+                video_1080_uv + 50_000
+            } else {
+                600_000 + (offset as u32) * 10_000
+            };
+            set_point(&mut status, 85 + offset, frequency, uv);
+        }
+        status
+    }
+
+    #[test]
+    fn p8_minimum_rail_is_the_max_vf_voltage_of_the_parked_domains() {
+        let rom = p8_rail_rom();
+        let fll = p8_rail_fll();
+        let baseline = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 1_215_000,
+                xbar_khz: 1_215_000,
+                sys_khz: 1_215_000,
+            },
+            rail: LogicRail {
+                target_uv: 693_750,
+                minimum_uv: 693_750,
+            },
+        };
+        let status = p8_rail_status(650_000);
+        let point = p8_min_operating_point(&rom, &fll, baseline, &status)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            point.clocks,
+            FllClocks {
+                gpc_khz: 278_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            }
+        );
+        // GPC 278 MHz picks the 450 mV floor, MCLK 405 MHz 600 mV, video 1080 MHz
+        // 650 mV; the non-GPC maximum is the binding rail.
+        assert_eq!(
+            point.rail,
+            LogicRail {
+                target_uv: 650_000,
+                minimum_uv: 650_000,
+            }
+        );
+        // A V/F point above the boot rail is refused rather than lowering under it.
+        let high = p8_rail_status(700_000);
+        assert_eq!(
+            p8_min_operating_point(&rom, &fll, baseline, &high),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        // Missing VF status is refused (no blind rail lowering).
+        let empty = std::vec![0u8; 0x110 + 2048 * 0xa0];
+        assert_eq!(
+            p8_min_operating_point(&rom, &fll, baseline, &empty),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        // A baseline already at the P8 minimum needs no step.
+        let deep_baseline = OperatingPoint {
+            clocks: point.clocks,
+            rail: baseline.rail,
+        };
+        assert_eq!(
+            p8_min_operating_point(&rom, &fll, deep_baseline, &status),
+            Ok(None)
+        );
     }
 }

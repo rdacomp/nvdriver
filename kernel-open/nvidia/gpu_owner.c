@@ -86,6 +86,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     bool runtime_fast_tick;
+    bool runtime_wake_tick;
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
@@ -913,11 +914,11 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
-MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397)");
+MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397; also parks a GP102 Boost 3.0 runtime at the VBIOS P8 minimum clocks: 139 MHz core (278 MHz GPC2CLK), 1088 MHz XBAR/SYS, 405 MHz MCLK, boot rail 693.75 mV, GP102 BLCG/SLCG clock gating loaded, with idle_pcie_gen=1 the PCIe link at Gen1, ~17.6 W on GTX 1080 Ti, while a CUDA boost owner is held but the GPU is idle)");
 bool nv_rs_idle_pstate(void) { return READ_ONCE(idle_pstate); }
 static unsigned int idle_pstate_delay_s = 5;
 module_param(idle_pstate_delay_s, uint, 0644);
-MODULE_PARM_DESC(idle_pstate_delay_s, "Consecutive idle seconds before idle_pstate steps down clocks (default 5, #169)");
+MODULE_PARM_DESC(idle_pstate_delay_s, "Consecutive idle seconds before idle_pstate steps down clocks (default 5, #169; GP102 Boost 3.0 idle park steps to the P8 minimum clocks and polls GPU activity every 20 ms while parked)");
 u32 nv_rs_idle_pstate_delay_s(void) { return READ_ONCE(idle_pstate_delay_s); }
 static unsigned int idle_pstate_gpc_khz = 0;
 module_param(idle_pstate_gpc_khz, uint, 0644);
@@ -925,7 +926,7 @@ MODULE_PARM_DESC(idle_pstate_gpc_khz, "Explicit idle GPC clock floor in kHz for 
 u32 nv_rs_idle_pstate_gpc_khz(void) { return READ_ONCE(idle_pstate_gpc_khz); }
 static bool idle_pcie_gen = false;
 module_param(idle_pcie_gen, bool, 0644);
-MODULE_PARM_DESC(idle_pcie_gen, "Opt-in PCIe Gen1 downstep during idle_pstate LowPower and Gen3 restore on wake (default 0, #397)");
+MODULE_PARM_DESC(idle_pcie_gen, "Opt-in PCIe Gen1 downstep during the idle_pstate LowPower/GP102 idle park and restore on wake (default 0, #397)");
 bool nv_rs_idle_pcie_gen(void) { return READ_ONCE(idle_pcie_gen); }
 static unsigned int pascal_tlb_ack = 1;
 module_param(pascal_tlb_ack, uint, 0400);
@@ -1824,13 +1825,15 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
-     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
+     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
+     * A GP102 Boost 3.0 idle park raises the wake poll to 20 ms so new work wakes
+     * the P8 baseline before a request has run long at the low clock. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                 READ_ONCE(owner->runtime_hshub_req) ||
                                 READ_ONCE(owner->runtime_clock_pending),
-                            msecs_to_jiffies(200));
+                            msecs_to_jiffies(READ_ONCE(owner->runtime_wake_tick) ? 20 : 200));
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1928,8 +1931,11 @@ void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available)
         return;
     mutex_lock(&owner->runtime_clock_lock);
     owner->runtime_clock_available = available && !READ_ONCE(owner->runtime_stop_req);
-    if (owner->runtime_clock_available)
+    if (owner->runtime_clock_available) {
         owner->runtime_clock_tick = jiffies + msecs_to_jiffies(1000);
+    } else {
+        WRITE_ONCE(owner->runtime_wake_tick, false);
+    }
     mutex_unlock(&owner->runtime_clock_lock);
 }
 
@@ -1962,6 +1968,26 @@ void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast)
     mutex_unlock(&owner->runtime_clock_lock);
 }
 
+void nv_rs_runtime_set_wake_tick(struct nv_rs_pci *pci, bool wake)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned long wake_tick;
+
+    if (!owner)
+        return;
+    WRITE_ONCE(owner->runtime_wake_tick, wake);
+    if (!wake)
+        return;
+    /* The pending deadline was armed with the slow or fast period: pull it in so
+     * the first wake sample comes 20 ms after parking. The caller is the runtime
+     * worker, whose next park waits with the wake period. */
+    wake_tick = jiffies + msecs_to_jiffies(20);
+    mutex_lock(&owner->runtime_clock_lock);
+    if (time_after(owner->runtime_clock_tick, wake_tick))
+        owner->runtime_clock_tick = wake_tick;
+    mutex_unlock(&owner->runtime_clock_lock);
+}
+
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1972,7 +1998,9 @@ bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
     mutex_lock(&owner->runtime_clock_lock);
     if (owner->runtime_clock_available && !READ_ONCE(owner->runtime_stop_req) &&
         time_after_eq(jiffies, owner->runtime_clock_tick)) {
-        owner->runtime_clock_tick = jiffies + msecs_to_jiffies(READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000);
+        unsigned int period_ms = READ_ONCE(owner->runtime_wake_tick) ? 20 :
+                                 (READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000);
+        owner->runtime_clock_tick = jiffies + msecs_to_jiffies(period_ms);
         due = true;
     }
     mutex_unlock(&owner->runtime_clock_lock);
@@ -2273,6 +2301,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
     WRITE_ONCE(owner->runtime_fast_tick, false);
+    WRITE_ONCE(owner->runtime_wake_tick, false);
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -2368,6 +2397,7 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
     smp_store_release(&owner->runtime_started, false);
     owner->runtime_clock_available = false;
     WRITE_ONCE(owner->runtime_fast_tick, false);
+    WRITE_ONCE(owner->runtime_wake_tick, false);
     WRITE_ONCE(owner->runtime_stop_req, true);
     if (owner->runtime_clock_pending) {
         /* A request already taken by the worker still completes there. */

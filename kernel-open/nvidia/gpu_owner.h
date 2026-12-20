@@ -224,6 +224,7 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast);
+void nv_rs_runtime_set_wake_tick(struct nv_rs_pci *pci, bool wake);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);

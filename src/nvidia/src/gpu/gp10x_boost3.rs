@@ -1724,6 +1724,22 @@ impl Boost3Ladder {
         best
     }
 
+    /// Operating point a parked GPU wakes to: the ladder point at or below `saved`
+    /// whose voltage fits `cap_uv`, never below the rated entry. Waking straight to
+    /// the saved boosted point avoids climbing the ladder again from rated after idle.
+    pub fn select_wake_point(&self, saved: OperatingPoint, cap_uv: u32) -> OperatingPoint {
+        let fallback = self.rated_point().unwrap_or(saved);
+        if self.is_empty() {
+            return fallback;
+        }
+        let last = self.len().saturating_sub(1);
+        let rated = self.rated_idx().min(last);
+        let saved_idx = self.index_at_or_below(saved.clocks.gpc_khz).min(last);
+        let cap_idx = self.cap_index_for_voltage(cap_uv).min(last);
+        let idx = saved_idx.min(cap_idx).max(rated).min(last);
+        self.get(idx).unwrap_or(fallback)
+    }
+
     #[inline(never)]
     pub fn populate_from_curve(
         &mut self,
@@ -5471,5 +5487,58 @@ mod tests {
             ladder.cap_index_for_voltage(MAX_BOOST3_VOLTAGE_UV + 50_000),
             ladder.rated_idx()
         );
+    }
+
+    #[test]
+    fn select_wake_point_keeps_the_saved_boost_without_ramping_from_rated() {
+        let mut ladder = Boost3Ladder::empty();
+        let points = [
+            (1_000_000, 800_000),
+            (2_800_000, 900_000),
+            (3_600_000, 1_000_000),
+            (4_200_000, 1_062_500),
+        ];
+        for (i, &(gpc_khz, target_uv)) in points.iter().enumerate() {
+            ladder.points[i] = OperatingPoint {
+                clocks: FllClocks {
+                    gpc_khz,
+                    xbar_khz: gpc_khz,
+                    sys_khz: gpc_khz,
+                },
+                rail: LogicRail {
+                    target_uv,
+                    minimum_uv: 800_000,
+                },
+            };
+        }
+        ladder.len = points.len();
+        ladder.rated_idx = 1;
+        let rated = ladder.rated_point().unwrap();
+        let top = ladder.get(3).unwrap();
+
+        // A wake with the saved top point and enough voltage headroom keeps the top
+        // point: no re-climb from the rated entry after idle.
+        assert_eq!(ladder.select_wake_point(top, 1_068_750), top);
+        // A voltage cap clamps the wake point to the highest ladder entry that fits.
+        assert_eq!(
+            ladder.select_wake_point(top, 1_030_000),
+            ladder.get(2).unwrap()
+        );
+        // A saved point between ladder entries rounds down to the entry it ran at.
+        let mut between = top;
+        between.clocks.gpc_khz = 3_900_000;
+        assert_eq!(
+            ladder.select_wake_point(between, 1_068_750),
+            ladder.get(2).unwrap()
+        );
+        // A saved point below rated never wakes below the rated entry.
+        let mut sub_rated = rated;
+        sub_rated.clocks.gpc_khz = 2_000_000;
+        assert_eq!(ladder.select_wake_point(sub_rated, 1_068_750), rated);
+        // A cap below the rated voltage still floors at the rated entry.
+        assert_eq!(ladder.select_wake_point(top, 850_000), rated);
+        // An empty ladder falls back to the point it was handed (no rated entry exists).
+        let empty = Boost3Ladder::empty();
+        assert_eq!(empty.select_wake_point(top, 1_068_750), top);
     }
 }

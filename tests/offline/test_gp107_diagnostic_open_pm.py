@@ -111,6 +111,7 @@ struct nv_rs_gpu_owner {
     bool runtime_hshub_req;
     int runtime_hshub_rc;
     bool runtime_fast_tick;
+    bool runtime_wake_tick;
     int runtime_error;
 };
 
