@@ -1,15 +1,18 @@
 //! GP102 Boost 3.0 idle-park state machine and GPU-activity decode.
 //!
 //! Stock idles a GPU with an open CUDA context at P8 (low core clock, 405 MHz memory,
-//! boot rail). The GP102 Boost 3.0 runtime keeps P0 and the boosted ladder as long as
-//! the CUDA Subdevice holds its PERF_BOOST reference, so a resident model between
-//! requests stays at ~2088 MHz / 5508 MHz / ~117 W. The runtime clock uses this state
-//! machine to park at the verified P8 baseline after `idle_pstate_delay_s` of no GPU
-//! activity and to wake back to the saved boosted point on the first activity sample.
+//! stock P8 host divider and 650 mV rail). The GP102 Boost 3.0 runtime keeps P0 and the
+//! boosted ladder as long as the CUDA Subdevice holds its PERF_BOOST reference, so a
+//! resident model between requests stays at ~2088 MHz / 5508 MHz / ~117 W. The runtime
+//! clock uses this state machine to park at the verified P8 baseline (then at the VBIOS
+//! P8 minimum clocks with the stock divider/rail step when the V/F guard accepts it)
+//! after `idle_pstate_delay_s` of no GPU activity, with or without a held boost owner,
+//! and to wake back to the saved boosted point on the first activity sample.
 //!
-//! The activity sample comes from two BAR0 status words that
-//! `rmapi_node::update_live_telemetry` already uses for GP102 hwmon utilization:
-//! `NV_PGRAPH_STATUS` and bit 31 of `NV_PFIFO_ENGINE_STATUS`.
+//! The activity sample comes from the BAR0 status words that
+//! `rmapi_node::update_live_telemetry` already uses for GP102 hwmon utilization
+//! (`NV_PGRAPH_STATUS` and bit 31 of `NV_PFIFO_ENGINE_STATUS`), gated by
+//! `PMC_ENABLE` bit 12 and `NV_PGRAPH_CUR_CTX` bit 31.
 
 /// Poll interval while parked, in milliseconds. `kernel-open/nvidia/gpu_owner.c`
 /// uses the same interval for `nv_rs_runtime_set_wake_tick`.
@@ -70,8 +73,9 @@ pub fn decode_register_activity(
     Some(gr & 1 != 0 || (eng & ENGINE_STATUS_BUSY) != 0)
 }
 
-/// Parks after `delay_s` of quiet samples while an owner holds boost demand; wakes on
-/// the first non-quiet sample. Times are monotonic nanoseconds from the runtime tick.
+/// Parks after `delay_s` of quiet samples while the runtime is idle (with or without
+/// a held boost owner); wakes on the first non-quiet sample. Times are monotonic
+/// nanoseconds from the runtime tick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IdleParkGovernor {
     mode: IdleParkMode,

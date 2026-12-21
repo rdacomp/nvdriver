@@ -914,7 +914,7 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
-MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397; also parks a GP102 Boost 3.0 runtime at the VBIOS P8 minimum clocks: 139 MHz core (278 MHz GPC2CLK), 1088 MHz XBAR/SYS, 405 MHz MCLK, boot rail 693.75 mV, GP102 BLCG/SLCG clock gating loaded, with idle_pcie_gen=1 the PCIe link at Gen1, ~17.6 W on GTX 1080 Ti, while a CUDA boost owner is held but the GPU is idle)");
+MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397; also parks a GP102 Boost 3.0 runtime at the VBIOS P8 minimum clocks: 139 MHz core (278 MHz GPC2CLK), 1088 MHz XBAR/SYS, 405 MHz MCLK, stock P8 host-divider step and 650 mV rail when the evaluated V/F guard accepts it (693.75 mV boot rail floor), GP102 BLCG/SLCG clock gating loaded, with idle_pcie_gen=1 the PCIe link at Gen1, ~17.1-17.4 W on GTX 1080 Ti, with or without a held CUDA boost owner)");
 bool nv_rs_idle_pstate(void) { return READ_ONCE(idle_pstate); }
 static unsigned int idle_pstate_delay_s = 5;
 module_param(idle_pstate_delay_s, uint, 0644);
