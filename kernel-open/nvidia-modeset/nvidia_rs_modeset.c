@@ -8530,6 +8530,20 @@ static bool kms_crc_stop(struct nv_rs_kms_device *dev, u32 hbase)
 	return kms_core_update_sync(dev);
 }
 
+/* Stock uses notifier index 0 for both CRC updates (nvEvoUpdateAndKickOff,
+ * ogkm-620.85.02 nvkms-evo.c:492). A FINISHED seen after an unconfirmed start
+ * may be that start's delayed completion: the shared word cannot tell which
+ * update wrote it. Ring order means a latched stop implies the start latched,
+ * so a second stop issued after that FINISHED is unambiguous. */
+static bool kms_crc_stop_after_unconfirmed_start(struct nv_rs_kms_device *dev,
+						u32 hbase, bool started,
+						bool stopped)
+{
+	if (!started && stopped)
+		return kms_crc_stop(dev, hbase);
+	return stopped;
+}
+
 /* Stock nvReadCRC32Evo: point the head at the CRC notifier and select the output
  * (EvoStartHeadCRC32CaptureC3), one synchronous core update (it produces one entry), then
  * unselect it and drop the notifier (EvoStopHeadCRC32CaptureC3) with a second synchronous update,
@@ -8553,7 +8567,9 @@ static int kms_capture_crc32(struct nv_rs_kms_device *dev, u32 head)
 	    !dev->notify_ready || !hs->hw_active || !hs->crc_notifier_ready ||
 	    !hs->crc_notifier_ctxdma || !hs->crc_notifier_buf.cpu_va)
 		return -ENODEV;
-	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 224U))
+	/* Worst path: pending retry (two stops), start, stop, and a confirm stop
+	 * after an unconfirmed start. Each stop+sync is 56 bytes; start+sync is 56. */
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 288U))
 		{
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u: no core ring space for CRC capture\n", head);
 		return -EBUSY;
@@ -8562,7 +8578,11 @@ static int kms_capture_crc32(struct nv_rs_kms_device *dev, u32 head)
 	 * (EvoCheckNotifier, nvReadCRC32Evo). Ours is per head and reused, so an unconfirmed stop
 	 * is retried here, and capture is not armed again or the notifier cleared until it latches. */
 	if (hs->crc_stop_pending) {
-		if (!kms_crc_stop(dev, hbase)) {
+		stopped = kms_crc_stop(dev, hbase);
+		/* The previous start may still have been unconfirmed. */
+		stopped = kms_crc_stop_after_unconfirmed_start(dev, hbase, false,
+							      stopped);
+		if (!stopped) {
 			pr_warn_ratelimited("nvidia_rs_modeset: head %u: pending CRC stop still not FINISHED; not capturing\n",
 					head);
 			return -ETIMEDOUT;
@@ -8584,10 +8604,14 @@ static int kms_capture_crc32(struct nv_rs_kms_device *dev, u32 head)
 	started = kms_core_update_sync(dev);
 	/* Stop even when the start did not complete: an armed head never stops writing. */
 	stopped = kms_crc_stop(dev, hbase);
+	stopped = kms_crc_stop_after_unconfirmed_start(dev, hbase, started, stopped);
 	hs->crc_stop_pending = !stopped;
 	if (!started)
 		{
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u: CRC start update not FINISHED in 3 s\n", head);
+		if (!stopped)
+			pr_warn_ratelimited("nvidia_rs_modeset: head %u: CRC stop update not FINISHED in 3 s; capture may still run\n",
+					head);
 		return -ETIMEDOUT;
 	}
 	if (!stopped)
