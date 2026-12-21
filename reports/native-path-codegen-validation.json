@@ -47,15 +47,15 @@
       360
     ],
     [
+      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
+      344
+    ],
+    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
       344
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
-      344
-    ],
-    [
-      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
       344
     ],
     [
@@ -71,15 +71,15 @@
       312
     ],
     [
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
+      296
+    ],
+    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push",
       296
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::send_gmc_until",
-      296
-    ],
-    [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
       296
     ],
     [
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "49da8fbcdbeccf10149a7b08dd7b5b795669bf74efc6731d463e28720ae6388f",
+  "object_sha256": "391464dec78acefc431c5b0b22f222737a14c10af98fc6e2fce07488e5e67fd1",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
