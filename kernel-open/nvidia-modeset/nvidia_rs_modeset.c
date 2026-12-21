@@ -1388,14 +1388,6 @@ static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 	return st == 0U || st == 0x57U;
 }
 
-/* A display path that fails says why, named by the failing function (nvd-j8t.21). */
-#define kms_fail(rc, fmt, ...)                                                          \
-	({                                                                              \
-		pr_warn_ratelimited("nvidia_rs_modeset: %s: " fmt "\n", __func__,       \
-				    ##__VA_ARGS__);                                     \
-		(rc);                                                                   \
-	})
-
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
 	(void)kms_rm_free_status(h_root, h_parent, h_old);

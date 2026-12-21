@@ -4205,9 +4205,10 @@ typedef int32_t s32;
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
 #endif
-#define pr_warn(...) ((void)0)
+static void pr_info(const char *fmt, ...) {{ (void)fmt; }}
+#define pr_warn pr_info
 static u32 warnings;
-#define pr_warn_ratelimited(...) ((void)warnings++)
+#define pr_warn_ratelimited(...) (warnings++, pr_info(__VA_ARGS__))
 static int nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
