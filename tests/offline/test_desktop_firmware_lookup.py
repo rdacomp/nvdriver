@@ -195,8 +195,15 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0, device)
             self.assertIn(f"family {family}) cannot boot under driver release 615.71.09", refused.stderr)
         self.assertEqual(run("0x1e87").returncode, 0)
-        # admitted; what remains is its 580 SEC2 scrubber set, which this test does not install
-        self.assertNotIn("cannot boot under driver release", run("0x2684").stderr)
+        # admitted; what remains is its 580 SEC2 scrubber set, which this test does not install and the 615 package
+        # does not carry: the message names the extractor, not that package
+        ada = run("0x2684")
+        self.assertNotEqual(ada.returncode, 0)
+        self.assertNotIn("cannot boot under driver release", ada.stderr)
+        self.assertIn("scrubber-580.bin (missing)", ada.stderr)
+        self.assertIn("extract_gsp_boot_ucode.py", ada.stderr)
+        self.assertIn("--chip ad102", ada.stderr)
+        self.assertNotIn("driver package installs them", ada.stderr)
 
     def test_the_desktop_selects_the_gb20x_release(self):
         """The GB20x FSP/FMC lookup above is reachable: the desktop scripts select a compiled-in 620 profile."""
