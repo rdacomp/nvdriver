@@ -1063,7 +1063,7 @@ impl DmaMapLedger {
 
     /// Marks an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)` as `needs_sync = true`,
     /// returning `Some(true)` if transitioned `false -> true`, `Some(false)` if already
-    /// `needs_sync == true`, or `None` if absent or another DMA mapping is registered on
+    /// `needs_sync == true`, or `None` if absent, abandoned, or another DMA mapping is registered on
     /// `alloc_ptr` (leaving the record unchanged).
     pub fn mark_needs_sync_checked(
         slots: &mut [Option<DmaMapRecord>],
@@ -1080,7 +1080,7 @@ impl DmaMapLedger {
                 break;
             };
             if rec.alloc_ptr == alloc_ptr {
-                if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr && !rec.abandoned {
                     target = Some(i);
                 } else {
                     return None;
@@ -1111,7 +1111,7 @@ impl DmaMapLedger {
 
     /// Clears `needs_sync` on an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)`,
     /// returning `Some(true)` if transitioned `true -> false`, `Some(false)` if already
-    /// `needs_sync == false`, or `None` if absent. Used to unwind a failed batch that promoted
+    /// `needs_sync == false`, or `None` if absent or abandoned. Used to unwind a failed batch that promoted
     /// a pre-existing DMA record before failing on a later page.
     pub fn clear_needs_sync_checked(
         slots: &mut [Option<DmaMapRecord>],
@@ -1127,6 +1127,9 @@ impl DmaMapLedger {
                 break;
             };
             if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                if rec.abandoned {
+                    return None;
+                }
                 let transitioned = rec.needs_sync;
                 rec.needs_sync = false;
                 return Some(transitioned);
@@ -1226,22 +1229,27 @@ impl DmaMapLedger {
 
     /// Marks every DMA map attached to `alloc_ptr` as abandoned so alias admission
     /// checks continue to see the installed mapping while device teardown skips it.
-    pub fn mark_abandoned_for_alloc(slots: &mut [Option<DmaMapRecord>], alloc_ptr: usize) -> usize {
+    /// Returns how many records it marked and how many of those had `needs_sync`.
+    pub fn mark_abandoned_for_alloc(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+    ) -> (usize, usize) {
         if alloc_ptr == 0 || slots.is_empty() {
-            return 0;
+            return (0, 0);
         }
-        let mut count = 0usize;
+        let (mut count, mut needs_sync) = (0usize, 0usize);
         for i in Self::probe(slots.len(), alloc_ptr) {
             match &mut slots[i] {
                 None => break,
                 Some(rec) if rec.alloc_ptr == alloc_ptr && !rec.abandoned => {
                     rec.abandoned = true;
                     count += 1;
+                    needs_sync += usize::from(rec.needs_sync);
                 }
                 Some(_) => {}
             }
         }
-        count
+        (count, needs_sync)
     }
 
     /// Linear in the slot count; it runs only when a device goes away.
@@ -1288,7 +1296,22 @@ mod tests {
     fn dma_map_rehash_preserves_abandoned_across_teardown() {
         let mut old = [None; 4];
         assert!(DmaMapLedger::insert_with_sync(&mut old, 0x1000, 0, 0x2000, 0x3000, true).is_ok());
-        assert_eq!(DmaMapLedger::mark_abandoned_for_alloc(&mut old, 0x1000), 1);
+        assert_eq!(
+            DmaMapLedger::mark_abandoned_for_alloc(&mut old, 0x1000),
+            (1, 1)
+        );
+        assert_eq!(
+            DmaMapLedger::mark_abandoned_for_alloc(&mut old, 0x1000),
+            (0, 0)
+        );
+        assert_eq!(
+            DmaMapLedger::mark_needs_sync_checked(&mut old, 0x1000, 0, 0x2000),
+            None
+        );
+        assert_eq!(
+            DmaMapLedger::clear_needs_sync_checked(&mut old, 0x1000, 0, 0x2000),
+            None
+        );
 
         let mut grown = [None; 8];
         assert!(DmaMapLedger::rehash(&old, &mut grown));

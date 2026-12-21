@@ -1025,6 +1025,7 @@ u32 nv_rs_dma_reg_insert(void *alloc_ptr, u32 gpu_id, void *dev_ptr, void *dm_pt
 bool nv_rs_dma_reg_mark_needs_sync(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 bool nv_rs_dma_reg_clear_needs_sync(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 bool nv_rs_dma_reg_has_any_needs_sync(void);
+bool nv_rs_dma_reg_has_alias_needs_sync(void);
 size_t nv_rs_dma_reg_slot_len(void);
 bool nv_rs_dma_reg_entry_at(size_t idx, void **out_alloc_ptr, void **out_dev_ptr,
                             void **out_dm_ptr, bool *out_needs_sync);
@@ -6980,7 +6981,7 @@ static int nv_rs_rmapi_unmapped_alias_overlaps_locked(struct nv_rs_rmapi_alloc *
 /* Returns 1 iff `[offset, offset + length)` on `alloc` shares any physical page with an
  * active bounced/non-coherent (`needs_sync`) DMA mapping,
  * 0 if disjoint, or -ENOMEM on allocation failure (fail closed).
- * O(1) fast path when no `needs_sync` mapping is registered anywhere. */
+ * O(1) fast path when no `needs_sync` mapping, abandoned ones included, is registered anywhere. */
 static int nv_rs_rmapi_has_bounced_alias_locked(struct nv_rs_rmapi_alloc *alloc,
                                                 u64 offset, u64 length)
 {
@@ -6988,7 +6989,7 @@ static int nv_rs_rmapi_has_bounced_alias_locked(struct nv_rs_rmapi_alloc *alloc,
     size_t scan_budget = NV_RS_DMA_SCAN_BUDGET;
     u64 start_pg, end_pg;
 
-    if (!alloc || alloc->external_dma || !length || !nv_rs_dma_reg_has_any_needs_sync())
+    if (!alloc || alloc->external_dma || !length || !nv_rs_dma_reg_has_alias_needs_sync())
         return 0;
     if (length > U64_MAX - offset)
         return 1;
@@ -7270,7 +7271,7 @@ static int nv_rs_rmapi_candidate_has_dup_pfns_locked(struct nv_rs_rmapi_alloc *a
  * actually mapped by each peer DMA map (full span for SG/contiguous maps; populated
  * `encoded[p]` entries for per-page fallback maps).
  *
- * Fast path: O(1) when `!candidate_needs_sync && !nv_rs_dma_reg_has_any_needs_sync()`,
+ * Fast path: O(1) when `!candidate_needs_sync && !nv_rs_dma_reg_has_alias_needs_sync()`,
  * leaving coherent multi-GPU sharing unrestricted and zero-overhead.
  *
  * Returns 0 if admitted, `NV_RS_STATUS_NOT_SUPPORTED` on conflict, or
@@ -7414,7 +7415,7 @@ static u32 nv_rs_rmapi_dma_can_admit_range_peers_locked(struct nv_rs_rmapi_alloc
         if (ov > 0)
             return NV_RS_STATUS_NOT_SUPPORTED;
     }
-    if (!candidate_needs_sync && !nv_rs_dma_reg_has_any_needs_sync())
+    if (!candidate_needs_sync && !nv_rs_dma_reg_has_alias_needs_sync())
         return 0;
     if (!nv_rs_dma_reg_can_admit(alloc, exclude_dm, candidate_needs_sync))
         return NV_RS_STATUS_NOT_SUPPORTED;

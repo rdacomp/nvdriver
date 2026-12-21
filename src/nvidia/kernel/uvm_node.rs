@@ -4246,7 +4246,7 @@ impl Backend for KernelUvmBackend {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
             // As stock `uvm_va_range_destroy_channel` does. A failure closes the tree to new mappings. On a
-            // GSP GPU RM invalidates again, and checks it, before it frees the buffers (`retire_ctx_maps`);
+            // GSP GPU RM invalidates again, and checks it, before it frees the buffers (`unmap_ctx_bufs`);
             // on a native one nothing does, as on master.
             if tree.flush_tlb_for_release().is_err() {
                 tree.tlb_rollback_pending = true;
