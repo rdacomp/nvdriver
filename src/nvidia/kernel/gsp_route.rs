@@ -13409,6 +13409,43 @@ pub(crate) fn ga10x_page_directory(
     Some(r)
 }
 
+/// GPU of a GA10x GSP-RM channel mirror, or `None` when `(client, object)` is not a
+/// mirrored GSP channel or its GPU has no active GA10x state. A GSP channel has only
+/// a `classes` placeholder and no native `channels` entry, so
+/// `rmapi_node::channel_gpu_id` cannot resolve it; `ga10x_retain_into` and
+/// `ga10x_bind` identify the same mirror entry.
+#[inline]
+pub(crate) fn ga10x_channel_gpu(client: u32, object: u32) -> Option<u32> {
+    let m = find(client, object)?;
+    if !is_gsp_channel_class(m.class) {
+        return None;
+    }
+    ga10x::get(m.gpu)?;
+    Some(m.gpu)
+}
+
+/// Adds a GA10x GSP-RM channel mirror for a host test and removes it after `run`.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn with_test_channel_mirror<T>(
+    gpu: u32,
+    client: u32,
+    object: u32,
+    run: impl FnOnce() -> T,
+) -> T {
+    assert!(add(Mirror {
+        gpu,
+        owner: 0xfeed_0041,
+        client,
+        parent: client,
+        object,
+        class: 0xc46f,
+        ..EMPTY
+    }));
+    let result = run();
+    drop_client(gpu, client);
+    result
+}
+
 /// UVM_REGISTER_CHANNEL on a GA10x channel, out of line (keeps nvdriver's generic frame small): fills `out` with
 /// the channel's runlist, group and context buffers and answers OK; `None` when the channel is not a GA10x one.
 /// `registered` is the GPU VA space's GPU and RM VA-space identity (`None`: no page tree has its name); the channel
@@ -15157,6 +15194,56 @@ mod tests {
         for cmd in [0x2080_2204, 0x2080_2206, 0x2080_2208, 0x2080_220d, 0x2080_0130] {
             assert!(!is_host_watchdog_control(cmd), "{cmd:#x}");
         }
+    }
+
+    #[test]
+    fn ga10x_channel_gpu_resolves_a_gsp_channel_mirror() {
+        let gpu = 0xd41;
+        let client = 0xc1d0_0041;
+        let channel = 0x4444_0001;
+        let other = 0x4444_0002;
+        drop_client(gpu, client);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner: 0x7777_0041,
+                    client,
+                    parent: client,
+                    object: channel,
+                    class: 0xc46f,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner: 0x7777_0041,
+                    client,
+                    parent: client,
+                    object: other,
+                    class: 0x902d,
+                    ..EMPTY
+                }));
+                assert_eq!(ga10x_channel_gpu(client, channel), Some(gpu));
+                assert_eq!(ga10x_channel_gpu(client, other), None);
+                assert_eq!(ga10x_channel_gpu(client, 0xdead_0000), None);
+            });
+        });
+        let inactive_gpu = 0xd42;
+        let inactive_client = 0xc1d0_0042;
+        let inactive_channel = 0x4444_0003;
+        drop_client(inactive_gpu, inactive_client);
+        assert!(add(Mirror {
+            gpu: inactive_gpu,
+            owner: 0x7777_0042,
+            client: inactive_client,
+            parent: inactive_client,
+            object: inactive_channel,
+            class: 0xc46f,
+            ..EMPTY
+        }));
+        assert_eq!(ga10x_channel_gpu(inactive_client, inactive_channel), None);
+        drop_client(inactive_gpu, inactive_client);
+        drop_client(gpu, client);
     }
 
     #[test]

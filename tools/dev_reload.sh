@@ -226,17 +226,33 @@ restore_persistence() {
     fi
 }
 
+# The failed prepare_remove write and the kernel's quarantine line are not ordered:
+# poll the journal for a bounded time before choosing the recovery text.
 prepare_remove_quarantined() {
-    sudo journalctl -k --no-pager --since "$STAMP" 2>/dev/null |
-        grep -q 'nvidia_rs: GP107 runtime quarantined'
+    attempt=0
+    while [ "$attempt" -lt 5 ]; do
+        if sudo journalctl -k --no-pager --since "$STAMP" 2>/dev/null |
+            grep -q 'nvidia_rs: GP107 runtime quarantined'; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 5 ] && sleep 1
+    done
+    return 1
 }
 
 report_draining_gpu() {
-    if [ "${1:-}" = quarantined ]; then
-        echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime is quarantined; reboot required before reuse or unload." >&2
-    else
-        echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
-    fi
+    case "${1:-}" in
+        quarantined)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime is quarantined; reboot required before reuse or unload." >&2
+            ;;
+        unknown)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime state is unknown: prepare_remove failed without a quarantine line in the journal; reboot if the runtime is quarantined, otherwise clear the blocker and retry reload." >&2
+            ;;
+        *)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
+            ;;
+    esac
     if [ "$PERSISTED" -ne 0 ]; then
         echo "Restore nvidia-persistenced after the driver and device nodes are usable again." >&2
     fi
@@ -309,7 +325,7 @@ if [ -e /sys/module/nvidia_rs ]; then
             if prepare_remove_quarantined; then
                 report_draining_gpu quarantined
             else
-                report_draining_gpu
+                report_draining_gpu unknown
             fi
             exit 1
         fi
