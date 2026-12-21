@@ -73,5 +73,35 @@ class LibOS2CaptureRaces(unittest.TestCase):
         self.assertEqual([(r[0], r[3]) for r in recs], [(10, []), (30, [0, 0])])
 
 
+class LibOS3Poison(unittest.TestCase):
+    def packed(self, nargs, site=0x1000):
+        return 3 << 56 | nargs << 48 | site
+
+    def test_poison_inside_packed_arguments_is_rejected(self):
+        poison = g.LOG_LOST_POISON
+        meta = self.packed(4)
+        recs = g.records(ring(16, [poison, 7, meta, 30]), lost=1)
+        self.assertEqual(recs, [])
+
+    def test_packed_records_below_a_poison_gap_still_decode(self):
+        poison = g.LOG_LOST_POISON
+        older = self.packed(2)
+        newer = self.packed(4)
+        recs = g.records(ring(16, [older, 10, poison, 7, newer, 30]), lost=2)
+        self.assertEqual([r[0] for r in recs], [10])
+        self.assertEqual(recs[0][3], [])
+
+    def test_poisoned_tail_does_not_hide_packed_records(self):
+        poison = g.LOG_LOST_POISON
+        meta = self.packed(2)
+        recs = g.records(ring(16, [meta, 10, meta, 20, poison, poison]), lost=2)
+        self.assertEqual([r[0] for r in recs], [10, 20])
+
+    def test_packed_zero_arguments_survive(self):
+        meta = self.packed(4)
+        recs = g.records(ring(16, [0, 0, meta, 30]))
+        self.assertEqual([(r[0], r[3]) for r in recs], [(30, [0, 0])])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -74,10 +74,13 @@ def records(ring, lost=0):
     cap, put, q = _ring_reader(ring)
     floor = max(0, put - cap)
     start = 0 if floor == 0 and lost == 0 else None
-    packed = 2 <= (q(put - 2) >> 48) & 0xFF <= 22
+    packed = False
     out = []
     cur = put
     while True:
+        # Format comes from the intact metadata at `cur`, including after a poisoned tail.
+        if cur >= floor + 2:
+            packed = 2 <= (q(cur - 2) >> 48) & 0xFF <= 22
         while cur >= floor + 2:
             ts, meta = q(cur - 1), q(cur - 2)
             if packed:
@@ -94,7 +97,12 @@ def records(ring, lost=0):
                     break
                 task, site = 0, meta
             base = cur - n
-            out.append((ts, task, site, [q(base + i) for i in range(n - 2)]))
+            args = [q(base + i) for i in range(n - 2)]
+            # A loss gap is marked per qword, so it can end inside a packed record.
+            if packed and (ts == LOG_LOST_POISON or meta == LOG_LOST_POISON
+                           or any(a == LOG_LOST_POISON for a in args)):
+                break
+            out.append((ts, task, site, args))
             cur = base
         lo = _poison_floor(q, cur, floor)
         if lo is None:

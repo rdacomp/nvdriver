@@ -213,8 +213,10 @@ const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 
 /// Written into mirror slots of qwords GSP-RM overwrote before the copy. Zero is a legal LibOS2 argument, so a
 /// decoder cannot tell a zeroed gap from zero args; this value is not a metadata VA or a plausible timestamp.
 const LOG_LOST_POISON: u64 = 0x4c4f_5354_0000_0001;
-/// Matches `ga10x::MAX_GPUS`: one retained capture per GPU slot.
-const LOG_RETAIN_SLOTS: usize = 8;
+/// One retained capture per registered GPU (`gpu_registry::MAX_GPUS`). Runtime slots
+/// (`ga10x::MAX_GPUS`) return to `FREE` on suspend while the capture stays until remove
+/// or the next boot, so a later GPU can reuse a runtime slot without losing its mirrors.
+const LOG_RETAIN_SLOTS: usize = crate::gpu_registry::MAX_GPUS;
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -533,13 +535,22 @@ fn free_retained_slot(slot: &mut RetainedLogs) {
     }
 }
 
-/// Drops the capture retained for `gpu_id`, if any.
+/// Drops the capture retained for `gpu_id`, if any. Caller holds `nv_rs_rmapi_node_lock`.
 pub(crate) fn drop_retained_logs(gpu_id: u32) {
     for slot in retained_logs_mut() {
         if slot.used && slot.gpu_id == gpu_id {
             free_retained_slot(slot);
         }
     }
+}
+
+/// Boot drops a previous capture after the reservation lock has been released, so a
+/// debugfs read can already be copying those mirrors. Take the node lock only for the
+/// drop; firmware boot stays outside it.
+fn drop_retained_logs_for_new_boot(gpu_id: u32) {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    drop_retained_logs(gpu_id);
 }
 
 /// Drops every retained capture (module unload after some GPUs already tore down).
@@ -2536,7 +2547,7 @@ impl Ga10xGsp {
         fw::zero(args);
         if self.gmc {
             // SAFETY: `pci` is this GPU's live lease for the life of `Ga10xGsp`.
-            drop_retained_logs(unsafe { nv_rs_pci_gpu_id(self.pci) });
+            drop_retained_logs_for_new_boot(unsafe { nv_rs_pci_gpu_id(self.pci) });
             // No host mirrors here (8 MiB per ring, 64 MiB for the eight): debugfs serves the live rings, which
             // hold only the last ring's worth and go with GSP-RM at teardown (SD-13).
             // _setupLogBufferBaremetal: a zeroed contiguous buffer whose word 1 holds its own address
@@ -2564,7 +2575,7 @@ impl Ga10xGsp {
             // a new boot replaces the capture retained from the previous GSP-RM session
             if i == 0 {
                 // SAFETY: `pci` is this GPU's live lease for the life of `Ga10xGsp`.
-                drop_retained_logs(unsafe { nv_rs_pci_gpu_id(self.pci) });
+                drop_retained_logs_for_new_boot(unsafe { nv_rs_pci_gpu_id(self.pci) });
             }
             // a mirror that cannot be had leaves debugfs serving the live ring
             if self.log_mirror[i].is_null() {
@@ -8355,5 +8366,11 @@ mod log_mirror_tests {
         let p = super::LOG_LOST_POISON;
         let untouched = u64::from_le_bytes([0xfe; 8]);
         assert_eq!(marked, [p, p, untouched, p, p]);
+    }
+
+    #[test]
+    fn retained_slots_cover_every_registered_gpu() {
+        assert_eq!(super::LOG_RETAIN_SLOTS, crate::gpu_registry::MAX_GPUS);
+        assert!(super::LOG_RETAIN_SLOTS > crate::ga10x::MAX_GPUS);
     }
 }
