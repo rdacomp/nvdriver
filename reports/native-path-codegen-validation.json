@@ -83,15 +83,15 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
       280
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
       280
     ]
   ],
-  "object_sha256": "93ac909a90f0f58de4a6cdb43855e77117a091b61d8685ae8d84b33183280e3d",
+  "object_sha256": "9264303cddc4f0eb6ca893ada13ca669186fe38614ba6aa54f7946c0fcaa150f",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
