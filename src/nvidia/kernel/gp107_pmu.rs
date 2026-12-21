@@ -377,8 +377,16 @@ struct ClockHardware {
     boost3: Option<Boost3Box>,
     idle_park: gp10x_idle_park::IdleParkGovernor,
     /// Lowest P8 core point below the boot baseline, from the VBIOS P8 state's
-    /// minimum clocks and the baseline rail.
+    /// minimum clocks and the evaluated V/F rail for the parked video clock.
     deep_idle_point: Option<OperatingPoint>,
+    /// The same P8-min point with the video domain at its P8 nominal clock:
+    /// the FLL-only fallback when the video client request is not accepted.
+    deep_idle_fallback: Option<OperatingPoint>,
+    /// P8 video clock client targets; `None` when the VBIOS P8 state does not
+    /// lower the video clock below its nominal.
+    video_client: Option<gp107_clock_transition::ParkedVideoClient>,
+    /// The park's video client clock is currently applied.
+    video_lowered: bool,
     /// Core FLL is at `deep_idle_point`; `baseline` still holds the boot point.
     deep_idle: bool,
     /// Boosted point to resume when waking from the idle P8 park.
@@ -1152,8 +1160,8 @@ impl BoardGroups {
         ) {
             return if transport.has_failed() { Err(status) } else { Ok(false) };
         }
-        let mut load_rpc = gp10x_fan::build_load_rpc(true);
-        let executed = transport.execute_on(io, pmu_fbq::Queue::Low, &mut load_rpc);
+        let outcome = transport.execute_gp10x_fan_load(io, true);
+        let executed = outcome.status;
         if let Ok(status) = executed {
             io.note(0x4c47_0223, status.0);
         }
@@ -1167,7 +1175,7 @@ impl BoardGroups {
         };
         let publish = accounting.after_load(
             executed,
-            transport.last_execute_published(),
+            outcome.published,
             transport.has_failed(),
         );
         *fan_loaded = accounting.fan_loaded;
@@ -1182,8 +1190,7 @@ impl BoardGroups {
     fn unload_fan(
         io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        let mut unload_rpc = gp10x_fan::build_load_rpc(false);
-        let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut unload_rpc)?;
+        let status = transport.execute_gp10x_fan_load(io, false).status?;
         io.note(0x4c47_0224, status.0);
         if status != NvStatus::OK {
             return Err(status);
@@ -2429,6 +2436,30 @@ impl Session {
         } else {
             None
         };
+        let video_client = if board.is_gp102() {
+            match gp107_clock_transition::p8_video_client(tables.rom) {
+                Ok(client) => client,
+                Err(status) => {
+                    io.note(0x4c47_02e5, status.0);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let deep_idle_fallback = if board.is_gp102() {
+            match gp107_clock_transition::p8_fallback_operating_point(
+                tables.rom,
+                tables.fll,
+                baseline,
+                status.bytes(),
+            ) {
+                Ok(point) => point,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
         let (boost3, first_sample) = if board.gp102 {
             self.try_init_boost3(io, tables, status, point)?.unzip()
@@ -2446,6 +2477,8 @@ impl Session {
             thermal_hard_latched,
             boost3,
             deep_idle_point,
+            deep_idle_fallback,
+            video_client,
         );
         if clock.is_err() {
             // The Boost3 state went down with the failed allocation; release PMGR if owned.
@@ -2849,6 +2882,8 @@ impl RuntimeClock {
         thermal_hard_latched: bool,
         boost3: Option<Boost3Box>,
         deep_idle_point: Option<OperatingPoint>,
+        deep_idle_fallback: Option<OperatingPoint>,
+        video_client: Option<gp107_clock_transition::ParkedVideoClient>,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -2910,6 +2945,9 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).idle_park)
                 .write(gp10x_idle_park::IdleParkGovernor::new());
             core::ptr::addr_of_mut!((*hardware).deep_idle_point).write(deep_idle_point);
+            core::ptr::addr_of_mut!((*hardware).deep_idle_fallback).write(deep_idle_fallback);
+            core::ptr::addr_of_mut!((*hardware).video_client).write(video_client);
+            core::ptr::addr_of_mut!((*hardware).video_lowered).write(false);
             core::ptr::addr_of_mut!((*hardware).deep_idle).write(false);
             core::ptr::addr_of_mut!((*hardware).park_resume).write(None);
             core::ptr::addr_of_mut!((*hardware).deep_idle_notes_logged).write(false);
@@ -3107,17 +3145,62 @@ impl ClockHardware {
         }
     }
 
+    /// Sends one CLK `0x0d` fn `0x0c` client clock update (`_nv020897rm`) for
+    /// the parked video domain and waits for its reply through the next
+    /// synchronous PMU request (a read-only rail getter), checking the
+    /// firmware status.  `restore` selects the P8 nominal clock instead of the
+    /// P8 minimum; `transition` is the caller flag byte at +0x18.
+    #[inline(never)]
+    fn set_video_client(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        client: gp107_clock_transition::ParkedVideoClient,
+        restore: bool,
+        transition: u8,
+    ) -> Result<(), NvStatus> {
+        let mut request = [0u8; gp107_clock_transition::CLOCK_CLIENT_REQUEST_BYTES];
+        let khz = if restore { client.restore_khz } else { client.target_khz };
+        if restore {
+            client.restore_request(transition, &mut request)?;
+        } else {
+            client.park_request(transition, &mut request)?;
+        }
+        let retired = transport.async_retired();
+        let status = transport.execute(io, &mut request)?;
+        if status != NvStatus::OK {
+            io.note(0x4c47_02e2, (status.0 << 16) | (khz / 1000));
+            return Err(status);
+        }
+        BoardGroups::read_logic_voltage(io, transport)?;
+        if transport.async_retired() == retired {
+            io.note(0x4c47_02e2, (0xff00 << 16) | (khz / 1000));
+            return Err(INVALID_STATE);
+        }
+        let reply = transport.last_async_status();
+        io.note(0x4c47_02e2, (u32::from(reply) << 16) | (khz / 1000));
+        if reply != 0 {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+
     /// Steps the core FLL down from the restored P8 baseline to `deep_idle_point`
     /// (the VBIOS P8 minimum clocks at the V/F-curve rail for those clocks) in one
     /// descending CLK_0b request, as stock does: the request carries the lower rail
     /// with the lower clocks. Returns the active deep point, or `None` when no lower
     /// point is configured.
     ///
+    /// On GP102 the park first moves the non-FLL video domain to its VBIOS P8
+    /// minimum with CLK `0x0d` fn `0x0c` (`_nv020897rm`); the guard then evaluates
+    /// the video V/F point at that parked clock. If the video request or the lower
+    /// rail is refused, the video clock is restored and the FLL-only fallback point
+    /// (video at the P8 nominal) is entered, which is the previous 693.75 mV park.
+    ///
     /// The target rail is the maximum evaluated V/F point voltage of the parked
-    /// domains (GPC at the P8-min clock, MCLK at 405 MHz, video at 1080 MHz), never
-    /// the GPC-only 450 mV floor (requesting that at 278/1088/1088 MHz hung the GP102
-    /// with a PCIe completion timeout and PMU error 0x40 on 2026-12-20) and never
-    /// above the boot baseline rail.
+    /// domains (GPC at the P8-min clock, MCLK at 405 MHz, video at 405 MHz or 1080
+    /// MHz), never the GPC-only 450 mV floor (requesting that at 278/1088/1088 MHz
+    /// hung the GP102 with a PCIe completion timeout and PMU error 0x40 on
+    /// 2026-12-20) and never above the boot baseline rail.
     #[inline(never)]
     fn enter_deep_idle(
         &mut self,
@@ -3146,9 +3229,16 @@ impl ClockHardware {
         let gp102 = self.gp102;
         let fll = self.fll.bytes();
         let rail_changed = target.rail != baseline.rail;
-        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
-            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let video = self.video_client;
+        let fallback_point = self.deep_idle_fallback;
+        let mut video_moved = false;
         let step = (|| {
+            if let Some(client) = video {
+                Self::set_video_client(io, transport, client, false, 1)?;
+                video_moved = true;
+            }
+            let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
             BoardGroups::request_fll(io, transport, target, false, packet)?;
             BoardGroups::verify_fll(io, fll, target.clocks, gp102)?;
             if rail_changed {
@@ -3165,15 +3255,64 @@ impl ClockHardware {
         })();
         match step {
             Ok(()) => {
+                self.video_lowered = video.is_some();
                 self.current = target;
                 self.deep_idle = true;
                 Ok(Some(target))
             }
             Err(status) => {
+                if video_moved {
+                    if let Some(client) = video {
+                        match Self::set_video_client(io, transport, client, true, 0) {
+                            Ok(()) => video_moved = false,
+                            Err(restore_status) => {
+                                io.note(0x4c47_02e3, restore_status.0);
+                            }
+                        }
+                    }
+                }
+                // Retry with the FLL-only fallback point (video at P8 nominal) so a
+                // refused video client leaves the previous deep park intact.
+                if let Some(fallback) = fallback_point {
+                    let fallback_rail_changed = fallback.rail != baseline.rail;
+                    let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                        self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                    let retried: Result<(), NvStatus> = (|| {
+                        BoardGroups::request_fll(io, transport, fallback, false, packet)?;
+                        BoardGroups::verify_fll(io, fll, fallback.clocks, gp102)?;
+                        if fallback_rail_changed {
+                            let duty = self.vid.expected_duty(fallback.rail.target_uv)?;
+                            BoardGroups::verify_voltage(
+                                io,
+                                transport,
+                                &self.vid,
+                                duty,
+                                fallback.rail.target_uv,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if retried.is_ok() {
+                        io.note(0x4c47_02e4, fallback.rail.target_uv);
+                        if video.is_some() && !video_moved {
+                            // The signed PMU refused the video clock client
+                            // (NOT_SUPPORTED on 580.178.04): keep the FLL-only
+                            // point as the deep target so later parks skip it.
+                            self.deep_idle_point = Some(fallback);
+                            self.video_client = None;
+                        }
+                        self.video_lowered = video_moved;
+                        self.current = fallback;
+                        self.deep_idle = true;
+                        return Ok(Some(fallback));
+                    }
+                }
                 // The descending request may have applied clocks and/or the lower rail
                 // before its readback failed: return to the verified boot baseline and
                 // report the failure. Clocks rise back to the baseline, so the baseline
                 // request uses the ascending order.
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                 let fallback =
                     BoardGroups::set_fll_requests(io, transport, fll, baseline, true, packet);
                 let rail_verified = !rail_changed
@@ -3458,6 +3597,8 @@ impl ClockHardware {
             };
         }
         io.note(0x4c47_01a6, duty);
+        let video_lowered = self.video_lowered;
+        let video_client = self.video_client;
         let result = (|| {
             let raised = BoardGroups::set_verified_voltage(
                 io,
@@ -3470,6 +3611,11 @@ impl ClockHardware {
             )?;
             io.note(0x4c47_01a7, raised);
             io.note(0x4c47_01aa, 1);
+            if video_lowered {
+                if let Some(client) = video_client {
+                    Self::set_video_client(io, transport, client, true, 0)?;
+                }
+            }
             self.clock_changed = true;
             BoardGroups::request_fll(io, transport, target, true, packet)?;
             BoardGroups::verify_fll(io, self.fll.bytes(), target.clocks, self.gp102)?;
@@ -3497,6 +3643,9 @@ impl ClockHardware {
         self.raised = true;
         self.current = target;
         self.deep_idle = false;
+        if video_lowered {
+            self.video_lowered = false;
+        }
         if let Some(b3) = self.boost3.as_mut() {
             if !b3.faulted {
                 let rated_idx = b3.ladder().rated_idx();
@@ -3699,6 +3848,19 @@ impl ClockHardware {
         );
         if res.is_ok() {
             let (io_ref, transport_ref, _, _, _) = ctx;
+            if self.video_lowered {
+                if let Some(client) = self.video_client {
+                    match Self::set_video_client(io_ref, transport_ref, client, true, 0) {
+                        Ok(()) => self.video_lowered = false,
+                        Err(status) => {
+                            io_ref.note(0x4c47_02e3, status.0);
+                            return Err(status);
+                        }
+                    }
+                } else {
+                    self.video_lowered = false;
+                }
+            }
             self.current = self.baseline;
             self.deep_idle = false;
             if let Some(b3) = self.boost3.as_mut() {

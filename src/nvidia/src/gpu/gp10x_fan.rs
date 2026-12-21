@@ -13,8 +13,6 @@ use crate::le;
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_FAN: u8 = 0x12;
-pub const FUNC_LOAD: u8 = 0x01;
-pub const LOAD_RPC_BYTES: usize = 0x14;
 
 pub const CLASS_COOLER: u8 = 0x16;
 pub const COOLER_SURFACE_OFFSET: u32 = 0x01_0650;
@@ -1643,14 +1641,6 @@ pub fn resolve_fan_curve_for_bdf<'a>(
     }
 }
 
-pub fn build_load_rpc(load: bool) -> [u8; LOAD_RPC_BYTES] {
-    let mut rpc = [0u8; LOAD_RPC_BYTES];
-    rpc[1] = UNIT_FAN;
-    rpc[2] = FUNC_LOAD;
-    rpc[0x10] = u8::from(load);
-    rpc
-}
-
 /// Whether a submitted fan policy is still on the PMU, and whether stop has to
 /// reset the Falcon to drop it.
 ///
@@ -2137,18 +2127,6 @@ mod tests {
             ),
             Err(FanRefusal::BitOrTableHeader)
         );
-    }
-
-    #[test]
-    fn load_rpc_encodes_load_and_unload() {
-        let load = build_load_rpc(true);
-        assert_eq!(load[1], UNIT_FAN);
-        assert_eq!(load[2], FUNC_LOAD);
-        assert_eq!(load[0x10], 1);
-        let unload = build_load_rpc(false);
-        assert_eq!(unload[1], UNIT_FAN);
-        assert_eq!(unload[2], FUNC_LOAD);
-        assert_eq!(unload[0x10], 0);
     }
 
     #[test]

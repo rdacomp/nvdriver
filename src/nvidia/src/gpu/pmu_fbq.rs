@@ -119,6 +119,18 @@ pub const QUEUE_CHECK_LINE: u32 = 0x4ea;
 pub const MEMORY_CHECK_LINE: u32 = 0xc3;
 /// Preset of the request's status word.
 pub const STATUS_PRESET: u8 = 0x1b;
+/// Outstanding asynchronous requests tracked at once.  Stock's request table
+/// has one entry per sequence; the LPWR load and the clock-client updates
+/// keep at most a few in flight before the next synchronous handshake.
+const ASYNC_SLOTS: usize = 4;
+/// Packing of an `async_slots` entry: bits 25..32 hold `sequence + 1`
+/// (zero marks a free slot), bit 24 selects the low-priority queue, bits
+/// 20..24 the ring index and bits 0..16 the command-heap offset.
+const ASYNC_SEQUENCE_SHIFT: u32 = 25;
+const ASYNC_SEQUENCE_MASK: u32 = 0x7f;
+const ASYNC_LOW_QUEUE: u32 = 1 << 24;
+const ASYNC_INDEX_SHIFT: u32 = 20;
+const ASYNC_INDEX_MASK: u32 = 0xf;
 
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const STATE_IN_USE: NvStatus = NvStatus::STATE_IN_USE;
@@ -697,6 +709,11 @@ pub struct Transport {
     voltage_authority_lost: bool,
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
+    /// Queue, ring index and command-heap offset of each outstanding
+    /// asynchronous request (`request[0] & 3` 2 or 3); zero is a free slot.
+    /// Stock keeps the same reservation in its request table until the
+    /// message loop completes it.
+    async_slots: [u32; ASYNC_SLOTS],
     /// Original arguments of the synchronous region command while its reply is in flight.
     registering_region: Option<(u32, u32)>,
     /// The region command was accepted (OBJACR+37d).
@@ -731,6 +748,11 @@ pub struct Transport {
     /// `receive`, IRQ service, and `try_acquire_*` still refuse with
     /// `Err(INVALID_STATE)`.
     in_poll: bool,
+    /// Firmware status byte of the most recently retired asynchronous reply,
+    /// or `0xff` while none has been retired since the last reset.
+    last_async_status: u8,
+    /// Number of asynchronous replies retired since the transport started.
+    async_retired: u32,
 }
 
 impl Default for Transport {
@@ -772,6 +794,7 @@ impl Transport {
             fixed_surface_owners: u64::MAX,
             voltage_authority_lost: false,
             elements: [Elements::default(); 2],
+            async_slots: [core::hint::black_box(0); ASYNC_SLOTS],
             registering_region: None,
             acknowledged_region: None,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -784,6 +807,8 @@ impl Transport {
             execute_irregular: false,
             fan_cooling: TransportFanCooling::default(),
             in_poll: false,
+            last_async_status: 0xff,
+            async_retired: 0,
         }
     }
 
@@ -979,6 +1004,16 @@ impl Transport {
         self.try_acquire_guarded(io, true, Self::has_unretired_voltage_mutation_or_rail_set)
     }
 
+    /// Firmware status byte of the most recently retired asynchronous reply.
+    pub fn last_async_status(&self) -> u8 {
+        self.last_async_status
+    }
+
+    /// Number of asynchronous replies retired since the transport started.
+    pub fn async_retired(&self) -> u32 {
+        self.async_retired
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {
@@ -1030,6 +1065,9 @@ impl Transport {
         self.cancelled_mask = 0;
         self.cancelled_volt_set_mask = 0;
         self.fixed_surface_owners = u64::MAX;
+        for slot in self.async_slots.iter_mut() {
+            *slot = core::hint::black_box(0);
+        }
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
@@ -1248,6 +1286,10 @@ impl Transport {
                         self.release_cancelled_after_retire(sequence);
                         continue;
                     }
+                    if let Some(slot) = self.async_record(sequence) {
+                        self.retire_async(io, sequence, slot)?;
+                        continue;
+                    }
                     return Err(NOT_SUPPORTED);
                 }
             };
@@ -1400,8 +1442,9 @@ impl Transport {
         }
     }
 
-    /// _nv052461rm: one synchronous request on the low-priority queue.  The
-    /// reply overwrites `request`.
+    /// _nv052461rm: one request on the low-priority queue.  A synchronous
+    /// request (`request[0] & 3 == 0`) has its reply overwrite `request`; the
+    /// async forms (2 and 3) return after the command is posted.
     pub fn execute<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> Result<NvStatus, NvStatus> {
         self.execute_on(io, Queue::Low, request)
     }
@@ -1459,8 +1502,18 @@ impl Transport {
         self.execute_with_scratch(io, queue, request, 0)
     }
 
+    /// Posts `RM_PMU_RPC_ID_FAN_LOAD` for the signed GP10x runtime (GP102).
+    /// The GV100 cooling session tracks its own binding; the GP10x runtime
+    /// records policy ownership through `gp10x_fan::FanLoadAccounting`.
+    pub fn execute_gp10x_fan_load<S: Io>(&mut self, io: &mut S, load: bool) -> ExecuteOutcome {
+        let mut rpc = build_pmu_fan_load_rpc(load);
+        self.execute_with_scratch_gated(io, Queue::Low, &mut rpc, 0, None, true)
+    }
+
     /// _nv052461rm with explicit DMEM `scratch_bytes` (`param_5`, required by
-    /// `BOARDOBJ_GRP_CMD` `_nv012207rm`).
+    /// `BOARDOBJ_GRP_CMD` `_nv012207rm`).  `request[0] & 3` 2 or 3 posts the
+    /// request asynchronously (`_nv052441rm` with its sync argument clear) and
+    /// returns `Ok(NvStatus::OK)` once the doorbell store is issued.
     pub fn execute_with_scratch<S: Io>(
         &mut self,
         io: &mut S,
@@ -1595,10 +1648,13 @@ impl Transport {
         }
         request[0xc..0x10].fill(0);
         request[4] = STATUS_PRESET;
-        match request[0] & 3 {
-            0 => {}
+        let asynchronous = match request[0] & 3 {
+            0 => false,
             1 => return Ok(NO_CALLBACK),
-            _ => return Err(NOT_SUPPORTED),
+            _ => true,
+        };
+        if asynchronous && !self.has_free_async_slot() {
+            return Ok(NO_MEMORY);
         }
         let Some(sequence) = self.next_sequence() else {
             return Ok(NO_MEMORY);
@@ -1657,6 +1713,13 @@ impl Transport {
         self.last_sequence = sequence;
         self.last_execute_published = true;
         self.elements[queue as usize].in_use |= Elements::bit(slot.index);
+        if asynchronous {
+            // `_nv052441rm` returns as soon as the doorbell store is issued
+            // when its sync argument is clear; the reply is retired later by
+            // the message loop without touching the caller's buffer.
+            self.reserve_async(sequence, slot);
+            return Ok(NvStatus::OK);
+        }
         self.pending = Some(Pending {
             slot,
             sequence,
@@ -1757,6 +1820,72 @@ impl Transport {
             || FixedSurface::RELEASE_AFTER_RETIRE
                 .iter()
                 .any(|&surface| self.fixed_surface_owner(surface) == Some(sequence))
+            || self.async_record(sequence).is_some()
+    }
+
+    fn has_free_async_slot(&self) -> bool {
+        self.async_slots.contains(&0)
+    }
+
+    /// Records an asynchronous request's slot until its reply arrives.
+    fn reserve_async(&mut self, sequence: u8, record: Slot) {
+        let queue_bit = match record.queue {
+            Queue::High => 0,
+            Queue::Low => ASYNC_LOW_QUEUE,
+        };
+        let packed = ((u32::from(sequence) + 1) << ASYNC_SEQUENCE_SHIFT)
+            | queue_bit
+            | ((record.index & ASYNC_INDEX_MASK) << ASYNC_INDEX_SHIFT)
+            | u32::from(record.heap_offset);
+        for slot in self.async_slots.iter_mut() {
+            if *slot == 0 {
+                *slot = packed;
+                return;
+            }
+        }
+    }
+
+    /// The recorded slot of an outstanding asynchronous request.
+    fn async_record(&self, sequence: u8) -> Option<Slot> {
+        let tag = u32::from(sequence) + 1;
+        let packed = *self
+            .async_slots
+            .iter()
+            .find(|slot| ((**slot >> ASYNC_SEQUENCE_SHIFT) & ASYNC_SEQUENCE_MASK) == tag)?;
+        Some(Slot {
+            queue: if packed & ASYNC_LOW_QUEUE != 0 {
+                Queue::Low
+            } else {
+                Queue::High
+            },
+            index: (packed >> ASYNC_INDEX_SHIFT) & ASYNC_INDEX_MASK,
+            heap_offset: packed as u16,
+        })
+    }
+
+    /// Retires an asynchronous reply: the command head confirms firmware
+    /// consumed the ring element, then the heap slot is released.  The
+    /// reservation stays until both succeed.
+    fn retire_async<S: Io>(
+        &mut self,
+        io: &mut S,
+        sequence: u8,
+        record: Slot,
+    ) -> Result<(), NvStatus> {
+        let source = record.queue.offset() + record.index * COMMAND_ELEMENT + REQUEST_OFFSET;
+        let mut status = [0u8; 4];
+        io.surface_read(source + 4, &mut status)?;
+        self.retire(io, record)?;
+        self.last_async_status = status[1];
+        self.async_retired = self.async_retired.wrapping_add(1);
+        let tag = u32::from(sequence) + 1;
+        for slot in self.async_slots.iter_mut() {
+            if ((*slot >> ASYNC_SEQUENCE_SHIFT) & ASYNC_SEQUENCE_MASK) == tag {
+                *slot = 0;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// `_nv028648rm`: successor of the last allocated index, wrapping, skipping
