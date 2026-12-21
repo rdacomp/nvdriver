@@ -33,6 +33,8 @@ static bool test_regs_on;
 static struct { u32 reg, reads; } test_regs_busy[2];
 static u32 test_regs_stuck, test_regs_word, test_fb_flushes, test_l2_evicts, test_tlb_invalidates, test_tlb_word;
 static u64 test_clock_ns;
+static int test_wc_read_rc;
+static u32 test_regs_fail;
 
 void nv_rs_test_regs(bool on, u32 stuck)
 {
@@ -43,6 +45,14 @@ void nv_rs_test_regs(bool on, u32 stuck)
     test_fb_flushes = 0;
     test_l2_evicts = 0;
     test_tlb_invalidates = 0;
+    test_wc_read_rc = 0;
+    test_regs_fail = 0;
+}
+// The BAR1 WC read back returns `wc_rc`, a read of `reg` (0: none) fails, until the next nv_rs_test_regs().
+void nv_rs_test_regs_fail(int wc_rc, u32 reg)
+{
+    test_wc_read_rc = wc_rc;
+    test_regs_fail = reg;
 }
 // What a stuck or busy register reads, until the next nv_rs_test_regs().
 void nv_rs_test_regs_word(u32 word) { test_regs_word = word; }
@@ -67,7 +77,7 @@ int nv_rs_pci_bar1_wc_read64(void *pci, u64 at, u64 *value)
     if (!test_regs_on)
         abort();
     *value = 0;
-    return 0;
+    return test_wc_read_rc;
 }
 u32 nv_rs_test_fb_flushes(void) { return test_fb_flushes; }
 u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
@@ -597,6 +607,8 @@ static u32 *gsp_reg(u64 offset)
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
     if (!pci && test_regs_on) {
+        if (test_regs_fail && offset == test_regs_fail)
+            return -19; // -ENODEV
         *value = test_reg_busy(offset) ? test_regs_word : 0;
         return 0;
     }

@@ -612,8 +612,9 @@ impl Ga10xMem {
     /// Drains posted BAR1 WC writes (`kbusFlushSingle_GV100`, `BUS_FLUSH_VIDEO_MEMORY`) and BAR0 PRAMIN
     /// writes (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`), each with its own read back: one caller can
     /// have written through both. On `ZERO_FB` it orders CPU stores to the coherent system-memory pool
-    /// before MMIO flushes instead.
-    pub fn drain_bar1_wc(&self) {
+    /// before MMIO flushes instead. An error (the adapter's errno: no WC map, device removed, out of range)
+    /// means a read back did not happen, so the writes may still be posted: the caller fails like a failed flush.
+    pub fn drain_bar1_wc(&self) -> Result<(), i32> {
         if self.zero_fb {
             // Match the ARM64 DMA adapter's full-system mb() before MMIO.
             #[cfg(target_arch = "aarch64")]
@@ -623,13 +624,16 @@ impl Ga10xMem {
             }
             #[cfg(not(target_arch = "aarch64"))]
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            return;
+            return Ok(());
         }
         if self.pt_wc {
             let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            let rc = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            if rc != 0 {
+                return Err(rc);
+            }
         }
-        let _ = self.regs.rd(PRAMIN);
+        self.regs.try_rd(PRAMIN).map(|_| ())
     }
 
     /// [`Self::drain_bar1_wc`], then the sysmembar flush of this chip through BAR0: the XAL ticket pair
@@ -639,7 +643,7 @@ impl Ga10xMem {
     /// they fail closed with `EOPNOTSUPP`. `retry`: after a timeout wait only `STUCK_RETRY_US` until
     /// one completes, for callers that keep the memory, or refuse the map, on an error.
     pub(crate) fn fb_flush_within(&self, retry: bool) -> Result<(), i32> {
-        self.drain_bar1_wc();
+        self.drain_bar1_wc()?;
         let stuck = retry && self.fb_stuck.load(Ordering::Relaxed);
         let limit_us = fw::retry_limit_us(stuck, fw::FB_FLUSH_TIMEOUT_US);
         let done = match self.flush_mode {
@@ -673,8 +677,7 @@ impl Ga10xMem {
     /// follows, where it is a GSP control it does not.
     fn flush_vram_writes(&self) -> Result<(), i32> {
         if self.flush_mode == fw::SysmembarFlush::GspControl {
-            self.drain_bar1_wc();
-            return Ok(());
+            return self.drain_bar1_wc();
         }
         self.fb_flush_within(false)
     }
@@ -1151,8 +1154,8 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn retire_channel_pages(&mut self, ranges: &[(u64, u64)]) {
         if self.zero_fb && ranges.iter().any(|&(pa, len)| pa != 0 && len != 0) {
-            self.drain_bar1_wc();
-            if self.flush_mode != fw::SysmembarFlush::XalUflush
+            if self.drain_bar1_wc().is_err()
+                || self.flush_mode != fw::SysmembarFlush::XalUflush
                 || !evict_sysmem_l2(|reg| self.regs.rd(reg))
             {
                 crate::ga10x_gsp::error(
@@ -2676,6 +2679,7 @@ pub(crate) mod test_regs {
         fn nv_rs_test_regs(on: bool, stuck: u32);
         fn nv_rs_test_regs_busy(reg: u32, reads: u32);
         fn nv_rs_test_regs_word(word: u32);
+        fn nv_rs_test_regs_fail(wc_rc: i32, reg: u32);
         fn nv_rs_test_fb_flushes() -> u32;
         fn nv_rs_test_l2_evicts() -> u32;
         fn nv_rs_test_tlb_invalidates() -> u32;
@@ -2709,6 +2713,12 @@ pub(crate) mod test_regs {
     /// Makes the next `reads` reads of `reg` all ones, until the next [`set_stuck`]. At most two registers.
     pub(crate) fn set_busy(reg: u32, reads: u32) {
         unsafe { nv_rs_test_regs_busy(reg, reads) };
+    }
+
+    /// Makes the BAR1 WC read back return `wc_rc` and a read of `reg` (0: none) fail with `-ENODEV`, until the next
+    /// [`set_stuck`].
+    pub(crate) fn set_read_fail(wc_rc: i32, reg: u32) {
+        unsafe { nv_rs_test_regs_fail(wc_rc, reg) };
     }
 
     /// BAR0 sysmembars issued since the last [`set_stuck`].
@@ -2970,6 +2980,34 @@ mod tests {
             assert!(g.mem.fb_flush_within(false).is_err());
             assert!(g.mem.evict_l2_sysmem(Err(EIO)).is_err());
             assert_eq!(g.mem.evict_l2_sysmem(Ok(())), Ok(()));
+        });
+    }
+
+    /// A drain whose read back did not happen fails the flush built on it, before any sysmembar or GSP control.
+    #[test]
+    fn a_drain_without_its_read_back_fails_the_flush() {
+        const ERANGE: i32 = -34;
+        const ENODEV: i32 = -19;
+        with_regs(|| {
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            g.mem.pt_wc = true;
+            for mode in [fw::SysmembarFlush::GspControl, fw::SysmembarFlush::LegacyUflush] {
+                g.mem.flush_mode = mode;
+                for (wc_rc, reg, want) in [(ERANGE, 0, ERANGE), (0, PRAMIN, ENODEV)] {
+                    set_read_fail(wc_rc, reg);
+                    assert_eq!(g.mem.flush_vram_writes(), Err(want), "{mode:?}");
+                    assert_eq!(g.fb_flush_within(false), Err(want), "{mode:?}");
+                    assert_eq!(fb_flushes(), 0, "{mode:?}");
+                }
+                set_read_fail(0, 0);
+                assert_eq!(g.mem.flush_vram_writes(), Ok(()), "{mode:?}");
+            }
+            // without a WC map only the PRAMIN read back counts
+            g.mem.pt_wc = false;
+            set_read_fail(ERANGE, 0);
+            assert_eq!(g.mem.flush_vram_writes(), Ok(()));
+            assert_eq!(g.mem.drain_bar1_wc(), Ok(()));
         });
     }
 

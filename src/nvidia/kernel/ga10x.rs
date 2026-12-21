@@ -2485,7 +2485,7 @@ impl Ga10xGpu {
     /// control, which has the limit of every RPC.
     pub(crate) fn fb_flush_within(&mut self, retry: bool) -> Result<(), i32> {
         if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
-            self.mem.drain_bar1_wc();
+            self.mem.drain_bar1_wc()?;
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
             return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
                 Ok(0) => Ok(()),
