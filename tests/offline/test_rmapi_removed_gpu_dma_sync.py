@@ -253,5 +253,71 @@ class CpuUncachedPagesTest(unittest.TestCase):
         build_and_run(UNCACHED.replace("@FUNCTION@", function("bool nv_rs_rmapi_os_pages_cpu_uncached(u64 token)")))
 
 
+# Only an abandoned bounced map aliases the page: the sync count is 0, the alias count is not.
+ABANDONED_ALIAS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+#define U64_MAX UINT64_MAX
+#define PAGE_SHIFT 12
+#define NV_RS_DMA_SCAN_BUDGET 64
+#define NV_RS_STATUS_NOT_SUPPORTED 0x56u
+#define NV_RS_STATUS_NO_MEMORY 0x51u
+struct nv_rs_rmapi_alloc { bool external_dma; u64 count; } live = { .count = 1 }, gone = { .count = 1 };
+struct nv_rs_rmapi_dma_map { bool needs_sync, abandoned, sg_mapped, contiguous; u64 map_bytes, mapped_pages_count; }
+    left = { .needs_sync = true, .abandoned = true };
+struct nv_rs_dma_peer { struct nv_rs_rmapi_alloc *alloc; struct nv_rs_rmapi_dma_map *dm; };
+struct nv_rs_dma_peer_set { struct nv_rs_dma_peer *peers; size_t count; bool walk_ledger; };
+static int scans;
+static inline bool nv_rs_dma_reg_has_any_needs_sync(void) { return false; }
+static inline bool nv_rs_dma_reg_has_alias_needs_sync(void) { return true; }
+static inline bool nv_rs_dma_reg_can_admit(void *a, void *x, bool s) { (void)a; (void)x; (void)s; return true; }
+static inline size_t nv_rs_dma_reg_slot_len(void) { return 1; }
+static inline bool nv_rs_dma_reg_entry_at(size_t i, void **alloc, void **dev, void **dm, bool *needs_sync)
+{ assert(i == 0); *alloc = &gone; *dev = NULL; *dm = &left; *needs_sync = true; return true; }
+static inline int nv_rs_rmapi_range_overlaps_dma_map_checked(struct nv_rs_rmapi_alloc *a, u64 s, u64 n,
+    void *oa, void *odm, size_t *b)
+{ (void)a; (void)s; (void)n; (void)b; assert(oa == &gone && odm == &left); scans++; return 1; }
+static inline int nv_rs_rmapi_unmapped_alias_overlaps_locked(struct nv_rs_rmapi_alloc *a, u64 s, u64 e, void *dm,
+    size_t *b)
+{ (void)a; (void)s; (void)e; (void)dm; (void)b; assert(false); return 0; }
+static inline int nv_rs_rmapi_dma_map_overlaps_dma_map(void *a, void *x, void *oa, void *odm)
+{ (void)a; (void)x; (void)oa; (void)odm; assert(false); return 0; }
+static inline int nv_rs_rmapi_has_atomic_pin_locked(void *a, u64 s, u64 n) { (void)a; (void)s; (void)n; return 0; }
+static inline int nv_rs_rmapi_dma_map_has_atomic_pin_locked(void *a, void *dm) { (void)a; (void)dm; return 0; }
+static inline int nv_rs_rmapi_candidate_has_dup_pfns_locked(void *a, void *dm, bool c, u64 s, u64 n, size_t *b)
+{ (void)a; (void)dm; (void)c; (void)s; (void)n; (void)b; return 0; }
+static inline bool nv_rs_dma_peer_set_collect_locked(void *set, void *dm, bool s)
+{ (void)set; (void)dm; (void)s; assert(false); return false; }
+static inline bool nv_rs_dma_scan_step(size_t *b) { (void)b; return true; }
+@FUNCTION@
+int main(void)
+{
+    size_t budget = 64;
+    @CALL@
+    assert(scans == 1);
+    return 0;
+}
+"""
+
+
+class AbandonedAliasGateTest(unittest.TestCase):
+    """The alias checks still see an abandoned bounced map once nothing can sync it."""
+
+    def test_bounced_alias_check_finds_an_abandoned_map(self):
+        fn = function("static int nv_rs_rmapi_has_bounced_alias_locked(struct nv_rs_rmapi_alloc *alloc,")
+        call = "(void)budget; assert(nv_rs_rmapi_has_bounced_alias_locked(&live, 0, 8) == 1);"
+        build_and_run(ABANDONED_ALIAS.replace("@FUNCTION@", fn).replace("@CALL@", call))
+
+    def test_coherent_admission_is_refused_over_an_abandoned_map(self):
+        fn = function("static u32 nv_rs_rmapi_dma_can_admit_range_peers_locked(struct nv_rs_rmapi_alloc *alloc,")
+        call = ("assert(nv_rs_rmapi_dma_can_admit_range_peers_locked(&live, NULL, 0, 1, false, NULL, &budget)"
+                " == NV_RS_STATUS_NOT_SUPPORTED);")
+        build_and_run(ABANDONED_ALIAS.replace("@FUNCTION@", fn).replace("@CALL@", call))
+
+
 if __name__ == "__main__":
     unittest.main()
