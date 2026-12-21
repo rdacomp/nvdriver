@@ -487,7 +487,7 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
         [ -n "${hint}" ] || hint="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
     fi
     echo "error: ${kind} GPU ($2, dev=${dev_hex}) cannot use its cold-boot ucode in /lib/firmware/nvidia/${chip}/:${missing}" >&2
-    if [ "${gmcapi}" = 1 ]; then
+    if [ "${gmcapi}" = 1 ] && [ "${family}" = gb20x ]; then
         echo "       The $3 driver package installs them; install its firmware before $5." >&2
     else
         echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
