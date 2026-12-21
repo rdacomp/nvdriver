@@ -160,6 +160,8 @@ static void reset_slot(void)
     mock_pm_active = false;
     mock_pm_usage = 0;
     mock_pm_gets = 0;
+    mock_pm_last_busy = mock_jiffies;
+    mock_pm_timer = 0;
     mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
@@ -209,10 +211,13 @@ static void test_runtime_pm_never_wakes_and_balances(void)
 
     mock_pm_active = true;
     mock_pm_usage = 1;
+    mock_pm_last_busy = 0;
     mock_pm_usage_in_poll = 0;
     CHECK(read_temp() == 40000 && mock_poll_calls == 1, "a GPU in use is polled at once");
     CHECK(mock_pm_usage_in_poll == 2, "the poll runs with the usage reference held");
     CHECK(mock_pm_usage == 1, "a successful poll drops its usage reference");
+    CHECK(mock_pm_last_busy == 0 && mock_pm_active && mock_pm_timer == 0,
+          "the poll neither renews last_busy nor queues a suspend while a user holds it");
 
     mock_poll_rc = -5;
     mock_jiffies += 1000;
@@ -255,6 +260,37 @@ static void test_runtime_pm_polls_active_gpu_without_users(void)
     (void)read_temp();
     CHECK(mock_poll_calls == 1, "after autosuspend it is no longer polled");
     CHECK(mock_pm_usage == 0 && !mock_pm_active, "and it is not woken");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+/* State exercised: an active, never-opened GPU (usage 0) read every 500 ms, faster than the
+ * 1000 ms autosuspend delay. The polls are not activity: the GPU still suspends once the delay
+ * has passed since its last real activity, and is then neither polled nor woken. Renewing
+ * last_busy on the poll's put (pm_runtime_put_autosuspend) kept it in D0 forever. */
+static void test_runtime_pm_passive_polls_do_not_defer_autosuspend(void)
+{
+    unsigned long busy;
+    int i;
+
+    reset_slot();
+    mock_on_poll = note_pm_usage;
+    mock_pm_enabled = true;
+    mock_pm_active = true;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 1) == 0, "register");
+    mock_pm_last_busy = busy = mock_jiffies; /* last real activity */
+    for (i = 0; i < 6 && mock_pm_active; i++) {
+        mock_advance(500);
+        (void)read_temp();
+        CHECK(mock_pm_usage == 0, "every poll drops its reference");
+    }
+    CHECK(mock_pm_last_busy == busy, "polls do not renew last_busy");
+    CHECK(mock_poll_calls >= 1, "the active GPU was polled");
+    mock_advance(1);
+    CHECK(!mock_pm_active, "it suspends once the delay passes from the last real activity");
+    i = mock_poll_calls;
+    mock_advance(500);
+    (void)read_temp();
+    CHECK(mock_poll_calls == i && !mock_pm_active, "then it is neither polled nor woken");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -1504,6 +1540,7 @@ int main(void)
     test_successful_equal_temperatures();
     test_runtime_pm_never_wakes_and_balances();
     test_runtime_pm_polls_active_gpu_without_users();
+    test_runtime_pm_passive_polls_do_not_defer_autosuspend();
     test_first_read_error_and_recovery();
     test_repeated_read_errors();
     test_partial_sample_without_temperature();

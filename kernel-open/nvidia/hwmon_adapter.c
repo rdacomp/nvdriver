@@ -730,10 +730,13 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
     mutex_unlock(&slot->poll_lock);
 
 out_pm_put:
-    if (pm_held && pm_dev) {
-        pm_runtime_mark_last_busy(pm_dev);
-        pm_runtime_put_autosuspend(pm_dev);
-    }
+    /* Drop the reference and requeue autosuspend without renewing last_busy: a passive poll
+     * is not activity, or a reader faster than the autosuspend delay would hold the GPU in D0.
+     * Not pm_runtime_put_autosuspend() (marks last busy since 6.17), not put_noidle (would not
+     * rearm an autosuspend timer that fired while the reference was held). This is what
+     * __pm_runtime_put_autosuspend() expands to on every supported kernel. */
+    if (pm_held && pm_dev)
+        __pm_runtime_suspend(pm_dev, RPM_GET_PUT | RPM_ASYNC | RPM_AUTO);
 }
 
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
