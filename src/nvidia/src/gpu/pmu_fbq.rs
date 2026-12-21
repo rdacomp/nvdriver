@@ -734,6 +734,9 @@ pub struct Transport {
     /// True when the most recent `execute*` call completed the queue-head
     /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
+    /// The last `execute*` published its command and timed out waiting for
+    /// the reply, so the PMU may still act on it.
+    last_execute_unanswered: bool,
     /// Per-call scratch flag reset on entry and cleared on exit of
     /// `execute_with_scratch_scoped`, tracking newly irregular or
     /// queue-rejected MSGQ frames throughout that call independently of the
@@ -804,6 +807,7 @@ impl Transport {
             detach_pending: false,
             interrupt_entry: None,
             last_execute_published: false,
+            last_execute_unanswered: false,
             execute_irregular: false,
             fan_cooling: TransportFanCooling::default(),
             in_poll: false,
@@ -867,6 +871,13 @@ impl Transport {
     /// doorbell store (`Io::write32` returned `Ok(())`), so the PMU may have observed it.
     pub fn last_execute_published(&self) -> bool {
         self.last_execute_published
+    }
+
+    /// Returns whether the most recent `execute*` published its command and
+    /// timed out before its reply arrived. Unlike an acknowledged firmware
+    /// timeout status, the PMU may still execute that command.
+    pub fn last_execute_unanswered(&self) -> bool {
+        self.last_execute_unanswered
     }
 
     fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
@@ -1589,6 +1600,7 @@ impl Transport {
     ) -> ExecuteOutcome {
         self.execute_irregular = false;
         self.last_execute_published = false;
+        self.last_execute_unanswered = false;
         let mut reply_copy = ReplyCopy::None;
         let status = if self.failed {
             Err(INVALID_STATE)
@@ -1748,6 +1760,7 @@ impl Transport {
         }
         let status = waited?;
         if status != NvStatus::OK {
+            self.last_execute_unanswered = status == TIMEOUT;
             return Ok(status);
         }
         Ok(match firmware_status(request[5]) {
@@ -1864,8 +1877,12 @@ impl Transport {
     }
 
     /// Retires an asynchronous reply: the command head confirms firmware
-    /// consumed the ring element, then the heap slot is released.  The
-    /// reservation stays until both succeed.
+    /// consumed the ring element, then the heap slot is released.
+    ///
+    /// The message was already consumed (`MSGQ_TAIL` advanced), so the
+    /// command memory, ring element and async entry are released even when
+    /// the status read or the command-head read fails; the first I/O error
+    /// is reported.
     fn retire_async<S: Io>(
         &mut self,
         io: &mut S,
@@ -1874,10 +1891,12 @@ impl Transport {
     ) -> Result<(), NvStatus> {
         let source = record.queue.offset() + record.index * COMMAND_ELEMENT + REQUEST_OFFSET;
         let mut status = [0u8; 4];
-        io.surface_read(source + 4, &mut status)?;
-        self.retire(io, record)?;
-        self.last_async_status = status[1];
-        self.async_retired = self.async_retired.wrapping_add(1);
+        let read = io.surface_read(source + 4, &mut status);
+        let retired = self.retire(io, record);
+        if read.is_ok() {
+            self.last_async_status = status[1];
+            self.async_retired = self.async_retired.wrapping_add(1);
+        }
         let tag = u32::from(sequence) + 1;
         for slot in self.async_slots.iter_mut() {
             if ((*slot >> ASYNC_SEQUENCE_SHIFT) & ASYNC_SEQUENCE_MASK) == tag {
@@ -1885,6 +1904,7 @@ impl Transport {
                 break;
             }
         }
+        read.and(retired)?;
         Ok(())
     }
 

@@ -584,7 +584,7 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
     assert!(m.wrote(PMC_INTR_EN_CLEAR_STALL).is_empty());
     assert!(m.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
 
-    for pending in [owned_stall, u32::MAX] {
+    for pending in [owned_stall, u32::MAX, 0xbad0_0000, 0xbadf_1100] {
         let mut m = Mock::default();
         m.set(PMC_INTR_STALL, pending);
         let mut unparked = false;

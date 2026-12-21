@@ -200,8 +200,14 @@ impl PcieBifState {
     }
 
     /// Reads current PCIe link speed, negotiated lane width, and ASPM mode from `NV_XVE_LINK_CONTROL_STATUS`.
+    ///
+    /// A PRI/bus-loss readback (`0xffff_ffff` or `0xbadxxxxx`) is rejected instead of
+    /// decoding its invalid speed field as Gen1.
     pub fn read_link_status(&self, io: &mut impl RegisterIo) -> Result<PcieLinkStatus, NvStatus> {
         let reg = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        if super::bar0_poll::is_pri_fault_word(reg) {
+            return Err(super::stage::GPU_IS_LOST);
+        }
         let raw_speed = ((reg >> 16) & 0xf) as u8;
         let width = ((reg >> 20) & 0x3f) as u8;
         let aspm = match (reg & LINK_CTRL_ASPM_MASK) as u8 {
@@ -622,6 +628,44 @@ mod tests {
         assert_eq!(bridge_tls, 1);
         assert_eq!(regs.inner.lcs2, 0xa1);
         assert_eq!(regs.rollback_writes, 1);
+    }
+
+    #[test]
+    fn read_link_status_rejects_pri_fault_readback() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        for fault in [u32::MAX, 0xbad0_0000, 0xbadf_1100] {
+            let mut regs = MockBifRegs {
+                lcs: fault,
+                lcs2: 3,
+            };
+            assert_eq!(
+                bif.read_link_status(&mut regs),
+                Err(crate::gpu::stage::GPU_IS_LOST),
+                "{fault:#x}"
+            );
+        }
+        // A valid Gen1 link status is still decoded as Gen1.
+        let mut gen1 = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+        };
+        assert_eq!(
+            bif.read_link_status(&mut gen1).unwrap().speed,
+            PcieSpeed::Gen1
+        );
+    }
+
+    #[test]
+    fn pex_force_rejects_an_unreadable_link_status() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = MockBifRegs {
+            lcs: u32::MAX,
+            lcs2: 1,
+        };
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
+            Err(crate::gpu::stage::GPU_IS_LOST)
+        );
     }
 
     #[test]

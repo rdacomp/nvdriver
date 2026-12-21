@@ -257,7 +257,7 @@ pub mod chip {
         /// GTX 1080 on GP104, the GTX 1080 Ti on GP102, and the Quadro P400 on GP107
         /// (#1588, `gp107_prepare_devinit`).
         ///
-        /// 580.178.04 installs the same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f): GPU+0x608 _nv031120rm, ClockManager+0x378/0x380 _nv020721rm/_nv020717rm, PMU installer _nv006035rm identical [A]/[E]; see reports/qwen/gp102-post.md
+        /// 580.178.04 installs the same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f): GPU+0x608 _nv031120rm, ClockManager+0x378/0x380 _nv020721rm/_nv020717rm, PMU installer _nv006035rm identical [A]/[E].
         ///
         /// Deliberately narrow: every other Pascal device (the Tesla P40 on GP102,
         /// GP106/GP107 boards) keeps its existing path, and the
@@ -284,7 +284,6 @@ pub mod chip {
         /// 580.178.04 driver, only with the signed-gate POST. The other GP104 cold
         /// POST boards (Tesla P4, GTX 1070) keep deferring to the legacy path, which
         /// runs after the signed gate.
-        /// See reports/qwen/gp102-post.md.
         pub const fn posts_in_signed_runtime_gate(self, pci_device: u16) -> bool {
             self.takes_pascal_devinit_cold_post(pci_device)
                 && (matches!(self, Self::Gp102)
@@ -3810,8 +3809,7 @@ mod tests {
     #[test]
     fn pascal_devinit_cold_post_admits_only_the_verified_boards() {
         // Tesla P4 / GTX 1070 / GTX 1080 on GP104 and GTX 1080 Ti on GP102: 580.178.04 installs the
-        // same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f); see
-        // reports/qwen/gp102-post.md.
+        // same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f).
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::TESLA_P4_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1070_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1080_PCI_DEVICE));

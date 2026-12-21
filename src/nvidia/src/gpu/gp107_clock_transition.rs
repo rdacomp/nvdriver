@@ -501,10 +501,11 @@ fn p8_min_rail(
     }
     let (target_uv, minimum_uv) = match stock_rail_uv {
         Some(rail) => {
-            if rail < minimum_uv || rail > baseline.target_uv {
+            let floor = gpc_uv.max(minimum_uv);
+            if rail < floor || rail > baseline.target_uv {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
-            (rail, minimum_uv)
+            (rail, floor)
         }
         None if video == ParkedVideo::Nominal => {
             // The FLL-only fallback does not lower the rail: when a parked
@@ -1425,6 +1426,15 @@ mod tests {
         let high = p8_rail_status(645_000);
         assert_eq!(
             p8_host_divider_operating_point(&rom, &fll, baseline, &high),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        // A GPC V/F point above the stock rail refuses the point even when the
+        // non-GPC masters' floor is below it: the host divider does not change
+        // the GPC frequency.
+        let mut gpc_high = p8_rail_status(600_000);
+        gpc_high[0x110 + 16..0x110 + 20].copy_from_slice(&700_000u32.to_le_bytes());
+        assert_eq!(
+            p8_host_divider_operating_point(&rom, &fll, baseline, &gpc_high),
             Err(NvStatus::NOT_SUPPORTED)
         );
         // A boot rail below the stock P8 rail refuses it likewise.

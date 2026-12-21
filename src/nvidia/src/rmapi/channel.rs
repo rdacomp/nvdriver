@@ -452,7 +452,7 @@ pub trait Engine {
 
     /// Called once a channel has finished retirement and cleared its page-directory root
     /// references, even when its instance block remains pinned by UVM.
-    fn channel_retired(&mut self, _gpu: u32) {}
+    fn channel_retired(&mut self, _gpu: u32, _channel: u32) {}
 
     /// Maps the instance block for one phase of the channel construction
     /// (`_nv043739rm`, a BAR2 CPU mapping) and [`Engine::instance_end`] unmaps it:
@@ -6521,7 +6521,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
         }
-        engine.channel_retired(channel.gpu);
+        engine.channel_retired(channel.gpu, channel.id);
     }
 
     /// `kchannelDestruct_IMPL` `_nv039971rm` once the engine objects and the physical

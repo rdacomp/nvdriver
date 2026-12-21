@@ -4455,11 +4455,6 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
-        #[cfg(not(nv_rs_edu_guest))]
-        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
-            return Ok(NvStatus(st));
-        }
         let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle, Some(gpu_va_space)) } {
             Ok(id) => id,
             Err(st) => return Ok(st),
@@ -4472,6 +4467,13 @@ impl Backend for KernelUvmBackend {
         }
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
+        }
+        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place.
+        // A sibling channel reusing its TSG's context ranges skips map_channel_resource, so
+        // the tree readiness check above must gate this backend too.
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
+            return Ok(NvStatus(st));
         }
         // Map the three global GR buffers in the exact tree that owns MAIN.
         if !resources.is_empty() && !tree.globals_mapped {
@@ -14766,5 +14768,26 @@ mod tests {
         assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
         assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
         assert_eq!(flushes.get(), 2);
+    }
+
+    #[test]
+    fn bind_channel_checks_tree_readiness_before_the_ga10x_dispatch() {
+        let source = include_str!("uvm_node.rs");
+        let start = source
+            .find("fn bind_channel(")
+            .expect("bind_channel definition");
+        let body = &source[start..];
+        let end = body.find("fn stop_channel(").expect("next method");
+        let body = &body[..end];
+        let gpu_id = body
+            .find("channel_gpu_id(client, handle, Some(gpu_va_space))")
+            .expect("GPU identity check");
+        let tree = body.find("find_tree_mut(gpu_va_space)").expect("tree lookup");
+        let ready = body.find("tree.ensure_ready()").expect("readiness check");
+        let ga10x = body.find("ga10x_bind(client, handle, resources)").expect("GA10x dispatch");
+        assert!(
+            gpu_id < tree && tree < ready && ready < ga10x,
+            "GPU identity, tree lookup and readiness must precede both bind backends"
+        );
     }
 }
