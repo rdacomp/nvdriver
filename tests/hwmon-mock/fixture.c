@@ -294,6 +294,32 @@ static void test_runtime_pm_passive_polls_do_not_defer_autosuspend(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void advance_past_autosuspend_expiry(void) { mock_advance(200); }
+
+/* State exercised: the autosuspend timer a last close or open_gpu left armed at busy + delay
+ * expires while the poll holds its reference, so it is dropped (usage > 0) and not rearmed.
+ * The poll's put must requeue autosuspend itself: the GPU suspends right after it. A
+ * put_noidle release left it in D0 with no timer. */
+static void test_runtime_pm_timer_fired_during_poll_is_requeued(void)
+{
+    unsigned long busy;
+
+    reset_slot();
+    mock_on_poll = advance_past_autosuspend_expiry;
+    mock_pm_enabled = true;
+    mock_pm_active = true;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 1) == 0, "register");
+    mock_pm_last_busy = busy = mock_jiffies;
+    mock_pm_timer = busy + mock_pm_delay;
+    mock_advance(900);
+    CHECK(mock_pm_active && mock_pm_timer != 0, "the timer is armed before the poll");
+    (void)read_temp();
+    CHECK(mock_poll_calls == 1, "the active GPU was polled across the timer expiry");
+    CHECK(mock_pm_usage == 0, "the poll dropped its reference");
+    CHECK(!mock_pm_active, "the poll's put requeued the dropped autosuspend and it suspended");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 static void test_first_read_error_and_recovery(void)
 {
     reset_slot();
@@ -1541,6 +1567,7 @@ int main(void)
     test_runtime_pm_never_wakes_and_balances();
     test_runtime_pm_polls_active_gpu_without_users();
     test_runtime_pm_passive_polls_do_not_defer_autosuspend();
+    test_runtime_pm_timer_fired_during_poll_is_requeued();
     test_first_read_error_and_recovery();
     test_repeated_read_errors();
     test_partial_sample_without_temperature();
