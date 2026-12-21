@@ -8953,7 +8953,8 @@ mod tests {
     /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
     #[test]
     fn a_booted_gpu_holds_runtime_pm_while_runtime_suspend_forgets_heap_zero() {
-        const CALLS: [&str; 12] = [
+        const CALLS: [&str; 13] = [
+            "__pm_runtime_suspend(",
             "pm_runtime_allow(",
             "pm_runtime_put(",
             "pm_runtime_put_sync(",
@@ -8967,15 +8968,12 @@ mod tests {
             "nv_rs_pci_power_put(",
             "pm_request_autosuspend(",
         ];
-        const ALLOWED: [(&str, &str, usize); 20] = [
+        const ALLOWED: [(&str, &str, usize); 19] = [
+            // A passive poll drops its reference with the put_autosuspend flags but without
+            // renewing last_busy (pm_runtime_put_autosuspend marks it from 6.17).
             (
                 "kernel-open/nvidia/hwmon_adapter.c",
-                "pm_runtime_mark_last_busy(",
-                1,
-            ),
-            (
-                "kernel-open/nvidia/hwmon_adapter.c",
-                "pm_runtime_put_autosuspend(",
+                "__pm_runtime_suspend(",
                 1,
             ),
             ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
