@@ -145,6 +145,26 @@ struct nv_rs_modeset_dma_buf {
 	bool  retained;
 };
 
+struct sg_table;
+struct device;
+
+/* The host backing of a scanout sysmem entry that a retained session still holds when the modeset
+ * module unloads: its pages, the RM page pin and the DMA mapping the firmware may still read through.
+ * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
+ * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
+ * Must match modeset_iface_exports.c. */
+struct nv_rs_modeset_sysmem_park {
+	struct list_head link;
+	u32 gpu_id;
+	u32 h_client;
+	struct page **pages;
+	u32 page_count;
+	u64 pin_token;
+	struct sg_table *sgt;
+	struct device *dma_dev;
+	void *owner;
+};
+
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
  * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
  * buffer it holds, without the modeset module being loaded. */
@@ -206,6 +226,10 @@ struct nv_rs_kms_head_commit {
 	u32 fb_format;        /* DRM_FORMAT_* fourcc */
 	u64 fb_modifier;      /* DRM_FORMAT_MOD_* */
 	u32 fb_offset;
+	u32 src_x;            /* Primary plane source crop origin X in pixels */
+	u32 src_y;            /* Primary plane source crop origin Y in pixels */
+	u32 src_w;            /* Primary plane source crop width in pixels (0 = fb_width) */
+	u32 src_h;            /* Primary plane source crop height in pixels (0 = fb_height) */
 	struct nv_rs_kms_memory *cursor_mem;
 	s32 cursor_x;
 	s32 cursor_y;
@@ -222,6 +246,10 @@ struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
 typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post);
 
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
@@ -270,6 +298,10 @@ struct nv_rs_kms_ops {
 				    struct module *release_owner);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
+	/* The GPU goes: system memory keeps its pages and kernel mapping for the consumers still holding them, and
+	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
+	void (*disown_memory)(struct nv_rs_kms_device *dev,
+			      struct nv_rs_kms_memory *mem);
 
 	/* A disable returns -EINPROGRESS when scanout is confirmed off but link or monitor
 	 * power cleanup is still pending: framebuffers may go, repeat it to retry the cleanup. */
@@ -319,9 +351,13 @@ struct nv_rs_kms_ops {
 			       const struct nv_rs_kms_head_commit *commit);
 };
 
-#define NV_RS_KMS_ABI_VERSION      2U
+void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
+			  u32 *dpy, u32 *side_mask);
+
+#define NV_RS_KMS_ABI_VERSION      3U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
+u16 nv_rs_device_file_initial_mode(void);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

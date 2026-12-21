@@ -44,8 +44,7 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines()
-                            if "bool is_c57d_plus =" in line)
+        selects = "\n".join(line for line in commit.splitlines() if "bool is_c57d_plus =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method, unsigned int fb_width) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
