@@ -2750,10 +2750,7 @@ pub fn copy_vbios_thermal_channel(dst: &mut VbiosThermalChannel, src: &VbiosTher
 #[inline]
 fn apply_channel_hw_scaling(raw: i32, scaling: i16, offset_hw: i16) -> i32 {
     let prod = i64::from(raw) * i64::from(scaling);
-    let mut scaled = prod >> 8;
-    if (prod & 0x80) != 0 {
-        scaled += if prod >= 0 { 1 } else { -1 };
-    }
+    let scaled = (prod + 0x80) >> 8;
     (scaled as i32).saturating_add(i32::from(offset_hw))
 }
 
