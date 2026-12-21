@@ -3091,12 +3091,120 @@ impl Drop for RuntimeClock {
 /// Outcome of a failed host-divider park transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DividerParkFailure {
-    /// The baseline rail and nominal divider are restored and verified; the
-    /// FLL-only point stays active.
-    Clean(NvStatus),
+    /// The nominal divider is restored and verified. `rail_restored` is true
+    /// when the transaction moved the rail and the rollback returned it to the
+    /// verified baseline; false when the transaction never moved the rail.
+    Clean { status: NvStatus, rail_restored: bool },
     /// Restoration could not be confirmed. The caller must set the recovery
     /// flags and report the error instead of treating the fallback as active.
     Unconfirmed(NvStatus),
+}
+
+/// Outcome of the host-divider park transaction after the FLL point is
+/// verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DividerParkResult {
+    /// The parked divider and stock rail are applied and verified.
+    Parked(OperatingPoint),
+    /// The divider rolled back cleanly; `rail_restored` is true when the
+    /// rollback moved the rail back to the verified baseline.
+    RolledBack { rail_restored: bool },
+    /// No divider point or request packet: the FLL point stays active.
+    Unavailable,
+}
+
+/// Active point after a clean host-divider rollback: the baseline rail with
+/// the FLL-only clocks when the rollback moved the rail back to the baseline,
+/// else the applied FLL point (its verified rail was never moved).
+fn divider_rollback_point(
+    fll_point: OperatingPoint,
+    baseline: LogicRail,
+    rail_restored: bool,
+) -> OperatingPoint {
+    if rail_restored {
+        OperatingPoint {
+            clocks: fll_point.clocks,
+            rail: baseline,
+        }
+    } else {
+        fll_point
+    }
+}
+
+/// Deep-idle state applied around the host-divider transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeepIdleRecord {
+    deep_idle: bool,
+    current: OperatingPoint,
+    clock_changed: bool,
+    voltage_changed: bool,
+}
+
+impl DeepIdleRecord {
+    fn new(hardware: &ClockHardware) -> Self {
+        Self {
+            deep_idle: hardware.deep_idle,
+            current: hardware.current,
+            clock_changed: hardware.clock_changed,
+            voltage_changed: hardware.voltage_changed,
+        }
+    }
+
+    fn apply(self, hardware: &mut ClockHardware) {
+        hardware.deep_idle = self.deep_idle;
+        hardware.current = self.current;
+        hardware.clock_changed = self.clock_changed;
+        hardware.voltage_changed = self.voltage_changed;
+    }
+
+    /// Records the verified FLL point as the applied deep-idle state before the
+    /// host-divider transaction. An unconfirmed divider rollback then keeps
+    /// `deep_idle` set (so restore and teardown request the baseline FLLs in
+    /// the ascending order) together with the recovery flags.
+    fn begin_divider(&mut self, fll_point: OperatingPoint) {
+        self.deep_idle = true;
+        self.current = fll_point;
+    }
+
+    /// Applies the host-divider outcome and returns the active point. A clean
+    /// rollback keeps the FLL clocks with the baseline rail when the rollback
+    /// moved the rail; an unconfirmed rollback leaves the FLL point recorded
+    /// with the recovery flags set.
+    fn finish_divider(
+        &mut self,
+        fll_point: OperatingPoint,
+        baseline: LogicRail,
+        outcome: Result<DividerParkResult, NvStatus>,
+    ) -> Result<OperatingPoint, NvStatus> {
+        match outcome {
+            Ok(DividerParkResult::Parked(point)) => {
+                self.current = point;
+                Ok(point)
+            }
+            Ok(DividerParkResult::RolledBack { rail_restored }) => {
+                let active = divider_rollback_point(fll_point, baseline, rail_restored);
+                self.current = active;
+                Ok(active)
+            }
+            Ok(DividerParkResult::Unavailable) => {
+                self.current = fll_point;
+                Ok(fll_point)
+            }
+            Err(status) => {
+                self.clock_changed = true;
+                self.voltage_changed = true;
+                Err(status)
+            }
+        }
+    }
+}
+
+/// Whether the baseline FLL restore must use the ascending order: the FLLs are
+/// at a verified deep-idle point below the baseline. `deep_idle` is recorded
+/// before the host-divider transaction, so an unconfirmed divider rollback
+/// still restores ascending.
+const fn restore_fll_ascending(deep_idle: bool) -> bool {
+    deep_idle
 }
 
 trait HostDividerOps {
@@ -3139,7 +3247,10 @@ fn run_park_host_divider(
     }
     let status = applied.err().unwrap_or(INVALID_STATE);
     if !touched {
-        return Err(DividerParkFailure::Clean(status));
+        return Err(DividerParkFailure::Clean {
+            status,
+            rail_restored: false,
+        });
     }
     // Voltage before frequency: restore and verify the baseline rail first.
     let rail_verified = !rail_moved || {
@@ -3156,7 +3267,10 @@ fn run_park_host_divider(
         && ops.read_divider().is_ok_and(|value| value == P8_HOST_DIVIDER_NOMINAL);
     if nominal_restored {
         *parked = false;
-        Err(DividerParkFailure::Clean(status))
+        Err(DividerParkFailure::Clean {
+            status,
+            rail_restored: rail_moved,
+        })
     } else {
         Err(DividerParkFailure::Unconfirmed(status))
     }
@@ -3496,18 +3610,21 @@ impl ClockHardware {
         match step {
             Ok(()) => {
                 self.video_lowered = video.is_some();
-                let active = if self.video_client.is_none() {
-                    match self.try_park_host_divider(io, transport) {
-                        Ok(Some(active)) => active,
-                        Ok(None) => target,
-                        Err(status) => return Err(status),
-                    }
+                // The lower FLL clocks are verified: record the applied
+                // deep-idle state before the host-divider transaction so an
+                // unconfirmed divider rollback still restores the baseline in
+                // the ascending order and keeps the recovery flags.
+                let mut record = DeepIdleRecord::new(self);
+                record.begin_divider(target);
+                record.apply(self);
+                let outcome = if self.video_client.is_none() {
+                    self.try_park_host_divider(io, transport)
                 } else {
-                    target
+                    Ok(DividerParkResult::Unavailable)
                 };
-                self.current = active;
-                self.deep_idle = true;
-                Ok(Some(active))
+                let active = record.finish_divider(target, self.baseline.rail, outcome);
+                record.apply(self);
+                Ok(Some(active?))
             }
             Err(status) => {
                 if video_moved {
@@ -3551,14 +3668,13 @@ impl ClockHardware {
                             self.video_client = None;
                         }
                         self.video_lowered = video_moved;
-                        let active = match self.try_park_host_divider(io, transport) {
-                            Ok(Some(active)) => active,
-                            Ok(None) => fallback,
-                            Err(status) => return Err(status),
-                        };
-                        self.current = active;
-                        self.deep_idle = true;
-                        return Ok(Some(active));
+                        let mut record = DeepIdleRecord::new(self);
+                        record.begin_divider(fallback);
+                        record.apply(self);
+                        let outcome = self.try_park_host_divider(io, transport);
+                        let active = record.finish_divider(fallback, self.baseline.rail, outcome);
+                        record.apply(self);
+                        return Ok(Some(active?));
                     }
                 }
                 // The descending request may have applied clocks and/or the lower rail
@@ -3616,22 +3732,24 @@ impl ClockHardware {
     }
 
     /// Runs the stock P8 divider/rail step when the board's V/F guard accepted it
-    /// and the PMU video clock client is not in use. Returns the active point on
-    /// success, `Ok(None)` when the helper rolled its own writes back cleanly, or
-    /// an error with the recovery flags set when the rollback was unconfirmed.
+    /// and the PMU video clock client is not in use. Returns the parked point, the
+    /// clean-rollback outcome carrying whether the baseline rail was restored, or
+    /// `Unavailable` when no divider point or request packet exists; an unconfirmed
+    /// rollback returns the error for [`DeepIdleRecord::finish_divider`] to set the
+    /// recovery flags on.
     #[inline(never)]
     fn try_park_host_divider(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
-    ) -> Result<Option<OperatingPoint>, NvStatus> {
+    ) -> Result<DividerParkResult, NvStatus> {
         let Some(point) = self.deep_idle_divider else {
-            return Ok(None);
+            return Ok(DividerParkResult::Unavailable);
         };
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             match self.packet.bytes_mut().try_into() {
                 Ok(packet) => packet,
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(DividerParkResult::Unavailable),
             };
         match Self::park_host_divider(
             io,
@@ -3642,15 +3760,16 @@ impl ClockHardware {
             packet,
             &mut self.host_divider_parked,
         ) {
-            Ok(()) => Ok(Some(point)),
-            Err(DividerParkFailure::Clean(status)) => {
+            Ok(()) => Ok(DividerParkResult::Parked(point)),
+            Err(DividerParkFailure::Clean {
+                status,
+                rail_restored,
+            }) => {
                 io.note(0x4c47_02e8, status.0);
-                Ok(None)
+                Ok(DividerParkResult::RolledBack { rail_restored })
             }
             Err(DividerParkFailure::Unconfirmed(status)) => {
                 io.note(0x4c47_02e8, status.0);
-                self.clock_changed = true;
-                self.voltage_changed = true;
                 Err(status)
             }
         }
@@ -4135,7 +4254,7 @@ impl ClockHardware {
         // restore steps so the boot clocks and rail come back before the baseline
         // readback. The baseline clocks are above the deep-idle clocks, so the
         // baseline CLK_0b request uses the ascending order.
-        let restoring_from_deep = self.deep_idle;
+        let restoring_from_deep = restore_fll_ascending(self.deep_idle);
         if restoring_from_deep {
             self.clock_changed = true;
             self.voltage_changed = true;
@@ -4994,7 +5113,7 @@ impl ClockHardware {
     ) -> gp10x_mclk_p0::TeardownOutcome {
         let transport_failed = transport.has_failed();
         let retry_mclk = latched_before && self.mclk_p0_active;
-        let restoring_from_deep = self.deep_idle;
+        let restoring_from_deep = restore_fll_ascending(self.deep_idle);
         let fll = self.fll.bytes();
         let vid = &self.vid;
         let baseline = self.baseline;
@@ -6451,7 +6570,10 @@ mod tests {
         let mut parked = false;
         assert_eq!(
             run_park_host_divider(&mut mock, baseline, point, &mut parked),
-            Err(DividerParkFailure::Clean(INVALID_STATE))
+            Err(DividerParkFailure::Clean {
+                status: INVALID_STATE,
+                rail_restored: false,
+            })
         );
         assert!(!parked);
         assert_eq!(mock.register, P8_HOST_DIVIDER_NOMINAL);
@@ -6500,30 +6622,39 @@ mod tests {
     #[test]
     fn divider_clean_rollback_restores_the_rail_before_the_nominal_divider() {
         let (baseline, point) = points();
-        let mut mock = MockDivider::new(point.rail.target_uv);
-        mock.fail_point_verify = true;
-        let mut parked = false;
-        assert_eq!(
-            run_park_host_divider(&mut mock, baseline, point, &mut parked),
-            Err(DividerParkFailure::Clean(INVALID_STATE))
-        );
-        assert!(!parked);
-        assert_eq!(mock.register, P8_HOST_DIVIDER_NOMINAL);
-        let verify_baseline = mock
-            .events
-            .iter()
-            .position(|event| *event == "verify-baseline")
-            .expect("baseline rail verified");
-        let write_nominal = mock
-            .events
-            .iter()
-            .position(|event| *event == "write-nominal")
-            .expect("nominal divider restored");
-        assert!(
-            verify_baseline < write_nominal,
-            "voltage before frequency: {:?}",
-            mock.events
-        );
+        for (fail_set, fail_verify) in [(true, false), (false, true)] {
+            let mut mock = MockDivider::new(point.rail.target_uv);
+            mock.fail_point_set = fail_set;
+            mock.fail_point_verify = fail_verify;
+            let mut parked = false;
+            assert_eq!(
+                run_park_host_divider(&mut mock, baseline, point, &mut parked),
+                Err(DividerParkFailure::Clean {
+                    status: INVALID_STATE,
+                    rail_restored: true,
+                })
+            );
+            assert!(!parked);
+            assert_eq!(mock.register, P8_HOST_DIVIDER_NOMINAL);
+            let verify_baseline = mock
+                .events
+                .iter()
+                .position(|event| *event == "verify-baseline")
+                .expect("baseline rail verified");
+            let write_nominal = mock
+                .events
+                .iter()
+                .position(|event| *event == "write-nominal")
+                .expect("nominal divider restored");
+            assert!(
+                verify_baseline < write_nominal,
+                "voltage before frequency: {:?}",
+                mock.events
+            );
+            let active = divider_rollback_point(point, baseline, true);
+            assert_eq!(active.clocks, point.clocks);
+            assert_eq!(active.rail, baseline, "the rollback restored the baseline rail");
+        }
     }
 
     #[test]
@@ -6552,10 +6683,101 @@ mod tests {
         let mut parked = false;
         assert_eq!(
             run_park_host_divider(&mut mock, baseline, point, &mut parked),
-            Err(DividerParkFailure::Clean(INVALID_STATE))
+            Err(DividerParkFailure::Clean {
+                status: INVALID_STATE,
+                rail_restored: false,
+            })
         );
         assert!(!parked);
         assert_eq!(mock.events, ["read"]);
+        assert_eq!(
+            divider_rollback_point(point, baseline, false),
+            point,
+            "an untouched divider leaves the applied FLL point active"
+        );
+    }
+
+    #[test]
+    fn clean_divider_rollback_keeps_the_baseline_rail_with_the_fll_clocks() {
+        let (baseline, point) = points();
+        let fallback = OperatingPoint {
+            clocks: point.clocks,
+            rail: LogicRail {
+                target_uv: 675_000,
+                minimum_uv: 650_000,
+            },
+        };
+        let mut record = DeepIdleRecord {
+            deep_idle: false,
+            current: point,
+            clock_changed: false,
+            voltage_changed: false,
+        };
+        record.begin_divider(fallback);
+        let active = record
+            .finish_divider(
+                fallback,
+                baseline,
+                Ok(DividerParkResult::RolledBack {
+                    rail_restored: true,
+                }),
+            )
+            .expect("clean rollback");
+        assert_eq!(active.clocks, fallback.clocks);
+        assert_eq!(active.rail, baseline);
+        assert_eq!(record.current, active);
+        assert!(record.deep_idle);
+
+        let mut untouched = DeepIdleRecord {
+            deep_idle: false,
+            current: point,
+            clock_changed: false,
+            voltage_changed: false,
+        };
+        untouched.begin_divider(fallback);
+        let active = untouched
+            .finish_divider(
+                fallback,
+                baseline,
+                Ok(DividerParkResult::RolledBack {
+                    rail_restored: false,
+                }),
+            )
+            .expect("clean untouched fallback");
+        assert_eq!(active, fallback, "the applied FLL rail is still active");
+        assert_eq!(untouched.current, fallback);
+    }
+
+    #[test]
+    fn unconfirmed_divider_rollback_keeps_the_ascending_restore_direction() {
+        let (baseline, point) = points();
+        for fll_point in [point, OperatingPoint {
+            clocks: point.clocks,
+            rail: LogicRail {
+                target_uv: 675_000,
+                minimum_uv: 650_000,
+            },
+        }] {
+            let mut record = DeepIdleRecord {
+                deep_idle: false,
+                current: point,
+                clock_changed: false,
+                voltage_changed: false,
+            };
+            record.begin_divider(fll_point);
+            assert!(record.deep_idle, "the FLL point is recorded before the divider");
+            assert_eq!(
+                record.finish_divider(fll_point, baseline, Err(INVALID_STATE)),
+                Err(INVALID_STATE)
+            );
+            assert!(record.deep_idle, "the applied deep-idle state stays recorded");
+            assert!(record.clock_changed && record.voltage_changed);
+            assert_eq!(record.current, fll_point);
+            assert!(
+                restore_fll_ascending(record.deep_idle),
+                "the baseline FLL restore must use the ascending order"
+            );
+        }
     }
 
     #[test]

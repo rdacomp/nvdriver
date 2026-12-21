@@ -1762,6 +1762,12 @@ pub struct LiveEngine {
     /// `0` when no hold is pending. Kept when a clear attempt fails so a later
     /// retirement or `deactivate` retries it.
     pub encoder_sched_hold_mask: u32,
+    /// A failed NVENC0 setup found no free slot in
+    /// `encoder_sched_hold_channels`: its hold stays until
+    /// `reset_encoder_sched_hold` (verified engine teardown or a successful
+    /// scheduler re-enable) instead of being lost when the recorded channels
+    /// retire.
+    pub encoder_sched_hold_overflow: bool,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
@@ -2038,6 +2044,7 @@ impl LiveEngine {
             used_runlists: 0,
             encoder_sched_hold_channels: [u32::MAX; ENCODER_SCHED_HOLD_SLOTS],
             encoder_sched_hold_mask: 0,
+            encoder_sched_hold_overflow: false,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
@@ -7936,7 +7943,10 @@ impl LiveEngine {
 
     /// Record that an NVENC0 setup failure left `rl_bit` scheduling disabled
     /// because the context pointer may have been stored. The hold is released
-    /// by [`Self::release_encoder_sched_hold`] when the channel retires.
+    /// by [`Self::release_encoder_sched_hold`] when the channel retires. With
+    /// all slots full the channel is not recorded and the hold is retained
+    /// until verified engine teardown (`reset_encoder_sched_hold`), so it
+    /// cannot be dropped while the channel's context pointer is unresolved.
     fn record_encoder_sched_hold(&mut self, channel: u32, rl_bit: u32) {
         self.encoder_sched_hold_mask |= rl_bit;
         for slot in self.encoder_sched_hold_channels.iter_mut() {
@@ -7950,12 +7960,13 @@ impl LiveEngine {
                 return;
             }
         }
+        self.encoder_sched_hold_overflow = true;
     }
 
     /// Release a retired channel from the NVENC0 scheduler hold. When no
-    /// recorded channel remains, re-enable the held runlist bits through
-    /// [`Self::clear_sched_disable_mask`]; a failed clear stays pending for a
-    /// later retirement or `deactivate`.
+    /// recorded channel remains and no overflow hold is pending, re-enable
+    /// the held runlist bits through [`Self::clear_sched_disable_mask`]; a
+    /// failed clear stays pending for a later retirement or `deactivate`.
     fn release_encoder_sched_hold(&mut self, channel: u32) {
         for slot in self.encoder_sched_hold_channels.iter_mut() {
             if *slot == channel {
@@ -7963,6 +7974,7 @@ impl LiveEngine {
             }
         }
         if self.encoder_sched_hold_mask == 0
+            || self.encoder_sched_hold_overflow
             || self
                 .encoder_sched_hold_channels
                 .iter()
@@ -7977,6 +7989,7 @@ impl LiveEngine {
 
     fn reset_encoder_sched_hold(&mut self) {
         self.encoder_sched_hold_mask = 0;
+        self.encoder_sched_hold_overflow = false;
         for slot in self.encoder_sched_hold_channels.iter_mut() {
             *slot = u32::MAX;
         }
@@ -28617,6 +28630,40 @@ mod tests {
         );
         assert_eq!(eng.encoder_sched_hold_mask, 0);
         assert_eq!(mock.with(|m| m.sched_disabled), 0);
+    }
+
+    #[test]
+    fn failed_nvenc_setup_hold_overflow_survives_recorded_channel_retirements() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        mock.with(|m| m.sched_disabled = 1 << 2);
+        let rl_bit = 1 << 2;
+        for channel in 0..ENCODER_SCHED_HOLD_SLOTS as u32 {
+            eng.record_encoder_sched_hold(channel, rl_bit);
+        }
+        assert!(!eng.encoder_sched_hold_overflow);
+        // A duplicate channel keeps its slot and does not need the overflow hold.
+        eng.record_encoder_sched_hold(0, rl_bit);
+        assert!(!eng.encoder_sched_hold_overflow);
+        // The seventeenth distinct failed setup is not recorded; its hold stays
+        // until verified engine teardown.
+        let overflow_channel = ENCODER_SCHED_HOLD_SLOTS as u32;
+        eng.record_encoder_sched_hold(overflow_channel, rl_bit);
+        assert!(eng.encoder_sched_hold_overflow);
+        for channel in 0..ENCODER_SCHED_HOLD_SLOTS as u32 {
+            Engine::channel_retired(&mut eng, 74, channel);
+            assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+            assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+        }
+        Engine::channel_retired(&mut eng, 74, overflow_channel);
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+        eng.reset_encoder_sched_hold();
+        assert!(!eng.encoder_sched_hold_overflow);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        eng.clear_and_free();
     }
 
     /// [O] A healthy Tesla P40 (10de:1b38) reads `0xbad0_0100` from the interrupt

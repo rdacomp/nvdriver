@@ -4457,7 +4457,20 @@ impl Backend for KernelUvmBackend {
         let handle = channel as u32;
         let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle, Some(gpu_va_space)) } {
             Ok(id) => id,
-            Err(st) => return Ok(st),
+            Err(st) => {
+                // A GSP-RM channel has only a `classes` placeholder and no native
+                // `channels` entry; its GPU comes from the GSP mirror entry that
+                // `ga10x_retain_into` and `ga10x_bind` use. Native channels keep the
+                // VA-space identity check.
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(id) = crate::gsp_route::ga10x_channel_gpu(client, handle) {
+                    id
+                } else {
+                    return Ok(st);
+                }
+                #[cfg(nv_rs_edu_guest)]
+                return Ok(st);
+            }
         };
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
@@ -14782,12 +14795,53 @@ mod tests {
         let gpu_id = body
             .find("channel_gpu_id(client, handle, Some(gpu_va_space))")
             .expect("GPU identity check");
+        let gsp_gpu = body
+            .find("ga10x_channel_gpu(client, handle)")
+            .expect("GSP channel GPU fallback");
         let tree = body.find("find_tree_mut(gpu_va_space)").expect("tree lookup");
         let ready = body.find("tree.ensure_ready()").expect("readiness check");
         let ga10x = body.find("ga10x_bind(client, handle, resources)").expect("GA10x dispatch");
         assert!(
-            gpu_id < tree && tree < ready && ready < ga10x,
-            "GPU identity, tree lookup and readiness must precede both bind backends"
+            gpu_id < gsp_gpu && gsp_gpu < tree && tree < ready && ready < ga10x,
+            "GPU identity, GSP fallback, tree lookup and readiness must precede both bind backends"
         );
+        assert!(
+            body[gpu_id..gsp_gpu].contains("Err(st)"),
+            "the GSP fallback must run in the native channel_gpu_id error arm"
+        );
+    }
+
+    #[test]
+    fn bind_channel_resolves_a_gsp_channel_without_a_native_channels_entry() {
+        let _lock = rmapi_node::lock_test_engine_pool();
+        let _rm = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let gpu = 0xd41;
+        let client = 0xc1d0_0041;
+        let handle = 0x4444_0001;
+        let token = 0xfeed_1004u64;
+        let mut tree = SysmemPageTree::new();
+        tree.token = token;
+        tree.gpu_id = gpu;
+        tree.active = true;
+        page_trees.push(tree);
+        assert_eq!(
+            unsafe { rmapi_node::channel_gpu_id(client, handle, Some(token)) },
+            Err(status::INVALID_CHANNEL),
+            "a GSP channel has no native channel table entry"
+        );
+        let mut backend = KernelUvmBackend::default();
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                crate::gsp_route::with_test_channel_mirror(gpu, client, handle, || {
+                    backend.bind_channel(
+                        token,
+                        (u64::from(client) << 32) | u64::from(handle),
+                        &[],
+                    )
+                })
+            })
+        });
+        assert_eq!(result, Ok(status::OK));
     }
 }
