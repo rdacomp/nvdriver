@@ -255,6 +255,8 @@ class CpuUncachedPagesTest(unittest.TestCase):
 
 # Only an abandoned bounced map aliases the page: the sync count is 0, the alias count is not.
 ABANDONED_ALIAS = r"""
+/* Each test uses only some stubs; clang warns on unused static inline under -Wall -Werror. */
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
