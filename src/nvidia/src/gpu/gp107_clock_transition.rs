@@ -16,6 +16,16 @@ pub const CLOCK_CLIENT_REQUEST_BYTES: usize = 0x1c;
 pub const GPC2CLK: u32 = 0x1000;
 pub const XBAR2CLK: u32 = 0x4000;
 pub const SYS2CLK: u32 = 0x8000;
+
+/// Host clock-domain divider register the stock P8 transition lowers (the only
+/// non-FLL clock register its P8 state changes): `[O]` a stock 580.95.05 P8
+/// BAR0 read has `0x8710_0006` where the P8 baseline has `0x8710_0003`.
+pub const P8_HOST_DIVIDER_REGISTER: u32 = 0x0013_7270;
+pub const P8_HOST_DIVIDER_NOMINAL: u32 = 0x8710_0003;
+pub const P8_HOST_DIVIDER_PARKED: u32 = 0x8710_0006;
+/// The stock 580.95.05 P8 logic rail on the GTX 1080 Ti: `[O]` the PTHERM VID
+/// PWM reads period `0xa0`, duty `0x38` = 650.0 mV on the 300 mV + 6.25 mV map.
+pub const STOCK_P8_RAIL_UV: u32 = 650_000;
 const GPC_DOMAIN: u8 = 0;
 const XBAR_DOMAIN: u8 = 1;
 const MEMORY_DOMAIN: u8 = 2;
@@ -349,19 +359,70 @@ pub fn p8_min_operating_point(
     baseline: OperatingPoint,
     status: &[u8],
 ) -> Result<Option<OperatingPoint>, NvStatus> {
-    p8_min_point(rom, fll, baseline, status, true)
+    p8_min_point(rom, fll, baseline, status, ParkedVideo::P8Minimum, None)
+}
+
+/// The P8 minimum point with the non-FLL host clock divider halved, at the
+/// stock P8 rail. Stock's P8 state writes [`P8_HOST_DIVIDER_PARKED`] and a
+/// 650.0 mV rail; the PMU's own video clock client (`CLK 0x0d` fn `0x0c`) is
+/// not supported by the signed runtime, so the host divider step is the only
+/// reproducible way to lower the non-FLL domain before the rail. The V/F
+/// guard evaluates every parked domain at its post-step clock and the rail is
+/// the stock-measured 650 mV: `minimum_uv` is the binding V/F point and
+/// `target_uv` the stock value clamped to the boot rail.
+///
+/// Returns `Ok(None)` when no domain is below the baseline, and
+/// `NOT_SUPPORTED` when the stock rail is below the evaluated V/F maximum or
+/// above the boot rail (never lower the rail under the guard).
+pub fn p8_host_divider_operating_point(
+    rom: &[u8],
+    fll: &[u8],
+    baseline: OperatingPoint,
+    status: &[u8],
+) -> Result<Option<OperatingPoint>, NvStatus> {
+    p8_min_point(
+        rom,
+        fll,
+        baseline,
+        status,
+        ParkedVideo::HalfNominal,
+        Some(STOCK_P8_RAIL_UV),
+    )
 }
 
 /// The same P8 minimum point with the video domain kept at the P8 nominal
 /// clock: the fallback when the video clock client (`CLK 0x0d` fn `0x0c`) is
-/// not accepted and the park returns to the previous FLL-only point.
+/// not accepted and the park falls back to the FLL-only point. A parked
+/// domain whose V/F point is above the boot rail keeps the boot rail here (the
+/// fallback never lowers the rail), so the fallback exists whenever the FLLs
+/// can drop.
 pub fn p8_fallback_operating_point(
     rom: &[u8],
     fll: &[u8],
     baseline: OperatingPoint,
     status: &[u8],
 ) -> Result<Option<OperatingPoint>, NvStatus> {
-    p8_min_point(rom, fll, baseline, status, false)
+    p8_min_point(rom, fll, baseline, status, ParkedVideo::Nominal, None)
+}
+
+/// The video domain clock of the parked point, as the V/F guard evaluates it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParkedVideo {
+    /// The video domain stays at its P8 nominal clock.
+    Nominal,
+    /// The park lowers it with CLK `0x0d` fn `0x0c` to the P8 minimum.
+    P8Minimum,
+    /// The park halves the non-FLL host divider, so the video domain runs at
+    /// half its P8 nominal clock.
+    HalfNominal,
+}
+
+fn parked_video_mhz(bounds: &ClockBounds, video: ParkedVideo) -> u16 {
+    match video {
+        ParkedVideo::Nominal => bounds.nominal_mhz,
+        ParkedVideo::P8Minimum => bounds.min_mhz,
+        ParkedVideo::HalfNominal => bounds.nominal_mhz / 2,
+    }
 }
 
 fn p8_min_point(
@@ -369,7 +430,8 @@ fn p8_min_point(
     fll: &[u8],
     baseline: OperatingPoint,
     status: &[u8],
-    video_lowered: bool,
+    video: ParkedVideo,
+    stock_rail_uv: Option<u32>,
 ) -> Result<Option<OperatingPoint>, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
     let p8 = pstates
@@ -378,7 +440,15 @@ fn p8_min_point(
     let Some(clocks) = p8_min_clocks(&p8, fll, baseline.clocks)? else {
         return Ok(None);
     };
-    let rail = p8_min_rail(rom, status, &p8, clocks, baseline.rail, video_lowered)?;
+    let rail = p8_min_rail(
+        rom,
+        status,
+        &p8,
+        clocks,
+        baseline.rail,
+        video,
+        stock_rail_uv,
+    )?;
     Ok(Some(OperatingPoint { clocks, rail }))
 }
 
@@ -392,7 +462,8 @@ fn p8_min_rail(
     p8: &Pstate,
     clocks: FllClocks,
     baseline: LogicRail,
-    video_lowered: bool,
+    video: ParkedVideo,
+    stock_rail_uv: Option<u32>,
 ) -> Result<LogicRail, NvStatus> {
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
@@ -409,8 +480,8 @@ fn p8_min_rail(
                 .clocks
                 .get(usize::from(domain.index))
                 .ok_or(NvStatus::NOT_SUPPORTED)?;
-            if video_lowered && domain.index == VIDEO_DOMAIN {
-                bounds.min_mhz
+            if domain.index == VIDEO_DOMAIN {
+                parked_video_mhz(bounds, video)
             } else {
                 bounds.nominal_mhz
             }
@@ -428,11 +499,29 @@ fn p8_min_rail(
     if gpc_uv == 0 || minimum_uv == 0 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    if minimum_uv > baseline.target_uv {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
+    let (target_uv, minimum_uv) = match stock_rail_uv {
+        Some(rail) => {
+            if rail < minimum_uv || rail > baseline.target_uv {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            (rail, minimum_uv)
+        }
+        None if video == ParkedVideo::Nominal => {
+            // The FLL-only fallback does not lower the rail: when a parked
+            // domain's V/F point is above the boot rail the step keeps the boot
+            // rail (the clocks drop under it, which is safe) instead of refusing.
+            let floor = minimum_uv.min(baseline.target_uv);
+            (gpc_uv.max(minimum_uv).min(baseline.target_uv), floor)
+        }
+        None => {
+            if minimum_uv > baseline.target_uv {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            (gpc_uv.max(minimum_uv).min(baseline.target_uv), minimum_uv)
+        }
+    };
     Ok(LogicRail {
-        target_uv: gpc_uv.max(minimum_uv).min(baseline.target_uv),
+        target_uv,
         minimum_uv,
     })
 }
@@ -1260,9 +1349,18 @@ mod tests {
             p8_min_operating_point(&rom, &fll, baseline, &high),
             Err(NvStatus::NOT_SUPPORTED)
         );
+        // The FLL-only fallback does not lower the rail, so it keeps the boot
+        // rail instead of refusing when a parked domain's point is above it.
+        let clamped = p8_fallback_operating_point(&rom, &fll, baseline, &high)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clamped.clocks, point.clocks);
         assert_eq!(
-            p8_fallback_operating_point(&rom, &fll, baseline, &high),
-            Err(NvStatus::NOT_SUPPORTED)
+            clamped.rail,
+            LogicRail {
+                target_uv: 693_750,
+                minimum_uv: 693_750,
+            }
         );
         // Missing VF status is refused (no blind rail lowering).
         let empty = std::vec![0u8; 0x110 + 2048 * 0xa0];
@@ -1278,6 +1376,74 @@ mod tests {
         assert_eq!(
             p8_min_operating_point(&rom, &fll, deep_baseline, &status),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn p8_host_divider_point_halves_the_video_clock_and_uses_the_stock_rail() {
+        let rom = p8_rail_rom();
+        let fll = p8_rail_fll();
+        let baseline = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 1_215_000,
+                xbar_khz: 1_215_000,
+                sys_khz: 1_215_000,
+            },
+            rail: LogicRail {
+                target_uv: 693_750,
+                minimum_uv: 693_750,
+            },
+        };
+        let status = p8_rail_status(600_000);
+        let point = p8_host_divider_operating_point(&rom, &fll, baseline, &status)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            point.clocks,
+            FllClocks {
+                gpc_khz: 278_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            }
+        );
+        // The video domain runs at half its 1080 MHz P8 nominal (540 MHz, the
+        // 610 mV V/F point): that is the binding floor, and the stock 650 mV
+        // rail sits above it and below the 693.75 mV boot rail.
+        assert_eq!(
+            point.rail,
+            LogicRail {
+                target_uv: STOCK_P8_RAIL_UV,
+                minimum_uv: 610_000,
+            }
+        );
+        // The host divider values are the ones the stock P8 BAR0 state has.
+        assert_ne!(P8_HOST_DIVIDER_NOMINAL, P8_HOST_DIVIDER_PARKED);
+        assert_eq!(P8_HOST_DIVIDER_REGISTER, 0x0013_7270);
+        assert_eq!(STOCK_P8_RAIL_UV, 650_000);
+        // A half-nominal video V/F point above the stock rail refuses the point
+        // instead of lowering the rail under the guard.
+        let high = p8_rail_status(645_000);
+        assert_eq!(
+            p8_host_divider_operating_point(&rom, &fll, baseline, &high),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        // A boot rail below the stock P8 rail refuses it likewise.
+        let low_baseline = OperatingPoint {
+            rail: LogicRail {
+                target_uv: 640_000,
+                minimum_uv: 640_000,
+            },
+            ..baseline
+        };
+        assert_eq!(
+            p8_host_divider_operating_point(&rom, &fll, low_baseline, &status),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        // Missing V/F status is refused (no blind rail lowering).
+        let empty = std::vec![0u8; 0x110 + 2048 * 0xa0];
+        assert_eq!(
+            p8_host_divider_operating_point(&rom, &fll, baseline, &empty),
+            Err(NvStatus::INVALID_ARGUMENT)
         );
     }
 }

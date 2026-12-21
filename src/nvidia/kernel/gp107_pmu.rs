@@ -149,7 +149,6 @@ unsafe extern "C" {
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_gp10x_boost3() -> u32;
     fn nv_rs_gp10x_boost3_assume_mw() -> u32;
-    fn nv_rs_gp10x_boost3_sm_offset_mhz() -> u32;
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
     fn nv_rs_gp10x_boost3_consume_inject_fault(observed: u32) -> bool;
     fn nv_rs_gp10x_boost3_sm_offset_invalid_log(
@@ -387,7 +386,15 @@ struct ClockHardware {
     video_client: Option<gp107_clock_transition::ParkedVideoClient>,
     /// The park's video client clock is currently applied.
     video_lowered: bool,
-    /// Core FLL is at `deep_idle_point`; `baseline` still holds the boot point.
+    /// The stock P8 host-divider point: the FLL-only fallback clocks with the
+    /// non-FLL divider halved and the stock 650 mV rail. `None` when the board
+    /// disables the step or its stock rail fails the V/F guard.
+    deep_idle_divider: Option<OperatingPoint>,
+    /// The non-FLL host clock divider is at its parked (halved) value.
+    host_divider_parked: bool,
+    /// Core FLL is at a verified deep idle point (`deep_idle_point`,
+    /// `deep_idle_fallback` or `deep_idle_divider`); `baseline` still holds the
+    /// boot point.
     deep_idle: bool,
     /// Boosted point to resume when waking from the idle P8 park.
     park_resume: Option<OperatingPoint>,
@@ -2460,6 +2467,22 @@ impl Session {
         } else {
             None
         };
+        let deep_idle_divider = if board.is_gp102() {
+            match gp107_clock_transition::p8_host_divider_operating_point(
+                tables.rom,
+                tables.fll,
+                baseline,
+                status.bytes(),
+            ) {
+                Ok(point) => point,
+                Err(status) => {
+                    io.note(0x4c47_02e8, status.0);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
         let (boost3, first_sample) = if board.gp102 {
             self.try_init_boost3(io, tables, status, point)?.unzip()
@@ -2478,6 +2501,7 @@ impl Session {
             boost3,
             deep_idle_point,
             deep_idle_fallback,
+            deep_idle_divider,
             video_client,
         );
         if clock.is_err() {
@@ -2883,6 +2907,7 @@ impl RuntimeClock {
         boost3: Option<Boost3Box>,
         deep_idle_point: Option<OperatingPoint>,
         deep_idle_fallback: Option<OperatingPoint>,
+        deep_idle_divider: Option<OperatingPoint>,
         video_client: Option<gp107_clock_transition::ParkedVideoClient>,
     ) -> Result<Self, NvStatus> {
         let allocation =
@@ -2948,6 +2973,8 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).deep_idle_fallback).write(deep_idle_fallback);
             core::ptr::addr_of_mut!((*hardware).video_client).write(video_client);
             core::ptr::addr_of_mut!((*hardware).video_lowered).write(false);
+            core::ptr::addr_of_mut!((*hardware).deep_idle_divider).write(deep_idle_divider);
+            core::ptr::addr_of_mut!((*hardware).host_divider_parked).write(false);
             core::ptr::addr_of_mut!((*hardware).deep_idle).write(false);
             core::ptr::addr_of_mut!((*hardware).park_resume).write(None);
             core::ptr::addr_of_mut!((*hardware).deep_idle_notes_logged).write(false);
@@ -3194,24 +3221,36 @@ impl ClockHardware {
     /// minimum with CLK `0x0d` fn `0x0c` (`_nv020897rm`); the guard then evaluates
     /// the video V/F point at that parked clock. If the video request or the lower
     /// rail is refused, the video clock is restored and the FLL-only fallback point
-    /// (video at the P8 nominal) is entered, which is the previous 693.75 mV park.
+    /// (video at the P8 nominal) is entered.
     ///
-    /// The target rail is the maximum evaluated V/F point voltage of the parked
-    /// domains (GPC at the P8-min clock, MCLK at 405 MHz, video at 405 MHz or 1080
-    /// MHz), never the GPC-only 450 mV floor (requesting that at 278/1088/1088 MHz
-    /// hung the GP102 with a PCIe completion timeout and PMU error 0x40 on
-    /// 2026-12-20) and never above the boot baseline rail.
+    /// The FLL-only target rail is the maximum evaluated V/F point voltage of the
+    /// parked domains (GPC at the P8-min clock, MCLK at 405 MHz, video at 405 MHz or
+    /// 1080 MHz), never the GPC-only 450 mV floor (requesting that at 278/1088/1088
+    /// MHz hung the GP102 with a PCIe completion timeout and PMU error 0x40 on
+    /// 2026-12-20) and never above the boot baseline rail. The stock P8
+    /// host-divider step then applies the stock-measured 650 mV rail when that rail
+    /// is between the evaluated V/F floor and the boot rail.
     #[inline(never)]
     fn enter_deep_idle(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<Option<OperatingPoint>, NvStatus> {
-        let Some(target) = self.deep_idle_point else {
-            return Ok(None);
+        // The FLL-only fallback and the host-divider point share the P8-minimum
+        // clocks; when the video-client guard refuses its point the park still
+        // runs with the fallback (or the divider clocks at the boot rail).
+        let target = match self
+            .deep_idle_point
+            .or(self.deep_idle_fallback)
+            .or(self.deep_idle_divider.map(|divider| OperatingPoint {
+                clocks: divider.clocks,
+                rail: self.baseline.rail,
+            })) {
+            Some(point) => point,
+            None => return Ok(None),
         };
         if self.deep_idle {
-            return Ok(Some(target));
+            return Ok(Some(self.current));
         }
         if self.raised || self.has_pending_rollback() || self.mclk_p0_active {
             return Err(INVALID_STATE);
@@ -3229,8 +3268,13 @@ impl ClockHardware {
         let gp102 = self.gp102;
         let fll = self.fll.bytes();
         let rail_changed = target.rail != baseline.rail;
-        let video = self.video_client;
-        let fallback_point = self.deep_idle_fallback;
+        let video = if self.deep_idle_point.is_some() { self.video_client } else { None };
+        let fallback_point = self.deep_idle_fallback.or_else(|| {
+            self.deep_idle_divider.map(|divider| OperatingPoint {
+                clocks: divider.clocks,
+                rail: self.baseline.rail,
+            })
+        });
         let mut video_moved = false;
         let step = (|| {
             if let Some(client) = video {
@@ -3256,9 +3300,14 @@ impl ClockHardware {
         match step {
             Ok(()) => {
                 self.video_lowered = video.is_some();
-                self.current = target;
+                let active = if self.video_client.is_none() {
+                    self.try_park_host_divider(io, transport).unwrap_or(target)
+                } else {
+                    target
+                };
+                self.current = active;
                 self.deep_idle = true;
-                Ok(Some(target))
+                Ok(Some(active))
             }
             Err(status) => {
                 if video_moved {
@@ -3302,9 +3351,10 @@ impl ClockHardware {
                             self.video_client = None;
                         }
                         self.video_lowered = video_moved;
-                        self.current = fallback;
+                        let active = self.try_park_host_divider(io, transport).unwrap_or(fallback);
+                        self.current = active;
                         self.deep_idle = true;
-                        return Ok(Some(fallback));
+                        return Ok(Some(active));
                     }
                 }
                 // The descending request may have applied clocks and/or the lower rail
@@ -3329,6 +3379,103 @@ impl ClockHardware {
                     self.voltage_changed = true;
                 }
                 Err(status)
+            }
+        }
+    }
+
+    /// Applies the stock P8 non-FLL host-divider step and rail once the FLL-only
+    /// point is verified. Stock's P8 state has `0x8710_0006` in
+    /// [`gp107_clock_transition::P8_HOST_DIVIDER_REGISTER`] (the nominal value is
+    /// `0x8710_0003`) and a 650.0 mV rail; the signed runtime's own video clock
+    /// client is not supported, so this pair is the reproducible P8 lowering.
+    /// Both writes are readback-verified. Any failure raises the rail back to the
+    /// boot value first (voltage before frequency), then restores the nominal
+    /// divider, so the caller stays on the verified FLL-only point.
+    #[inline(never)]
+    fn park_host_divider(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        vid: &gp107_voltage::ThermalVid,
+        baseline: LogicRail,
+        point: OperatingPoint,
+        packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        use gp107_clock_transition::{
+            P8_HOST_DIVIDER_NOMINAL, P8_HOST_DIVIDER_PARKED, P8_HOST_DIVIDER_REGISTER,
+        };
+        if io.register(P8_HOST_DIVIDER_REGISTER)? != P8_HOST_DIVIDER_NOMINAL {
+            return Err(INVALID_STATE);
+        }
+        io.write_register(P8_HOST_DIVIDER_REGISTER, P8_HOST_DIVIDER_PARKED)?;
+        if io.register(P8_HOST_DIVIDER_REGISTER)? != P8_HOST_DIVIDER_PARKED {
+            let _ = io.write_register(P8_HOST_DIVIDER_REGISTER, P8_HOST_DIVIDER_NOMINAL);
+            return Err(INVALID_STATE);
+        }
+        io.note(0x4c47_02e6, P8_HOST_DIVIDER_PARKED);
+        let mut rail_moved = false;
+        let applied = BoardGroups::set_logic_voltage(
+            io,
+            transport,
+            point.rail,
+            packet,
+            &mut rail_moved,
+            true,
+        )
+        .and_then(|()| {
+            BoardGroups::verify_voltage(
+                io,
+                transport,
+                vid,
+                vid.expected_duty(point.rail.target_uv)?,
+                point.rail.target_uv,
+            )
+        });
+        if let Err(status) = applied {
+            let mut moved = rail_moved;
+            let _ =
+                BoardGroups::set_logic_voltage(io, transport, baseline, packet, &mut moved, true);
+            let _ = BoardGroups::verify_voltage(
+                io,
+                transport,
+                vid,
+                vid.expected_duty(baseline.target_uv)?,
+                baseline.target_uv,
+            );
+            let _ = io.write_register(P8_HOST_DIVIDER_REGISTER, P8_HOST_DIVIDER_NOMINAL);
+            return Err(status);
+        }
+        io.note(0x4c47_02e7, point.rail.target_uv);
+        Ok(())
+    }
+
+    /// Runs the stock P8 divider/rail step when the board's V/F guard accepted it
+    /// and the PMU video clock client is not in use. Returns the active point on
+    /// success; on failure the FLL-only point stays active (the helper rolled its
+    /// own writes back) and the status is noted once.
+    #[inline(never)]
+    fn try_park_host_divider(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Option<OperatingPoint> {
+        let point = self.deep_idle_divider?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().ok()?;
+        match Self::park_host_divider(
+            io,
+            transport,
+            &self.vid,
+            self.baseline.rail,
+            point,
+            packet,
+        ) {
+            Ok(()) => {
+                self.host_divider_parked = true;
+                Some(point)
+            }
+            Err(status) => {
+                io.note(0x4c47_02e8, status.0);
+                None
             }
         }
     }
@@ -3466,10 +3613,11 @@ impl ClockHardware {
     }
 
     /// Advises the idle park once per runtime tick (request=None). It samples GPU
-    /// activity and parks at the verified P8 baseline after `idle_pstate_delay_s` of
-    /// quiet samples, with or without a held CUDA boost owner (stock idles a GPU with
-    /// no open CUDA context at the same P8 clocks); the saved boosted point is kept
-    /// only when the park was entered from a raised state.
+    /// activity and parks at the verified P8 baseline and then at the VBIOS P8
+    /// minimum clocks after `idle_pstate_delay_s` of quiet samples, with or without
+    /// a held CUDA boost owner (stock idles a GPU with no open CUDA context at the
+    /// same P8 clocks); the saved boosted point is kept only when the park was
+    /// entered from a raised state.
     #[inline(never)]
     fn service_idle_park(
         &mut self,
@@ -3611,6 +3759,18 @@ impl ClockHardware {
             )?;
             io.note(0x4c47_01a7, raised);
             io.note(0x4c47_01aa, 1);
+            if self.host_divider_parked {
+                // The rail is above the park's value: the faster non-FLL clock
+                // can come back before the FLLs rise.
+                let register = gp107_clock_transition::P8_HOST_DIVIDER_REGISTER;
+                let nominal = gp107_clock_transition::P8_HOST_DIVIDER_NOMINAL;
+                io.write_register(register, nominal)?;
+                if io.register(register)? != nominal {
+                    return Err(INVALID_STATE);
+                }
+                self.host_divider_parked = false;
+                io.note(0x4c47_02e9, nominal);
+            }
             if video_lowered {
                 if let Some(client) = video_client {
                     Self::set_video_client(io, transport, client, true, 0)?;
@@ -3860,6 +4020,26 @@ impl ClockHardware {
                 } else {
                     self.video_lowered = false;
                 }
+            }
+            if self.host_divider_parked {
+                // The baseline rail and clocks are back: restore the nominal
+                // non-FLL divider after them (voltage before frequency).
+                let register = gp107_clock_transition::P8_HOST_DIVIDER_REGISTER;
+                let nominal = gp107_clock_transition::P8_HOST_DIVIDER_NOMINAL;
+                if let Err(status) =
+                    io_ref.write_register(register, nominal).and_then(|()| {
+                        if io_ref.register(register)? == nominal {
+                            Ok(())
+                        } else {
+                            Err(INVALID_STATE)
+                        }
+                    })
+                {
+                    io_ref.note(0x4c47_02e8, status.0);
+                    return Err(status);
+                }
+                self.host_divider_parked = false;
+                io_ref.note(0x4c47_02e9, nominal);
             }
             self.current = self.baseline;
             self.deep_idle = false;
@@ -5293,7 +5473,7 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
         if demand.highest_target.is_some() {
             if self.hardware.idle_park.is_parked() {
                 // The owner still holds boost demand but the GPU is idle-parked at the
-                // P8 baseline; activity sampling wakes it (see `service_idle_park`).
+                // P8 park; activity sampling wakes it (see `service_idle_park`).
                 return Ok(());
             }
             self.hardware.raise(self.io, self.transport)
