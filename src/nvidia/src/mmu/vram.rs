@@ -587,16 +587,17 @@ pub const TESLA_P40_PCI_DEVICE: u16 = 0x1b38;
 /// Boards whose physical framebuffer differs from the synthetic 16 GiB fallback and therefore must
 /// never be admitted on that fallback: GP100 (cold CSTATUS), Tesla M60 (8 GiB: the fallback would
 /// publish 2x the physical DRAM, so the allocator would hand out addresses with nothing behind them)
-/// and Tesla P40 (24 GiB: the fallback would silently drop a third of the board).
+/// and every GP102 board (10/11 GiB GTX 1080 Ti/TITAN X, 12 GiB TITAN Xp, 16 GiB GTX 1080 Ti,
+/// 24 GiB Tesla P40: the fallback would publish memory that is not there or silently drop part of
+/// the board).
 pub const fn legacy_requires_physical_probe(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
 ) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
     chip.is_kepler()
-        || matches!(chip, ChipId::Gp100)
+        || matches!(chip, ChipId::Gp100 | ChipId::Gp102)
         || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
-        || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
 }
 
 /// Admit a measured legacy capacity before applying an administrative limit.
@@ -604,7 +605,7 @@ pub const fn legacy_requires_physical_probe(
 /// A cold GP100 (CSTATUS not yet established by DEVINIT) must never have the
 /// synthetic 16 GiB fallback published as its framebuffer size, so GP100 is
 /// admitted only with a physical probe of at least 256 MiB. The same gate applies
-/// to the Tesla M60 and Tesla P40 ([`legacy_requires_physical_probe`]). The configured
+/// to the Tesla M60 and every GP102 board ([`legacy_requires_physical_probe`]). The configured
 /// `vram_limit_mb`/`vram_limit_map` clamp is applied after admission, so a
 /// probed 16 GiB board with a small administrative limit stays admitted and
 /// is clamped, never rejected. Other chips keep the historical fallback.
@@ -638,7 +639,7 @@ fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
         legacy_runtime_capacity(Gp100, 0x15f8, true, 16 << 30, 128),
         Some(128 << 20)
     );
-    for chip in [Gm200, Gp102, Gp106] {
+    for chip in [Gm200, Gp106] {
         assert_eq!(
             legacy_runtime_capacity(chip, 0, false, 0, 0),
             Some(16 << 30)
@@ -691,18 +692,45 @@ fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback(
         legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 4096),
         Some(4096 << 20)
     );
-    // Same chips with other device IDs (GTX 970/980, TITAN X Pascal / 1080 Ti) keep the historical fallback.
+    // The same chip with another device ID (GTX 970/980) keeps the historical fallback.
     assert_eq!(
         legacy_runtime_capacity(Gm204, 0x13c2, false, 0, 0),
-        Some(16 << 30)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, 0x1b06, false, 0, 0),
         Some(16 << 30)
     );
     // The device match is tied to the chip: a mismatched pair is not gated.
     assert!(!legacy_requires_physical_probe(Gp104, m60));
     assert!(!legacy_requires_physical_probe(Gm200, p40));
+}
+
+#[test]
+fn legacy_runtime_never_publishes_16_gib_on_any_gp102_board() {
+    use crate::gpu::legacy_hal::chip::ChipId::Gp102;
+    for dev in [0x1b06u16, 0x1b00, 0x1b02] {
+        assert!(legacy_requires_physical_probe(Gp102, dev), "{dev:#x}");
+        assert_eq!(
+            legacy_runtime_capacity(Gp102, dev, false, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(Gp102, dev, true, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(Gp102, dev, true, 128 << 20, 0),
+            None,
+            "{dev:#x}"
+        );
+    }
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, 0x1b06, true, 11264 << 20, 0),
+        Some(11264 << 20)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, 0x1b06, true, 11264 << 20, 4096),
+        Some(4096 << 20)
+    );
 }
 
 /// Select the raw framebuffer size published to the RM node and UVM.

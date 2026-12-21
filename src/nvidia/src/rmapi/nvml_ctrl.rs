@@ -537,7 +537,8 @@ const VBIOS_GPC_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=3_500_000;
 const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_000;
 
 /// Reads per-board power policy limits from PROM VBIOS Power Policy Table v3.0
-/// (`BIT 'P' +0x2c`, entry `type = 0x21` Total GPU, `ch = 0`).
+/// (`BIT 'P' +0x2c`, entry `tgpPolicyIdx` at header `+0x0a`, `type = 0x21`
+/// Total GPU, `ch = 0`).
 ///
 /// `default_mw` is the VBIOS rated power (capped at `MAX_RATED_POWER_MW`); `max_mw` is the
 /// table's own max (300 W on the 1080 Ti), so `nvidia-smi -pl` may raise the limit up to the
@@ -590,24 +591,32 @@ pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<
     if entries_end > PROM_BYTES {
         return None;
     }
-    let mut idx = 0u32;
-    while idx < cnt {
-        let e = pptr + hsz + idx * esz;
-        idx += 1;
-        if prom_u8(&mut rd32, e) == POWER_POLICY_TYPE_TOTAL_GPU && prom_u8(&mut rd32, e + 1) == 0 {
-            let min_mw = prom_u32(&mut rd32, e + 2);
-            let rated_mw = prom_u32(&mut rd32, e + 6);
-            let max_mw = prom_u32(&mut rd32, e + 10);
-            let (min_mw, default_mw, max_mw) =
-                crate::gpu::gp10x_boost3::power_envelope_mw(min_mw, rated_mw, max_mw)?;
-            return Some(PwrLimits {
-                min_mw,
-                default_mw,
-                max_mw,
-            });
-        }
+    let tgp_idx = u32::from(prom_u8(&mut rd32, pptr + 0x0a));
+    let idx = if tgp_idx < cnt {
+        tgp_idx
+    } else if cnt == 1 {
+        // Older single-entry tables leave the TGP policy index zero/unused.
+        0
+    } else {
+        return None;
+    };
+    let e = pptr.checked_add(hsz)?.checked_add(idx.checked_mul(esz)?)?;
+    if e.checked_add(14)? > PROM_BYTES
+        || prom_u8(&mut rd32, e) != POWER_POLICY_TYPE_TOTAL_GPU
+        || prom_u8(&mut rd32, e + 1) != 0
+    {
+        return None;
     }
-    None
+    let min_mw = prom_u32(&mut rd32, e + 2);
+    let rated_mw = prom_u32(&mut rd32, e + 6);
+    let max_mw = prom_u32(&mut rd32, e + 10);
+    let (min_mw, default_mw, max_mw) =
+        crate::gpu::gp10x_boost3::power_envelope_mw(min_mw, rated_mw, max_mw)?;
+    Some(PwrLimits {
+        min_mw,
+        default_mw,
+        max_mw,
+    })
 }
 
 /// BIT `'C'` / `'P'` table pointers shared by the clock decoders.
@@ -7292,6 +7301,67 @@ mod tests {
         assert_eq!(read_rom(&build_rom(125_000, 250_000, 400_001, 0x30)), None);
         assert_eq!(read_rom(&build_rom(125_000, 250_000, 300_000, 0x20)), None);
         assert_eq!(read_prom_vbios_power_limits(|_| 0xffff_ffff), None);
+    }
+
+    #[test]
+    fn read_prom_vbios_power_limits_selects_the_header_tgp_policy_index() {
+        let build_rom = |rows: &[(u32, u32, u32)], header_idx: u8| -> [u8; 0x3000] {
+            let mut rom = [0u8; 0x3000];
+            rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[0x108] = 12;
+            rom[0x109] = 6;
+            rom[0x10a] = 1;
+            let cksum = rom[0x100..0x10b]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[0x10b] = 0u8.wrapping_sub(cksum);
+            rom[0x10c] = 0x50;
+            rom[0x10d] = 2;
+            rom[0x10e..0x110].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x110..0x112].copy_from_slice(&0x0220u16.to_le_bytes());
+            rom[0x220 + 0x2c..0x220 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+            let pp = 0x1200usize;
+            rom[pp..pp + 4].copy_from_slice(&[0x30, 38, 46, rows.len() as u8]);
+            rom[pp + 0x0a] = header_idx;
+            for (index, &(min_mw, rated_mw, max_mw)) in rows.iter().enumerate() {
+                let e = pp + 38 + index * 46;
+                rom[e] = 0x21;
+                rom[e + 1] = 0;
+                rom[e + 2..e + 6].copy_from_slice(&min_mw.to_le_bytes());
+                rom[e + 6..e + 10].copy_from_slice(&rated_mw.to_le_bytes());
+                rom[e + 10..e + 14].copy_from_slice(&max_mw.to_le_bytes());
+            }
+            rom
+        };
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_power_limits(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+        let rows = [(125_000, 200_000, 220_000), (150_000, 275_000, 300_000)];
+        assert_eq!(
+            read_rom(&build_rom(&rows, 1)),
+            Some(PwrLimits {
+                min_mw: 150_000,
+                default_mw: 250_000,
+                max_mw: 300_000,
+            })
+        );
+        assert_eq!(read_rom(&build_rom(&rows, 2)), None);
+        // A single-entry table still parses with an unused/zero header index.
+        assert_eq!(
+            read_rom(&build_rom(&rows[..1], 0)),
+            Some(PwrLimits {
+                min_mw: 125_000,
+                default_mw: 200_000,
+                max_mw: 220_000,
+            })
+        );
     }
 
     #[test]

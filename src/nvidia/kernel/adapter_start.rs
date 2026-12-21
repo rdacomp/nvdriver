@@ -3058,6 +3058,22 @@ fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, u32::from(!retained)) };
 }
 
+/// Restores a retained GDDR5X timing baseline after a signed-startup failure
+/// before firmware took ownership. A failed restore leaves the baseline
+/// retained for the next open.
+fn restore_signed_gddr5x_timings(lease: &GpuLease, chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) {
+    if !chip.is_pascal() {
+        return;
+    }
+    let pci = lease.pci_token();
+    if load_retained_gddr5x_baseline(pci).is_none() {
+        return;
+    }
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        let _ = restore_retained_gddr5x_baseline(pci, &mut guard);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn try_gp107_runtime_pmu(
@@ -3086,7 +3102,10 @@ fn try_gp107_runtime_pmu(
             return Ok(false);
         }
     };
-    note_gp107_firmware(pci, &firmware)?;
+    if let Err(error) = note_gp107_firmware(pci, &firmware) {
+        restore_signed_gddr5x_timings(lease, profile.id);
+        return Err(error);
+    }
     let result = firmware.run_runtime_inner(
         lease,
         shadow,
@@ -3203,12 +3222,24 @@ fn try_gp107_signed_runtime(
             apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
         }
     }
-    unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
-    let protected = shadow.checked_add(0x40000).ok_or(-19)?;
+    if let Err(error) = unsafe { gp107_firmware::scrub_protected_video(lease, profile.id) } {
+        restore_signed_gddr5x_timings(lease, profile.id);
+        return Err(error);
+    }
+    let protected = match shadow.checked_add(0x40000) {
+        Some(protected) => protected,
+        None => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Err(-19);
+        }
+    };
     let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
         Ok(graphics) => graphics,
         Err(-2) => return Ok(false),
-        Err(error) => return Err(error),
+        Err(error) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Err(error);
+        }
     };
     // A session that cold-POSTed the board itself stays at boot clocks: PMU clock control
     // after our own cold POST has not been run on any card (it is only verified on
@@ -3227,9 +3258,15 @@ fn try_gp107_signed_runtime(
     let firmware = match unsafe { gp107_firmware::prepare(profile.id, pci, shadow, protected, debug) } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
-        Err(error) => return Err(error),
+        Err(error) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Err(error);
+        }
     };
-    note_gp107_firmware(pci, &firmware)?;
+    if let Err(error) = note_gp107_firmware(pci, &firmware) {
+        restore_signed_gddr5x_timings(lease, profile.id);
+        return Err(error);
+    }
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
         serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, golden, None)
     });
@@ -4703,6 +4740,35 @@ mod pm_verify_tests {
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn signed_startup_failure_restores_the_gddr5x_baseline_before_firmware() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn try_gp107_signed_runtime(")
+            .expect("signed runtime entry");
+        let body = &source[start..];
+        let end = body
+            .find("\nfn boot_maxwell_pascal_pre_gsp_inner(")
+            .expect("next function");
+        let body = &body[..end];
+        assert_eq!(
+            body.matches("restore_signed_gddr5x_timings(lease, profile.id)")
+                .count(),
+            5,
+            "every pre-firmware signed-startup error path must restore the timing baseline"
+        );
+        let last_restore = body
+            .rfind("restore_signed_gddr5x_timings(lease, profile.id)")
+            .expect("restore call");
+        let run = body
+            .find("firmware.run_runtime(")
+            .expect("firmware ownership");
+        assert!(
+            last_restore < run,
+            "restoration stays disabled once firmware owns the runtime"
+        );
     }
 }
 

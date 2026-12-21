@@ -25,12 +25,21 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 from _binary_path import resolve_580_binary
 
+def require(condition, message="check failed"):
+    """An explicit check: unlike `assert`, it still runs under `python -O`."""
+    if not condition:
+        raise SystemExit(message)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TABLES = ROOT / "src/nvidia/src/gpu/clock_gating_gp102_tables.rs"
 
-assert hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST
+require(
+    hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST,
+    f"{ORIGINAL} sha256 differs from the pinned 580.178.04 object digest",
+)
 
 with ORIGINAL.open("rb") as stream:
     elf = ELFFile(stream)
@@ -61,15 +70,27 @@ def relocation_in(name, offset):
 def table_offsets():
     # _nv030421rm: mov ecx, offset dat_ec3c80; mov edx, 0x12; jmp _nv030556rm
     section, kind, blcg_at = relocation_in("_nv030421rm", 0xf)
-    assert section == data_section and kind == 11 and blcg_at == 0x45400
+    require(
+        section == data_section and kind == 11 and blcg_at == 0x45400,
+        "_nv030421rm BLCG descriptor relocation moved",
+    )
     # _nv030726rm: same shape for SLCG.
     section, kind, slcg_at = relocation_in("_nv030726rm", 0xf)
-    assert section == data_section and kind == 11 and slcg_at == 0x46000
+    require(
+        section == data_section and kind == 11 and slcg_at == 0x46000,
+        "_nv030726rm SLCG descriptor relocation moved",
+    )
     # _nv030518rm: mov edx, offset engine_list; mov eax, offset engine_list+4
     section, kind, engines_at = relocation_in("_nv030518rm", 0x13)
-    assert section == rodata_section and kind == 11 and engines_at == 0x4ce0e60
+    require(
+        section == rodata_section and kind == 11 and engines_at == 0x4ce0e60,
+        "_nv030518rm engine descriptor relocation moved",
+    )
     section, kind, engines_at4 = relocation_in("_nv030518rm", 0x33)
-    assert section == rodata_section and kind == 11 and engines_at4 == engines_at + 4
+    require(
+        section == rodata_section and kind == 11 and engines_at4 == engines_at + 4,
+        "_nv030518rm engine descriptor pair is not contiguous",
+    )
     return blcg_at, slcg_at, engines_at
 
 
@@ -79,7 +100,7 @@ engine_bytes = rodata[ENGINES_AT:ENGINES_AT + 8 * ENGINES_COUNT]
 # _nv030556rm and _nv030732rm compare the table identifier with the first word
 # and take the pointer from offset 8, length from 16, and stop after the count.
 for name, count in (("_nv030556rm", BLCG_COUNT), ("_nv030732rm", SLCG_COUNT)):
-    assert by_name[name]["st_size"] > 0
+    require(by_name[name]["st_size"] > 0, f"{name} has no size")
 
 
 def descriptors(at, count, width):
@@ -89,8 +110,14 @@ def descriptors(at, count, width):
         offset = at + 24 * index
         ident, pad, pointer, length, tail = struct.unpack_from("<IIQII", data, offset)
         kind, symbol, addend = data_relocations[offset + 8]
-        assert (kind, pad, pointer, tail) == (1, 0, 0, 0), hex(offset)
-        assert symbols[symbol]["st_shndx"] == data_section and symbols[symbol]["st_value"] == 0
+        require(
+            (kind, pad, pointer, tail) == (1, 0, 0, 0),
+            f"unexpected descriptor fields at {offset:#x}",
+        )
+        require(
+            symbols[symbol]["st_shndx"] == data_section and symbols[symbol]["st_value"] == 0,
+            f"descriptor target at {offset:#x} is not the .data image",
+        )
         words = struct.unpack_from(f"<{length * width}I", data, addend)
         tables.append((ident, [words[i:i + width] for i in range(0, len(words), width)], addend))
     return tables
@@ -99,9 +126,9 @@ def descriptors(at, count, width):
 BLCG = descriptors(BLCG_AT, BLCG_COUNT, 2)
 SLCG = descriptors(SLCG_AT, SLCG_COUNT, 3)
 ENGINES = [struct.unpack_from("<II", engine_bytes, 8 * index) for index in range(ENGINES_COUNT)]
-assert ENGINES[0][0] == 0x400000
-assert any(ident == 0x400000 for ident, _rows, _at in BLCG)
-assert any(ident == 0x400000 for ident, _rows, _at in SLCG)
+require(ENGINES[0][0] == 0x400000, "engine descriptor list is missing 0x400000")
+require(any(ident == 0x400000 for ident, _rows, _at in BLCG), "BLCG table 0x400000 missing")
+require(any(ident == 0x400000 for ident, _rows, _at in SLCG), "SLCG table 0x400000 missing")
 table_bytes = (bytes(data[BLCG_AT:BLCG_AT + 24 * BLCG_COUNT])
                + bytes(data[SLCG_AT:SLCG_AT + 24 * SLCG_COUNT]) + engine_bytes
                + b"".join(struct.pack(f"<{len(row)}I", *row)
@@ -147,6 +174,6 @@ for name, expected in (
         ("ENGINE_DESCRIPTORS", [w for pair in ENGINES for w in pair])):
     block = re.search(rf"pub const {name}: [^=]*= &\[\n(.*?)\n\];", source, re.S)[1]
     found = [int(word.replace("_", ""), 16) for word in re.findall(r"0x[0-9a-f_]+", block)]
-    assert found == expected, f"{TABLES} {name} differs from the original object"
-assert source == rust_tables(), f"{TABLES} is not the generated text"
+    require(found == expected, f"{TABLES} {name} differs from the original object")
+require(source == rust_tables(), f"{TABLES} is not the generated text")
 print(f"GP102 clock-gating tables match the original object (digest {TABLE_DIGEST})")

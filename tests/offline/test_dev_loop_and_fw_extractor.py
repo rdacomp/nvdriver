@@ -69,7 +69,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         start_timeout=False, settle_status=0, restore_state="live",
                         load_state="loaded", activity=None, stop_status=0, live_uvm="Y",
                         extra_args=("uvm_sysfs_compat=0",), prepare_status=None,
-                        late_binding=None, legacy_bound=False, display_loaded=False, pci_unbind_status=0):
+                        late_binding=None, legacy_bound=False, display_loaded=False, pci_unbind_status=0, prepare_quarantine=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -169,6 +169,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  esac; exit "$TEST_UNBIND_STATUS" ;;\n'
                 '--bind) printf "%s\\n" "$*"; exit "$TEST_BIND_STATUS" ;;\n'
                 '*) exit 97 ;; esac ;;\n'
+                'journalctl) [ "$TEST_PREPARE_QUARANTINE" = 1 ] && echo "nvidia_rs: GP107 runtime quarantined (error -5), reboot required before reuse or unload"; exit 0 ;;\n'
                 'systemctl|timeout) exec "$@" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
@@ -210,7 +211,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_RESTORE_STATE=restore_state, TEST_LOAD_STATE=load_state,
                        TEST_ACTIVITY=activity or ("active" if persisted else "inactive"),
                        TEST_STOP_STATUS=str(stop_status), TEST_PREPARE_STATUS=str(prepare_status or 0),
-                       TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
+                       TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
+                       TEST_PREPARE_QUARANTINE=str(int(prepare_quarantine)))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", *extra_args],
                 env=env, capture_output=True, text=True, timeout=5,
@@ -225,6 +227,17 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("/nvidia_rs/unbind", proc.stderr)
         self.assertNotIn("start nvidia-persistenced", calls)
         self.assertIn("still be draining", proc.stderr)
+
+    def test_gp107_reload_reports_quarantine_instead_of_a_retry(self):
+        proc, calls = self.exercise_reload(aliases="nvidia0", persisted=True,
+                                           prepare_status=1, prepare_quarantine=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("prepare_remove", proc.stderr)
+        self.assertIn("quarantined; reboot required", proc.stderr)
+        self.assertNotIn("still be draining", proc.stderr)
+        self.assertNotIn("--unbind --only", proc.stderr)
+        self.assertNotIn("/nvidia_rs/unbind", proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
 
     def test_gp107_reload_prepares_before_alias_or_pci_unbind(self):
         proc, calls = self.exercise_reload(aliases="nvidia0", persisted=True, prepare_status=0)

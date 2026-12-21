@@ -938,8 +938,9 @@ dump: its FLL request words are `0x132a58 = 0x102007f5`, `0x136458 = 0x10200485`
 `0x136e58 = 0x10200435`, `0x1e0258 = 0x102007f5` (not the P8 `0x302000bd` /
 `0x102002b5` / `0x10200615`), i.e. it was captured while the card was held at P2
 (`2037/5103 MHz`); its `0x137270 = 0x87100006` and VID duty `0x38` are still at the
-P8 values. A clean 16 MB stock P8 dump is still missing and must be taken in a test
-VM (only).
+P8 values. A clean 16 MB stock P8 dump is still missing; the follow-up compares the
+known implemented P8 transition registers directly (targeted reads, see below), because
+a linear BAR0 sweep wedges the runtime even in a test VM.
 
 Stock's own P2→P8 delta in `0..0x430000` (comparing the stock busy and P8 captures)
 is small and exact:
@@ -979,8 +980,8 @@ broadcast (`0x9a0200` DRAM config, `0x9a0290..0x9a02a0` timing/config, e.g. stoc
 P2 `0x9a0290 = 0x15469838` / `0x9a029c = 0x2200314a` vs ours `0x040c170a` /
 `0x2200194a`), plus GCC/TPC/PPC driver pointers. Whether these are GDDR5X
 timings that follow the memory P-state or driver-init state is the open question
-that needs the clean full stock P8 dump (test VM only). Self-diff identified the
-volatile pages as `0x8000`, `0x84000`, `0x87000`, `0x10a000..0x10e000`,
+that needs targeted reads of the known implemented GPC/FBPA registers (not a full
+BAR0 dump). Self-diff identified the volatile pages as `0x8000`, `0x84000`, `0x87000`, `0x10a000..0x10e000`,
 `0x140000..0x154000`, `0x601000..0x624000` and PRAMIN `0x720000..0x800000`.
 
 ### Measurement basis: stock `power.draw` is one INA channel, not the board sum `[A]`
@@ -1121,10 +1122,10 @@ the device was left unbound and rebind probe fails with `BAR 0: can't reserve`
 
 **Lesson (procedure rule):** never read the full BAR0 of a live GPU while the
 runtime is active — the BAR0 image includes PMU/Falcon and queue registers
-(`0x10a000..0x10b000`) and the PRAMIN VRAM window (`0x700000..0x800000`). Take
-full BAR0 dumps only in a disposable test VM, or read narrow, known-safe
-register ranges. The quarantined state is by design not recoverable without a
-reboot (module refcount pin plus retained BAR mapping): do not try `rmmod -f`,
+(`0x10a000..0x10b000`) and the PRAMIN VRAM window (`0x700000..0x800000`). Read
+only narrow, known implemented register ranges; do not take full BAR0 dumps even
+in a disposable test VM (see the final update). The quarantined state is by design
+not recoverable without a reboot (module refcount pin plus retained BAR mapping): do not try `rmmod -f`,
 sysfs `remove`+`rescan`, or a helper-module BAR release. Later live test-VM
 work showed the hazard is wider: linear sweeps of the 16 MB BAR0 generate
 thousands of NVRM Xid 56 PRI errors from unimplemented offsets and wedge the
@@ -1135,9 +1136,10 @@ anywhere; read only known implemented offsets, and skip
 **Recovery:** a reboot was required to clear the quarantined state. After the
 reboot the test system was verified: hwmon name `nvdriver`, `139 / 405 MHz`,
 ~17.1 W, `nvidia-smi` 375 W. Then, before any further idle-power work: (1) in
-the test VM, capture a clean full stock 580.95.05 P8 BAR0 (quiet, no nvidia-smi
-in the 30 s before the dump) and diff the GPC `0x500000` and FBPA `0x900000` /
-`0x9a0000` windows; (2) measure both drivers on a like-for-like idle basis
+the test VM, read the known implemented GPC `0x500000` and FBPA `0x900000` /
+`0x9a0000` P8 registers from stock 580.95.05 (quiet, no nvidia-smi in the 30 s
+before the reads) and compare them with ours; (2) measure both drivers on a
+like-for-like idle basis
 (stock `params+0x8` sum or per-channel records vs our three-channel hwmon sum)
 to see how much of the old ~6 W gap was the single-channel `power.draw` basis.
 

@@ -5339,6 +5339,33 @@ fn runtime_apply_idle_boost(regs: &mut LockedGpuRegisters, target_ndiv: u16) -> 
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn idle_pcie_pex_fallback(
+    before: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    after: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    target: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    fallback: impl FnOnce() -> Result<
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_abi::NvStatus,
+    >,
+) -> Result<
+    (
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    ),
+    Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+> {
+    if after == target {
+        return Ok((before, after));
+    }
+    match fallback() {
+        Ok(observed) => Ok((before, observed)),
+        // The PEX command may have moved the link before failing its status
+        // read or control restore: keep `before` as the restoration target.
+        Err(_) => Err(Some(before)),
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn step_idle_pcie_speed(
     regs: &mut LockedGpuRegisters,
@@ -5368,16 +5395,47 @@ pub(crate) fn step_idle_pcie_speed(
             nv_rs_os_busy_us(us)
         })
         .map_err(|(_, prior)| prior)?;
-    if pex_fallback && after != target {
+    if pex_fallback {
         // The config-mirror retrain alone does not move the GP102 PHY; stock's
         // `_nv017105` PEX link-training command does (same fallback as the
         // active-link override in adapter_start.rs).
-        let observed = bif
-            .force_link_speed_with_pex(regs, target, |us| unsafe { nv_rs_os_busy_us(us) })
-            .unwrap_or(after);
-        return Ok((before, observed));
+        return idle_pcie_pex_fallback(before, after, target, || {
+            bif.force_link_speed_with_pex(regs, target, |us| unsafe { nv_rs_os_busy_us(us) })
+        });
     }
     Ok((before, after))
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod idle_pcie_fallback_tests {
+    use super::idle_pcie_pex_fallback;
+    use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+
+    #[test]
+    fn pex_fallback_failure_keeps_the_prior_link_as_restoration_target() {
+        // The retrain left Gen3 unchanged and the PEX attempt may have moved the
+        // link to Gen1 before failing: report `before`, not the stale `after`.
+        assert_eq!(
+            idle_pcie_pex_fallback(PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen1, || {
+                Err(nv_rs_abi::NvStatus(0x56))
+            }),
+            Err(Some(PcieSpeed::Gen3))
+        );
+        // A successful fallback reports the observed speed.
+        assert_eq!(
+            idle_pcie_pex_fallback(PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen1, || {
+                Ok(PcieSpeed::Gen1)
+            }),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen1))
+        );
+        // A retrain that already reached the target does not run the fallback.
+        assert_eq!(
+            idle_pcie_pex_fallback(PcieSpeed::Gen3, PcieSpeed::Gen1, PcieSpeed::Gen1, || {
+                unreachable!()
+            }),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen1))
+        );
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

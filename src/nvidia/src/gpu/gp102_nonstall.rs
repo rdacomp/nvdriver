@@ -390,7 +390,7 @@ pub fn rearm_stall(
         return true;
     }
     let pending = io.rd(PMC_INTR_STALL);
-    if pending == u32::MAX || pending & owned_stall != 0 {
+    if super::gr_golden::is_pri_error(pending) || pending & owned_stall != 0 {
         return false;
     }
     mark_unparked();

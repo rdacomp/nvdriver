@@ -505,6 +505,85 @@ struct Boost3FirstSample {
     assume_power: bool,
 }
 
+/// Telemetry publication selected for one Boost 3.0 sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Boost3LivePublish {
+    /// Measured board power: rail, power, cap and clock.
+    PowerVolt {
+        volt_uv: Option<u32>,
+        power_mw: u32,
+        power_cap_mw: u32,
+        gpc_mhz: Option<u32>,
+    },
+    /// Assumed power or a transition: rail, cap and clock only.
+    TransitionVolt {
+        volt_uv: u32,
+        power_cap_mw: u32,
+        gpc_mhz: Option<u32>,
+    },
+}
+
+/// Routes a Boost 3.0 sample: in assume-power mode (`gp10x_boost3=2`) the fabricated
+/// governor input is not board-power telemetry, so rail, cap and clock publish without
+/// a power sample.
+fn boost3_live_publish(
+    assume_power: bool,
+    volt_uv: Option<u32>,
+    power_mw: u32,
+    power_cap_mw: u32,
+    gpc_mhz: Option<u32>,
+) -> Boost3LivePublish {
+    if assume_power {
+        Boost3LivePublish::TransitionVolt {
+            volt_uv: volt_uv.unwrap_or(0),
+            power_cap_mw,
+            gpc_mhz,
+        }
+    } else {
+        Boost3LivePublish::PowerVolt {
+            volt_uv,
+            power_mw,
+            power_cap_mw,
+            gpc_mhz,
+        }
+    }
+}
+
+/// Arguments for the restore path's power sample: in assume-power mode the
+/// fabricated value is not published as measured power.
+fn boost3_restore_publish_args(
+    assume_power_mw: u32,
+    baseline: OperatingPoint,
+    power_mw: u32,
+    power_cap_mw: u32,
+) -> (bool, Option<u32>, u32, u32, Option<u32>) {
+    (
+        assume_power_mw != 0,
+        Some(baseline.rail.target_uv),
+        power_mw,
+        power_cap_mw,
+        Some(baseline.clocks.gpc_khz / 2000),
+    )
+}
+
+/// Arguments for an idle Boost 3.0 power sample: publish the verified active
+/// rail (`current`), which is the parked point while deep idle, not the boot
+/// baseline.
+fn boost3_idle_publish_args(
+    current: OperatingPoint,
+    assume_power_mw: u32,
+    power_mw: u32,
+    power_cap_mw: u32,
+) -> (bool, Option<u32>, u32, u32, Option<u32>) {
+    (
+        assume_power_mw != 0,
+        Some(current.rail.target_uv),
+        power_mw,
+        power_cap_mw,
+        None,
+    )
+}
+
 /// Publishes a Boost 3.0 sample. In assume-power mode (`gp10x_boost3=2`) the fabricated
 /// governor input is not board-power telemetry: publish rail, cap and clock only and keep
 /// hwmon/NVML power invalid instead.
@@ -517,17 +596,25 @@ fn publish_boost3_live(
     power_cap_mw: u32,
     gpc_mhz: Option<u32>,
 ) {
-    if assume_power {
-        crate::rmapi_node::gp10x_publish_transition_volt(
-            pci,
-            volt_uv.unwrap_or(0),
+    match boost3_live_publish(assume_power, volt_uv, power_mw, power_cap_mw, gpc_mhz) {
+        Boost3LivePublish::TransitionVolt {
+            volt_uv,
             power_cap_mw,
             gpc_mhz,
-        );
-    } else {
-        crate::rmapi_node::gp10x_publish_power_volt(
+        } => crate::rmapi_node::gp10x_publish_transition_volt(
+            pci,
+            volt_uv,
+            power_cap_mw,
+            gpc_mhz,
+        ),
+        Boost3LivePublish::PowerVolt {
+            volt_uv,
+            power_mw,
+            power_cap_mw,
+            gpc_mhz,
+        } => crate::rmapi_node::gp10x_publish_power_volt(
             pci, volt_uv, power_mw, power_cap_mw, gpc_mhz,
-        );
+        ),
     }
 }
 
@@ -1183,6 +1270,7 @@ impl BoardGroups {
         let publish = accounting.after_load(
             executed,
             outcome.published,
+            transport.last_execute_unanswered(),
             transport.has_failed(),
         );
         *fan_loaded = accounting.fan_loaded;
@@ -1255,14 +1343,16 @@ impl BoardGroups {
         }
         let fan_mode = if self.gp102 { gp10x_fan::FanPmuMode::from_param(unsafe { nv_rs_gp10x_fan_pmu() }) } else { gp10x_fan::FanPmuMode::Off };
         if fan_mode != gp10x_fan::FanPmuMode::Off {
-            let loaded = Self::try_load_fan(
+            // `try_load_fan` updates `fan_loaded` from its accounting: a
+            // published LOAD timeout keeps ownership even though it returns
+            // `Ok(false)` without publishing the hwmon summary.
+            let _ = Self::try_load_fan(
                 io,
                 transport,
                 clock.rom.bytes(),
                 fan_mode == gp10x_fan::FanPmuMode::DryRun,
                 fan_loaded,
             )?;
-            *fan_loaded = loaded;
         }
         let mut fll = None;
         let mut vf_points = None;
@@ -2998,6 +3088,112 @@ impl Drop for RuntimeClock {
     }
 }
 
+/// Outcome of a failed host-divider park transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DividerParkFailure {
+    /// The baseline rail and nominal divider are restored and verified; the
+    /// FLL-only point stays active.
+    Clean(NvStatus),
+    /// Restoration could not be confirmed. The caller must set the recovery
+    /// flags and report the error instead of treating the fallback as active.
+    Unconfirmed(NvStatus),
+}
+
+trait HostDividerOps {
+    fn read_divider(&mut self) -> Result<u32, NvStatus>;
+    fn write_divider(&mut self, value: u32) -> Result<(), NvStatus>;
+    fn set_voltage(&mut self, rail: LogicRail, changed: &mut bool) -> Result<(), NvStatus>;
+    fn verify_voltage(&mut self, target_uv: u32) -> Result<(), NvStatus>;
+    fn note(&mut self, stage: u32, value: u32);
+}
+
+/// Applies the parked divider and stock rail, rolling back on any failure.
+/// The divider change is recorded in `parked` before the first write, and the
+/// nominal divider is restored only after the baseline rail is verified.
+fn run_park_host_divider(
+    ops: &mut impl HostDividerOps,
+    baseline: LogicRail,
+    point: OperatingPoint,
+    parked: &mut bool,
+) -> Result<(), DividerParkFailure> {
+    use gp107_clock_transition::{P8_HOST_DIVIDER_NOMINAL, P8_HOST_DIVIDER_PARKED};
+    let mut touched = false;
+    let mut rail_moved = false;
+    let applied: Result<(), NvStatus> = (|| {
+        if ops.read_divider()? != P8_HOST_DIVIDER_NOMINAL {
+            return Err(INVALID_STATE);
+        }
+        touched = true;
+        *parked = true;
+        ops.write_divider(P8_HOST_DIVIDER_PARKED)?;
+        if ops.read_divider()? != P8_HOST_DIVIDER_PARKED {
+            return Err(INVALID_STATE);
+        }
+        ops.note(0x4c47_02e6, P8_HOST_DIVIDER_PARKED);
+        ops.set_voltage(point.rail, &mut rail_moved)?;
+        ops.verify_voltage(point.rail.target_uv)
+    })();
+    if applied.is_ok() {
+        ops.note(0x4c47_02e7, point.rail.target_uv);
+        return Ok(());
+    }
+    let status = applied.err().unwrap_or(INVALID_STATE);
+    if !touched {
+        return Err(DividerParkFailure::Clean(status));
+    }
+    // Voltage before frequency: restore and verify the baseline rail first.
+    let rail_verified = !rail_moved || {
+        let mut restore_moved = false;
+        ops.set_voltage(baseline, &mut restore_moved).is_ok()
+            && ops.verify_voltage(baseline.target_uv).is_ok()
+    };
+    if !rail_verified {
+        // Leave the divider parked: a faster non-FLL clock under an
+        // unverified rail is unsafe; wake and teardown retry the restore.
+        return Err(DividerParkFailure::Unconfirmed(status));
+    }
+    let nominal_restored = ops.write_divider(P8_HOST_DIVIDER_NOMINAL).is_ok()
+        && ops.read_divider().is_ok_and(|value| value == P8_HOST_DIVIDER_NOMINAL);
+    if nominal_restored {
+        *parked = false;
+        Err(DividerParkFailure::Clean(status))
+    } else {
+        Err(DividerParkFailure::Unconfirmed(status))
+    }
+}
+
+struct PmuDividerOps<'a, 'b, 'c> {
+    io: &'a mut PmuIo<'b, 'c>,
+    transport: &'a mut pmu_fbq::Transport,
+    vid: &'a gp107_voltage::ThermalVid,
+    packet: &'a mut [u8; gp107_clock_transition::REQUEST_BYTES],
+}
+
+impl HostDividerOps for PmuDividerOps<'_, '_, '_> {
+    fn read_divider(&mut self) -> Result<u32, NvStatus> {
+        self.io
+            .register(gp107_clock_transition::P8_HOST_DIVIDER_REGISTER)
+    }
+
+    fn write_divider(&mut self, value: u32) -> Result<(), NvStatus> {
+        self.io
+            .write_register(gp107_clock_transition::P8_HOST_DIVIDER_REGISTER, value)
+    }
+
+    fn set_voltage(&mut self, rail: LogicRail, changed: &mut bool) -> Result<(), NvStatus> {
+        BoardGroups::set_logic_voltage(self.io, self.transport, rail, self.packet, changed, true)
+    }
+
+    fn verify_voltage(&mut self, target_uv: u32) -> Result<(), NvStatus> {
+        let duty = self.vid.expected_duty(target_uv)?;
+        BoardGroups::verify_voltage(self.io, self.transport, self.vid, duty, target_uv)
+    }
+
+    fn note(&mut self, stage: u32, value: u32) {
+        self.io.note(stage, value);
+    }
+}
+
 impl ClockHardware {
     /// Reports the MCLK failure latch at error level the one time it is set. A latched
     /// MCLK failure alone does not retire the runtime — it keeps serving at the retained
@@ -3301,7 +3497,11 @@ impl ClockHardware {
             Ok(()) => {
                 self.video_lowered = video.is_some();
                 let active = if self.video_client.is_none() {
-                    self.try_park_host_divider(io, transport).unwrap_or(target)
+                    match self.try_park_host_divider(io, transport) {
+                        Ok(Some(active)) => active,
+                        Ok(None) => target,
+                        Err(status) => return Err(status),
+                    }
                 } else {
                     target
                 };
@@ -3351,7 +3551,11 @@ impl ClockHardware {
                             self.video_client = None;
                         }
                         self.video_lowered = video_moved;
-                        let active = self.try_park_host_divider(io, transport).unwrap_or(fallback);
+                        let active = match self.try_park_host_divider(io, transport) {
+                            Ok(Some(active)) => active,
+                            Ok(None) => fallback,
+                            Err(status) => return Err(status),
+                        };
                         self.current = active;
                         self.deep_idle = true;
                         return Ok(Some(active));
@@ -3388,9 +3592,10 @@ impl ClockHardware {
     /// [`gp107_clock_transition::P8_HOST_DIVIDER_REGISTER`] (the nominal value is
     /// `0x8710_0003`) and a 650.0 mV rail; the signed runtime's own video clock
     /// client is not supported, so this pair is the reproducible P8 lowering.
-    /// Both writes are readback-verified. Any failure raises the rail back to the
-    /// boot value first (voltage before frequency), then restores the nominal
-    /// divider, so the caller stays on the verified FLL-only point.
+    /// Both writes are readback-verified. On failure the baseline rail is
+    /// restored and verified first (voltage before frequency), and the nominal
+    /// divider is restored only after that; an unconfirmed rollback is reported
+    /// as [`DividerParkFailure::Unconfirmed`].
     #[inline(never)]
     fn park_host_divider(
         io: &mut PmuIo<'_, '_>,
@@ -3399,68 +3604,35 @@ impl ClockHardware {
         baseline: LogicRail,
         point: OperatingPoint,
         packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
-    ) -> Result<(), NvStatus> {
-        use gp107_clock_transition::{
-            P8_HOST_DIVIDER_NOMINAL, P8_HOST_DIVIDER_PARKED, P8_HOST_DIVIDER_REGISTER,
-        };
-        if io.register(P8_HOST_DIVIDER_REGISTER)? != P8_HOST_DIVIDER_NOMINAL {
-            return Err(INVALID_STATE);
-        }
-        io.write_register(P8_HOST_DIVIDER_REGISTER, P8_HOST_DIVIDER_PARKED)?;
-        if io.register(P8_HOST_DIVIDER_REGISTER)? != P8_HOST_DIVIDER_PARKED {
-            let _ = io.write_register(P8_HOST_DIVIDER_REGISTER, P8_HOST_DIVIDER_NOMINAL);
-            return Err(INVALID_STATE);
-        }
-        io.note(0x4c47_02e6, P8_HOST_DIVIDER_PARKED);
-        let mut rail_moved = false;
-        let applied = BoardGroups::set_logic_voltage(
+        parked: &mut bool,
+    ) -> Result<(), DividerParkFailure> {
+        let mut ops = PmuDividerOps {
             io,
             transport,
-            point.rail,
+            vid,
             packet,
-            &mut rail_moved,
-            true,
-        )
-        .and_then(|()| {
-            BoardGroups::verify_voltage(
-                io,
-                transport,
-                vid,
-                vid.expected_duty(point.rail.target_uv)?,
-                point.rail.target_uv,
-            )
-        });
-        if let Err(status) = applied {
-            let mut moved = rail_moved;
-            let _ =
-                BoardGroups::set_logic_voltage(io, transport, baseline, packet, &mut moved, true);
-            let _ = BoardGroups::verify_voltage(
-                io,
-                transport,
-                vid,
-                vid.expected_duty(baseline.target_uv)?,
-                baseline.target_uv,
-            );
-            let _ = io.write_register(P8_HOST_DIVIDER_REGISTER, P8_HOST_DIVIDER_NOMINAL);
-            return Err(status);
-        }
-        io.note(0x4c47_02e7, point.rail.target_uv);
-        Ok(())
+        };
+        run_park_host_divider(&mut ops, baseline, point, parked)
     }
 
     /// Runs the stock P8 divider/rail step when the board's V/F guard accepted it
     /// and the PMU video clock client is not in use. Returns the active point on
-    /// success; on failure the FLL-only point stays active (the helper rolled its
-    /// own writes back) and the status is noted once.
+    /// success, `Ok(None)` when the helper rolled its own writes back cleanly, or
+    /// an error with the recovery flags set when the rollback was unconfirmed.
     #[inline(never)]
     fn try_park_host_divider(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
-    ) -> Option<OperatingPoint> {
-        let point = self.deep_idle_divider?;
+    ) -> Result<Option<OperatingPoint>, NvStatus> {
+        let Some(point) = self.deep_idle_divider else {
+            return Ok(None);
+        };
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
-            self.packet.bytes_mut().try_into().ok()?;
+            match self.packet.bytes_mut().try_into() {
+                Ok(packet) => packet,
+                Err(_) => return Ok(None),
+            };
         match Self::park_host_divider(
             io,
             transport,
@@ -3468,14 +3640,18 @@ impl ClockHardware {
             self.baseline.rail,
             point,
             packet,
+            &mut self.host_divider_parked,
         ) {
-            Ok(()) => {
-                self.host_divider_parked = true;
-                Some(point)
-            }
-            Err(status) => {
+            Ok(()) => Ok(Some(point)),
+            Err(DividerParkFailure::Clean(status)) => {
                 io.note(0x4c47_02e8, status.0);
-                None
+                Ok(None)
+            }
+            Err(DividerParkFailure::Unconfirmed(status)) => {
+                io.note(0x4c47_02e8, status.0);
+                self.clock_changed = true;
+                self.voltage_changed = true;
+                Err(status)
             }
         }
     }
@@ -4073,12 +4249,20 @@ impl ClockHardware {
                                 path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
                             );
                         }
-                        crate::rmapi_node::gp10x_publish_power_volt(
+                        let (assume_power, volt_uv, power_mw, cap_mw, gpc_mhz) =
+                            boost3_restore_publish_args(
+                                b3.assume_power_mw,
+                                self.baseline,
+                                mw,
+                                eff_cap_mw,
+                            );
+                        publish_boost3_live(
                             pci,
-                            Some(self.baseline.rail.target_uv),
-                            mw,
-                            eff_cap_mw,
-                            Some(self.baseline.clocks.gpc_khz / 2000),
+                            assume_power,
+                            volt_uv,
+                            power_mw,
+                            cap_mw,
+                            gpc_mhz,
                         );
                     }
                     // No sample now: keep the previous power reading, publish rail/clock only.
@@ -4514,6 +4698,10 @@ impl ClockHardware {
             {
                 return;
             }
+            // The active rail is the parked point while deep idle, not the boot
+            // baseline: publishing the baseline here would overwrite hwmon's
+            // parked voltage on every idle power sample.
+            let current = self.current;
             if let Some(b3) = self.boost3.as_mut() {
                 let b3: &mut Boost3State = b3;
                 b3.last_step_ns = now;
@@ -4542,13 +4730,20 @@ impl ClockHardware {
                         );
                     }
                     let eff_cap_mw = b3.effective_power_limit_mw(io);
+                    let (assume_power, volt_uv, power_mw, cap_mw, gpc_mhz) =
+                        boost3_idle_publish_args(
+                            current,
+                            b3.assume_power_mw,
+                            mw,
+                            eff_cap_mw,
+                        );
                     publish_boost3_live(
                         pci,
-                        b3.assume_power_mw != 0,
-                        Some(self.baseline.rail.target_uv),
-                        mw,
-                        eff_cap_mw,
-                        None,
+                        assume_power,
+                        volt_uv,
+                        power_mw,
+                        cap_mw,
+                        gpc_mhz,
                     );
                 }
             }
@@ -6107,5 +6302,339 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
 
     fn halted(&mut self) -> Result<(), NvStatus> {
         Err(INVALID_STATE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use gp107_clock_transition::{
+        FllClocks, P8_HOST_DIVIDER_NOMINAL, P8_HOST_DIVIDER_PARKED,
+    };
+    use std::vec::Vec;
+
+    struct MockDivider {
+        register: u32,
+        point_uv: u32,
+        fail_initial_read: bool,
+        fail_read_after_park: bool,
+        fail_parked_write: bool,
+        fail_point_set: bool,
+        fail_point_verify: bool,
+        fail_baseline_set: bool,
+        fail_baseline_verify: bool,
+        fail_nominal_write: bool,
+        nominal_readback_parked: bool,
+        events: Vec<&'static str>,
+        notes: Vec<(u32, u32)>,
+    }
+
+    impl MockDivider {
+        fn new(point_uv: u32) -> Self {
+            Self {
+                register: P8_HOST_DIVIDER_NOMINAL,
+                point_uv,
+                fail_initial_read: false,
+                fail_read_after_park: false,
+                fail_parked_write: false,
+                fail_point_set: false,
+                fail_point_verify: false,
+                fail_baseline_set: false,
+                fail_baseline_verify: false,
+                fail_nominal_write: false,
+                nominal_readback_parked: false,
+                events: Vec::new(),
+                notes: Vec::new(),
+            }
+        }
+    }
+
+    impl HostDividerOps for MockDivider {
+        fn read_divider(&mut self) -> Result<u32, NvStatus> {
+            self.events.push("read");
+            if self.fail_initial_read {
+                return Err(INVALID_STATE);
+            }
+            if self.register == P8_HOST_DIVIDER_PARKED && self.fail_read_after_park {
+                return Err(INVALID_STATE);
+            }
+            Ok(self.register)
+        }
+
+        fn write_divider(&mut self, value: u32) -> Result<(), NvStatus> {
+            self.events.push(if value == P8_HOST_DIVIDER_PARKED {
+                "write-parked"
+            } else {
+                "write-nominal"
+            });
+            if value == P8_HOST_DIVIDER_PARKED {
+                if self.fail_parked_write {
+                    // The store may have reached the register before the error.
+                    self.register = P8_HOST_DIVIDER_PARKED;
+                    return Err(INVALID_STATE);
+                }
+                self.register = P8_HOST_DIVIDER_PARKED;
+                return Ok(());
+            }
+            if self.fail_nominal_write {
+                return Err(INVALID_STATE);
+            }
+            self.register = if self.nominal_readback_parked {
+                P8_HOST_DIVIDER_PARKED
+            } else {
+                P8_HOST_DIVIDER_NOMINAL
+            };
+            Ok(())
+        }
+
+        fn set_voltage(&mut self, rail: LogicRail, changed: &mut bool) -> Result<(), NvStatus> {
+            *changed = true;
+            if rail.target_uv == self.point_uv {
+                self.events.push("set-point");
+                if self.fail_point_set {
+                    return Err(INVALID_STATE);
+                }
+            } else {
+                self.events.push("set-baseline");
+                if self.fail_baseline_set {
+                    return Err(INVALID_STATE);
+                }
+            }
+            Ok(())
+        }
+
+        fn verify_voltage(&mut self, target_uv: u32) -> Result<(), NvStatus> {
+            if target_uv == self.point_uv {
+                self.events.push("verify-point");
+                if self.fail_point_verify {
+                    return Err(INVALID_STATE);
+                }
+            } else {
+                self.events.push("verify-baseline");
+                if self.fail_baseline_verify {
+                    return Err(INVALID_STATE);
+                }
+            }
+            Ok(())
+        }
+
+        fn note(&mut self, stage: u32, value: u32) {
+            self.notes.push((stage, value));
+        }
+    }
+
+    fn points() -> (LogicRail, OperatingPoint) {
+        let baseline = LogicRail {
+            target_uv: 693_750,
+            minimum_uv: 693_750,
+        };
+        let point = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 139_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            },
+            rail: LogicRail {
+                target_uv: 650_000,
+                minimum_uv: 650_000,
+            },
+        };
+        (baseline, point)
+    }
+
+    #[test]
+    fn divider_read_failure_after_parked_write_rolls_back() {
+        let (baseline, point) = points();
+        let mut mock = MockDivider::new(point.rail.target_uv);
+        mock.fail_read_after_park = true;
+        let mut parked = false;
+        assert_eq!(
+            run_park_host_divider(&mut mock, baseline, point, &mut parked),
+            Err(DividerParkFailure::Clean(INVALID_STATE))
+        );
+        assert!(!parked);
+        assert_eq!(mock.register, P8_HOST_DIVIDER_NOMINAL);
+        assert_eq!(mock.events, ["read", "write-parked", "read", "write-nominal", "read"]);
+    }
+
+    #[test]
+    fn divider_pending_change_is_recorded_before_the_first_write() {
+        let (baseline, point) = points();
+        let mut mock = MockDivider::new(point.rail.target_uv);
+        mock.fail_parked_write = true;
+        mock.fail_nominal_write = true;
+        let mut parked = false;
+        assert_eq!(
+            run_park_host_divider(&mut mock, baseline, point, &mut parked),
+            Err(DividerParkFailure::Unconfirmed(INVALID_STATE))
+        );
+        assert!(parked);
+        assert_eq!(mock.register, P8_HOST_DIVIDER_PARKED);
+        assert!(mock.events.contains(&"write-nominal"));
+    }
+
+    #[test]
+    fn divider_unconfirmed_baseline_rail_keeps_the_divider_parked() {
+        let (baseline, point) = points();
+        for (fail_set, fail_verify) in [(true, false), (false, true)] {
+            let mut mock = MockDivider::new(point.rail.target_uv);
+            mock.fail_point_verify = true;
+            mock.fail_baseline_set = fail_set;
+            mock.fail_baseline_verify = fail_verify;
+            let mut parked = false;
+            let result = run_park_host_divider(&mut mock, baseline, point, &mut parked);
+            assert!(
+                matches!(result, Err(DividerParkFailure::Unconfirmed(_))),
+                "set={fail_set} verify={fail_verify}: {result:?}"
+            );
+            assert!(parked, "the divider must stay parked");
+            assert_eq!(mock.register, P8_HOST_DIVIDER_PARKED);
+            assert!(
+                !mock.events.contains(&"write-nominal"),
+                "the nominal divider must not be restored before the baseline rail is verified"
+            );
+        }
+    }
+
+    #[test]
+    fn divider_clean_rollback_restores_the_rail_before_the_nominal_divider() {
+        let (baseline, point) = points();
+        let mut mock = MockDivider::new(point.rail.target_uv);
+        mock.fail_point_verify = true;
+        let mut parked = false;
+        assert_eq!(
+            run_park_host_divider(&mut mock, baseline, point, &mut parked),
+            Err(DividerParkFailure::Clean(INVALID_STATE))
+        );
+        assert!(!parked);
+        assert_eq!(mock.register, P8_HOST_DIVIDER_NOMINAL);
+        let verify_baseline = mock
+            .events
+            .iter()
+            .position(|event| *event == "verify-baseline")
+            .expect("baseline rail verified");
+        let write_nominal = mock
+            .events
+            .iter()
+            .position(|event| *event == "write-nominal")
+            .expect("nominal divider restored");
+        assert!(
+            verify_baseline < write_nominal,
+            "voltage before frequency: {:?}",
+            mock.events
+        );
+    }
+
+    #[test]
+    fn divider_nominal_restore_failure_is_unconfirmed() {
+        let (baseline, point) = points();
+        for (fail_write, readback_parked) in [(true, false), (false, true)] {
+            let mut mock = MockDivider::new(point.rail.target_uv);
+            mock.fail_point_verify = true;
+            mock.fail_nominal_write = fail_write;
+            mock.nominal_readback_parked = readback_parked;
+            let mut parked = false;
+            assert_eq!(
+                run_park_host_divider(&mut mock, baseline, point, &mut parked),
+                Err(DividerParkFailure::Unconfirmed(INVALID_STATE))
+            );
+            assert!(parked);
+            assert_eq!(mock.register, P8_HOST_DIVIDER_PARKED);
+        }
+    }
+
+    #[test]
+    fn divider_untouched_read_failure_is_a_clean_fallback() {
+        let (baseline, point) = points();
+        let mut mock = MockDivider::new(point.rail.target_uv);
+        mock.fail_initial_read = true;
+        let mut parked = false;
+        assert_eq!(
+            run_park_host_divider(&mut mock, baseline, point, &mut parked),
+            Err(DividerParkFailure::Clean(INVALID_STATE))
+        );
+        assert!(!parked);
+        assert_eq!(mock.events, ["read"]);
+    }
+
+    #[test]
+    fn restore_assume_power_uses_transition_telemetry() {
+        let baseline = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 139_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            },
+            rail: LogicRail {
+                target_uv: 693_750,
+                minimum_uv: 693_750,
+            },
+        };
+        let (assume, volt, power, cap, gpc) =
+            boost3_restore_publish_args(17_000, baseline, 17_000, 250_000);
+        assert!(assume);
+        assert_eq!(volt, Some(693_750));
+        assert_eq!(gpc, Some(69));
+        assert_eq!(
+            boost3_live_publish(assume, volt, power, cap, gpc),
+            Boost3LivePublish::TransitionVolt {
+                volt_uv: 693_750,
+                power_cap_mw: 250_000,
+                gpc_mhz: Some(69),
+            }
+        );
+        let (assume, volt, power, cap, gpc) =
+            boost3_restore_publish_args(0, baseline, 42_000, 250_000);
+        assert!(!assume);
+        assert_eq!(
+            boost3_live_publish(assume, volt, power, cap, gpc),
+            Boost3LivePublish::PowerVolt {
+                volt_uv: Some(693_750),
+                power_mw: 42_000,
+                power_cap_mw: 250_000,
+                gpc_mhz: Some(69),
+            }
+        );
+    }
+
+    #[test]
+    fn idle_power_sample_publishes_the_active_parked_rail() {
+        let current = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 139_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            },
+            rail: LogicRail {
+                target_uv: 650_000,
+                minimum_uv: 650_000,
+            },
+        };
+        let (assume, volt, power, cap, gpc) =
+            boost3_idle_publish_args(current, 0, 17_000, 250_000);
+        assert!(!assume);
+        assert_eq!(volt, Some(650_000));
+        assert_eq!(gpc, None);
+        assert_eq!(
+            boost3_live_publish(assume, volt, power, cap, gpc),
+            Boost3LivePublish::PowerVolt {
+                volt_uv: Some(650_000),
+                power_mw: 17_000,
+                power_cap_mw: 250_000,
+                gpc_mhz: None,
+            }
+        );
+        let (assume, volt, power, cap, gpc) =
+            boost3_idle_publish_args(current, 17_000, 17_000, 250_000);
+        assert!(assume);
+        assert_eq!(
+            boost3_live_publish(assume, volt, power, cap, gpc),
+            Boost3LivePublish::TransitionVolt {
+                volt_uv: 650_000,
+                power_cap_mw: 250_000,
+                gpc_mhz: None,
+            }
+        );
     }
 }

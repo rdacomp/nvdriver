@@ -1072,6 +1072,9 @@ const CCSR_BASE: u64 = 0x80_0000;
 const RUNLIST_BASE_REG: u64 = 0x2270;
 const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
+/// Channels whose failed NVENC0 setup left runlist 2's scheduler bit set; the
+/// bit is re-enabled once every recorded channel has retired.
+const ENCODER_SCHED_HOLD_SLOTS: usize = 16;
 const TSG_PREEMPT_REG: u64 = 0x2634;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
@@ -1751,6 +1754,14 @@ pub struct LiveEngine {
     pub attrib_cb_phys: u64,
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
+    /// Channels whose failed NVENC0 setup left runlist 2's scheduler bit set
+    /// because the context pointer may have been stored. `channel_retired`
+    /// releases the hold once every recorded channel has retired.
+    pub encoder_sched_hold_channels: [u32; ENCODER_SCHED_HOLD_SLOTS],
+    /// Runlist mask to re-enable when the recorded channels have retired;
+    /// `0` when no hold is pending. Kept when a clear attempt fails so a later
+    /// retirement or `deactivate` retries it.
+    pub encoder_sched_hold_mask: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
@@ -2025,6 +2036,8 @@ impl LiveEngine {
             pagepool_phys: 0,
             attrib_cb_phys: 0,
             used_runlists: 0,
+            encoder_sched_hold_channels: [u32::MAX; ENCODER_SCHED_HOLD_SLOTS],
+            encoder_sched_hold_mask: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
@@ -6375,18 +6388,19 @@ impl LiveEngine {
     /// `NV_PFIFO_INTR_0_SCHED_ERROR` (`0x2100` bit 8); the code is in `0x254c` bits 7:0.
     /// The signed Pascal runtime leaves `0x2140` at 0, so no interrupt path services it, and
     /// while it is latched PFIFO does not complete runlist updates (P40, #545). Writes back
-    /// that one bit. Callers still confirm the drain from the hardware afterwards.
+    /// that one bit and reports whether the write succeeded; callers still confirm the drain
+    /// from the hardware afterwards.
     #[inline(never)]
-    fn ack_pfifo_sched_error(&self) {
+    fn ack_pfifo_sched_error(&self) -> bool {
         let Some(intr) = self.read_pri_register(0x2100) else {
-            return;
+            return false;
         };
         if intr & (1 << 8) == 0 {
-            return;
+            return false;
         }
         let code = self.read_pri_register(0x254c).unwrap_or(u32::MAX);
         unsafe { nv_rs_bringup_note(self.pci, NOTE_PFIFO_SCHED_ERROR, code) };
-        let _ = self.write_pascal_register(0x2100, 1 << 8);
+        self.write_pascal_register(0x2100, 1 << 8).is_ok()
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -6540,6 +6554,7 @@ impl LiveEngine {
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.used_runlists = 0;
+        self.reset_encoder_sched_hold();
         self.golden_shadow.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -7919,6 +7934,54 @@ impl LiveEngine {
         }
     }
 
+    /// Record that an NVENC0 setup failure left `rl_bit` scheduling disabled
+    /// because the context pointer may have been stored. The hold is released
+    /// by [`Self::release_encoder_sched_hold`] when the channel retires.
+    fn record_encoder_sched_hold(&mut self, channel: u32, rl_bit: u32) {
+        self.encoder_sched_hold_mask |= rl_bit;
+        for slot in self.encoder_sched_hold_channels.iter_mut() {
+            if *slot == channel {
+                return;
+            }
+        }
+        for slot in self.encoder_sched_hold_channels.iter_mut() {
+            if *slot == u32::MAX {
+                *slot = channel;
+                return;
+            }
+        }
+    }
+
+    /// Release a retired channel from the NVENC0 scheduler hold. When no
+    /// recorded channel remains, re-enable the held runlist bits through
+    /// [`Self::clear_sched_disable_mask`]; a failed clear stays pending for a
+    /// later retirement or `deactivate`.
+    fn release_encoder_sched_hold(&mut self, channel: u32) {
+        for slot in self.encoder_sched_hold_channels.iter_mut() {
+            if *slot == channel {
+                *slot = u32::MAX;
+            }
+        }
+        if self.encoder_sched_hold_mask == 0
+            || self
+                .encoder_sched_hold_channels
+                .iter()
+                .any(|&held| held != u32::MAX)
+        {
+            return;
+        }
+        if self.clear_sched_disable_mask(self.encoder_sched_hold_mask) {
+            self.encoder_sched_hold_mask = 0;
+        }
+    }
+
+    fn reset_encoder_sched_hold(&mut self) {
+        self.encoder_sched_hold_mask = 0;
+        for slot in self.encoder_sched_hold_channels.iter_mut() {
+            *slot = u32::MAX;
+        }
+    }
+
     /// Undo an NVENC0 alloc that did not finish. `pointer_installed` is the
     /// `pramin_write64_checked` `may_have_stored` flag, or true once that store has returned Ok.
     fn abandon_nvenc_ctx(
@@ -7929,6 +7992,8 @@ impl LiveEngine {
         saved_cursor: u64,
         pte_installed: bool,
         pointer_installed: bool,
+        channel: u32,
+        rl_bit: u32,
     ) -> NvStatus {
         if decide_ctx_page(pte_installed, pointer_installed) == EncoderCtxPage::Reclaim {
             self.release_unreferenced_ctx_page(page, saved_cursor);
@@ -7936,6 +8001,7 @@ impl LiveEngine {
         if decide_restore(pointer_installed) == EncoderSchedRestore::Restore {
             self.set_encoder_scheduler_mask(sched).err().unwrap_or(st)
         } else {
+            self.record_encoder_sched_hold(channel, rl_bit);
             st
         }
     }
@@ -8372,6 +8438,7 @@ impl LiveEngine {
         }
         if runlist_clean {
             self.used_runlists = 0;
+            self.reset_encoder_sched_hold();
         }
         if pt_clean && hw_clean {
             self.clear_and_free();
@@ -9310,6 +9377,7 @@ impl LiveEngine {
         self.reset_mig_and_pmu_defaults(true);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.used_runlists = 0;
+        self.reset_encoder_sched_hold();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
@@ -11324,6 +11392,10 @@ impl Engine for LiveEngine {
 
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
+    fn channel_retired(&mut self, _gpu: u32, channel: u32) {
+        self.release_encoder_sched_hold(channel);
+    }
+
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         if self.has_gp107_graphics() {
             let reg = CCSR_BASE + 8 * u64::from(channel);
@@ -11374,10 +11446,20 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        match runlist_wait_loop(
+        let mut waited = runlist_wait_loop(
             || self.pci_read32_checked(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
-        ) {
+        );
+        if waited == Err(status::TIMEOUT)
+            && self.has_gp107_graphics()
+            && self.ack_pfifo_sched_error()
+        {
+            waited = runlist_wait_loop(
+                || self.pci_read32_checked(eng_rl_reg),
+                || unsafe { nv_rs_os_busy_us(1) },
+            );
+        }
+        match waited {
             Ok(()) => {
                 self.runlist_pending[rl] = [false; 2];
                 status::OK
@@ -11398,7 +11480,13 @@ impl Engine for LiveEngine {
                 Err(st) => return st,
             };
             if v == u32::MAX || (v & (1 << 20)) != 0 {
-                return status::TIMEOUT;
+                if !self.has_gp107_graphics() || !self.ack_pfifo_sched_error() {
+                    return status::TIMEOUT;
+                }
+                let waited = self.runlist_wait(gpu, runlist);
+                if waited != status::OK {
+                    return waited;
+                }
             }
             self.runlist_pending[rl] = [false; 2];
         }
@@ -11830,7 +11918,16 @@ impl Engine for LiveEngine {
         };
         if nvenc0 {
             if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
-                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, false, false);
+                return self.abandon_nvenc_ctx(
+                    st,
+                    sched,
+                    ctx_phys,
+                    saved_cursor,
+                    false,
+                    false,
+                    channel,
+                    rl_bit,
+                );
             }
         } else {
             self.pramin_zero(ctx_phys, 0x1000);
@@ -11865,6 +11962,8 @@ impl Engine for LiveEngine {
                                     saved_cursor,
                                     true,
                                     true,
+                                    channel,
+                                    rl_bit,
                                 );
                             }
                         }
@@ -11881,6 +11980,8 @@ impl Engine for LiveEngine {
                                 saved_cursor,
                                 may_have_stored,
                                 may_have_stored,
+                                channel,
+                                rl_bit,
                             );
                         }
                     }
@@ -11917,10 +12018,21 @@ impl Engine for LiveEngine {
                     saved_cursor,
                     pte_installed,
                     may_have_stored,
+                    channel,
+                    rl_bit,
                 );
             }
             if let Err(st) = self.flush_bus_checked() {
-                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
+                return self.abandon_nvenc_ctx(
+                    st,
+                    sched,
+                    ctx_phys,
+                    saved_cursor,
+                    pte_installed,
+                    true,
+                    channel,
+                    rl_bit,
+                );
             }
             match self.pramin_read64_checked(slot) {
                 Ok(value) if value == pointer => {}
@@ -11932,6 +12044,8 @@ impl Engine for LiveEngine {
                         saved_cursor,
                         pte_installed,
                         true,
+                        channel,
+                        rl_bit,
                     );
                 }
                 Err(st) => {
@@ -11942,6 +12056,8 @@ impl Engine for LiveEngine {
                         saved_cursor,
                         pte_installed,
                         true,
+                        channel,
+                        rl_bit,
                     );
                 }
             }
@@ -11953,10 +12069,18 @@ impl Engine for LiveEngine {
                     saved_cursor,
                     pte_installed,
                     true,
+                    channel,
+                    rl_bit,
                 );
             }
             return match self.set_encoder_scheduler_mask(sched & !rl_bit) {
-                Ok(()) => status::OK,
+                Ok(()) => {
+                    self.encoder_sched_hold_mask &= !rl_bit;
+                    if self.encoder_sched_hold_mask == 0 {
+                        self.reset_encoder_sched_hold();
+                    }
+                    status::OK
+                }
                 Err(st) => st,
             };
         }
@@ -14203,7 +14327,10 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn channel_retired(&mut self, _gpu: u32) {
+    fn channel_retired(&mut self, gpu: u32, channel: u32) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.channel_retired(gpu, channel);
+        }
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
         crate::uvm_interface_ffi::notify_backing_retirement();
     }
@@ -28330,6 +28457,166 @@ mod tests {
             }),
             "PRI error PBDMA words must not be written back: {writes:?}"
         );
+    }
+
+    #[test]
+    fn video_notify_write_stores_the_16_bit_fields_of_a_notification() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const NOTIFIER: u64 = 0x12_3000;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 74;
+        eng.pci = mock.pci();
+        mock.with(|m| {
+            m.vram.insert(NOTIFIER + 12, 0x5a5a_a5a5);
+            m.vram.insert(NOTIFIER + 16 + 12, 0x1111_2222);
+        });
+        for (offset, value, bytes) in nv_rs_core::rmapi::channel_image::notification(
+            16,
+            [0x0102_0304, 0x0506_0708],
+            0xdead_beef,
+            0x00c0,
+            0xffff,
+        ) {
+            assert_eq!(
+                Engine::video_notify_write(
+                    &mut eng,
+                    74,
+                    NOTIFIER,
+                    offset,
+                    &value.to_le_bytes()[..bytes]
+                ),
+                status::OK
+            );
+        }
+        let word = |at: u64| mock.with(|m| m.vram.get(&(NOTIFIER + at)).copied().unwrap_or(0));
+        assert_eq!(word(16), 0x0102_0304);
+        assert_eq!(word(20), 0x0506_0708);
+        assert_eq!(word(24), 0xdead_beef);
+        assert_eq!(word(28), 0xffff_00c0, "info16 in the low half, status in the high half");
+        assert_eq!(word(12), 0x5a5a_a5a5, "the neighbouring record is untouched");
+        eng.clear_and_free();
+    }
+
+    fn gp107_with_latched_sched_error(mock: &MockPraminGuard, verified: bool) -> LiveEngine {
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        if !verified {
+            eng.gp107_graphics = None;
+        }
+        eng.runlist_pending[0][0] = true;
+        mock.with(|m| {
+            m.pfifo_intr = 1 << 8;
+            m.sched_error_code = 0x0d;
+            m.sched_error_holds_runlists = true;
+            m.hub_fault_status = 0;
+        });
+        eng
+    }
+
+    #[test]
+    fn gp107_runlist_wait_acks_a_latched_sched_error_and_confirms_from_hardware() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, true);
+
+        assert_eq!(
+            Engine::runlist_wait(&mut eng, 74, 0),
+            status::OK,
+            "a latched scheduler error must not hold the runlist until a reboot"
+        );
+        assert!(sched_error_acked(&mock));
+        assert_eq!(eng.runlist_pending[0], [false; 2]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gp107_runlist_begin_acks_a_latched_sched_error_and_confirms_from_hardware() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, true);
+
+        assert_eq!(Engine::runlist_begin(&mut eng, 74, 0), status::OK);
+        assert!(sched_error_acked(&mock));
+        assert_eq!(eng.runlist_pending[0], [false; 2]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gp107_runlist_wait_stays_timed_out_when_the_ack_does_not_release_the_runlist() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, true);
+        mock.with(|m| m.runlist_status = 1 << 20);
+
+        assert_eq!(Engine::runlist_wait(&mut eng, 74, 0), status::TIMEOUT);
+        assert_eq!(Engine::runlist_begin(&mut eng, 74, 0), status::TIMEOUT);
+        assert!(sched_error_acked(&mock));
+        assert!(eng.runlist_pending[0][0], "the update is still unconfirmed");
+        assert_eq!(
+            mock.with(|m| m
+                .reg_writes
+                .iter()
+                .filter(|&&(off, _)| off == 0x2100)
+                .count()),
+            1,
+            "the bit is latched once here, so it is written back once"
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn runlist_wait_without_the_signed_pascal_runtime_writes_no_sched_error_ack() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, false);
+
+        assert_eq!(Engine::runlist_wait(&mut eng, 74, 0), status::TIMEOUT);
+        assert_eq!(Engine::runlist_begin(&mut eng, 74, 0), status::TIMEOUT);
+        assert!(mock.with(|m| m.reg_writes.iter().all(|&(off, _)| off != 0x2100)));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn failed_nvenc_setup_hold_is_released_when_its_channel_retires() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        mock.with(|m| m.sched_disabled = 1 << 2);
+        let rl_bit = 1 << 2;
+        assert_eq!(
+            eng.abandon_nvenc_ctx(status::INVALID_STATE, 0, 0x1000, 0x2000, true, true, 9, rl_bit),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(eng.encoder_sched_hold_channels[0], 9);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+
+        Engine::channel_retired(&mut eng, 74, 9);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+
+        // A second failed channel keeps the hold until it retires too.
+        mock.with(|m| m.sched_disabled = rl_bit);
+        eng.record_encoder_sched_hold(9, rl_bit);
+        eng.record_encoder_sched_hold(10, rl_bit);
+        Engine::channel_retired(&mut eng, 74, 9);
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+        Engine::channel_retired(&mut eng, 74, 10);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+
+        // A failure before the pointer store restores the saved mask immediately.
+        mock.with(|m| m.sched_disabled = rl_bit);
+        assert_eq!(
+            eng.abandon_nvenc_ctx(status::INVALID_STATE, 0, 0x1000, 0x2000, false, false, 11, rl_bit),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
     }
 
     /// [O] A healthy Tesla P40 (10de:1b38) reads `0xbad0_0100` from the interrupt

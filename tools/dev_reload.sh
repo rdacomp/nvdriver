@@ -226,8 +226,17 @@ restore_persistence() {
     fi
 }
 
+prepare_remove_quarantined() {
+    sudo journalctl -k --no-pager --since "$STAMP" 2>/dev/null |
+        grep -q 'nvidia_rs: GP107 runtime quarantined'
+}
+
 report_draining_gpu() {
-    echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
+    if [ "${1:-}" = quarantined ]; then
+        echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime is quarantined; reboot required before reuse or unload." >&2
+    else
+        echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
+    fi
     if [ "$PERSISTED" -ne 0 ]; then
         echo "Restore nvidia-persistenced after the driver and device nodes are usable again." >&2
     fi
@@ -297,7 +306,11 @@ if [ -e /sys/module/nvidia_rs ]; then
     if [ "$initial_binding" != unbound ] && [ -e "$prepare" ]; then
         if ! printf '1\n' | sudo tee "$prepare" >/dev/null; then
             echo "prepare_remove could not confirm GP107 retirement; aborting before alias or PCI unbind." >&2
-            report_draining_gpu
+            if prepare_remove_quarantined; then
+                report_draining_gpu quarantined
+            else
+                report_draining_gpu
+            fi
             exit 1
         fi
         GP107_PREPARED=1

@@ -44,6 +44,10 @@ struct Model {
     published_lpq: Vec<(u8, u8, u8)>,
     /// Optional inspection of an LPQ element before a reply can overwrite it.
     inspect_lpq_post: Option<fn(&[u8])>,
+    /// Fails the 4-byte async status read (`REQUEST_OFFSET + 4` of LPQ element 0).
+    fail_async_status_read: bool,
+    /// Fails the command-head read inside `retire` once, after an async status read.
+    fail_retire_head: bool,
     reply_queue: (Queue, u32),
     fail_head_after_reply: Option<u32>,
     fail_payload_reads: u32,
@@ -74,6 +78,8 @@ impl Model {
             fail_init_done: None,
             published_lpq: Vec::new(),
             inspect_lpq_post: None,
+            fail_async_status_read: false,
+            fail_retire_head: false,
             reply_queue: (Queue::Low, LPQ_HEAD),
             fail_head_after_reply: None,
             fail_payload_reads: 0,
@@ -155,6 +161,10 @@ impl Io for Model {
         {
             return Err(NvStatus(0x999));
         }
+        if self.fail_retire_head && offset == LPQ_HEAD {
+            self.fail_retire_head = false;
+            return Err(NvStatus(0x998));
+        }
         if self.fail_head_after_reply == Some(offset)
             && self.passes != 0
             && self.registers[&MSGQ_HEAD] == self.registers[&MSGQ_TAIL]
@@ -193,6 +203,9 @@ impl Io for Model {
         if offset == LPQ_OFFSET + REQUEST_OFFSET && self.fail_payload_reads != 0 {
             self.fail_payload_reads -= 1;
             return Err(self.payload_error);
+        }
+        if self.fail_async_status_read && offset == LPQ_OFFSET + REQUEST_OFFSET + 4 {
+            return Err(NvStatus(0x997));
         }
         self.trace.push(format!(
             "l:{:x}+{:x}",
@@ -1193,6 +1206,7 @@ fn irq_clear_after_retired_fan_load_keeps_fan_loaded_and_reset_on_stop() {
     let publish = accounting.after_load(
         executed,
         outcome.published,
+        transport.last_execute_unanswered(),
         transport.has_failed(),
     );
     assert!(accounting.fan_loaded);
@@ -1269,6 +1283,7 @@ fn timed_out_transport() -> (Model, Transport, u32) {
 fn a_reply_timeout_cancels_the_sequence_and_keeps_command_memory() {
     let (_model, transport, before) = timed_out_transport();
     assert!(!transport.has_failed());
+    assert!(transport.last_execute_unanswered());
     assert!(command_free(&transport) < before);
     assert_eq!(transport.cancelled_offset(1), Some(0x100));
 }
@@ -5289,6 +5304,84 @@ fn a_retired_async_reply_records_its_firmware_status() {
     assert_eq!(transport.last_async_status(), 0x2a);
     assert_eq!(transport.async_retired(), 1);
     assert!(scratch.iter().all(|byte| *byte == 0xaa));
+}
+
+/// An async reply whose status read fails is already consumed from MSGQ, so
+/// the command memory, ring element and async slot are released anyway.
+#[test]
+fn async_reply_status_read_failure_still_retires_the_command() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.async_record(1).is_some());
+    model.fail_async_status_read = true;
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut scratch),
+        Err(NvStatus(0x997))
+    );
+    assert!(transport.async_record(1).is_none());
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
+    assert_eq!(transport.last_async_status(), 0xff);
+    assert_eq!(transport.async_retired(), 0);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+}
+
+/// A failed command-head read after the async status read still frees the
+/// async slot and keeps the first error.
+#[test]
+fn async_reply_retire_head_failure_still_frees_the_async_slot() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    model.fail_retire_head = true;
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut scratch),
+        Err(NvStatus(0x998))
+    );
+    assert!(transport.async_record(1).is_none());
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+}
+
+/// When both the status read and the head read fail, the first I/O error is
+/// returned and the async reservation is still released.
+#[test]
+fn async_reply_preserves_the_first_error_and_completes_cleanup() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    model.fail_async_status_read = true;
+    model.fail_retire_head = true;
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut scratch),
+        Err(NvStatus(0x997))
+    );
+    assert!(transport.async_record(1).is_none());
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
 }
 
 /// Both non-waiting request forms (`request[0] & 3` 2 and 3) are async;

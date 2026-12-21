@@ -880,11 +880,9 @@ impl FanCurveInfo {
 }
 
 impl EffectiveCurve {
-    /// Evaluates the PMU dual-slope PWM curve at `temp_24_8` (SFXP24.8 °C), returning UFXP16.16.
-    pub fn eval_pwm_16_16(&self, temp_24_8: i32) -> u32 {
-        let min_v = pct_to_ufxp16_16(self.pwm_min_pct);
-        let max_v = pct_to_ufxp16_16(self.pwm_max_pct);
-        let raw = if temp_24_8 <= self.tj_mid_24_8 {
+    /// Unclamped dual-slope PWM duty at `temp_24_8`, before the cooler bounds.
+    fn raw_pwm_16_16(&self, temp_24_8: i32) -> u64 {
+        if temp_24_8 <= self.tj_mid_24_8 {
             let dt = (self.tj_mid_24_8 - temp_24_8) as u64;
             let delta = (dt * u64::from(self.pwm_slope0_8_24)) >> 16;
             u64::from(self.pwm_mid_16_16).saturating_sub(delta)
@@ -892,8 +890,15 @@ impl EffectiveCurve {
             let dt = (temp_24_8 - self.tj_mid_24_8) as u64;
             let delta = (dt * u64::from(self.pwm_slope1_8_24)) >> 16;
             u64::from(self.pwm_mid_16_16).saturating_add(delta)
-        };
-        raw.clamp(u64::from(min_v), u64::from(max_v)) as u32
+        }
+    }
+
+    /// Evaluates the PMU dual-slope PWM curve at `temp_24_8` (SFXP24.8 °C), returning UFXP16.16.
+    pub fn eval_pwm_16_16(&self, temp_24_8: i32) -> u32 {
+        let min_v = pct_to_ufxp16_16(self.pwm_min_pct);
+        let max_v = pct_to_ufxp16_16(self.pwm_max_pct);
+        self.raw_pwm_16_16(temp_24_8)
+            .clamp(u64::from(min_v), u64::from(max_v)) as u32
     }
 
     /// Evaluates the PMU dual-slope PWM curve at integer `temp_c`, returning rounded `0..=100` %.
@@ -901,11 +906,9 @@ impl EffectiveCurve {
         ufxp16_16_to_pct_round(self.eval_pwm_16_16(i32::from(temp_c) << 8))
     }
 
-    /// Evaluates the PMU dual-slope RPM curve at `temp_24_8` (SFXP24.8 °C), returning RPM.
-    pub fn eval_rpm(&self, temp_24_8: i32) -> u32 {
-        let min_r = u64::from(self.rpm_min);
-        let max_r = u64::from(self.rpm_max);
-        let raw = if temp_24_8 <= self.tj_mid_24_8 {
+    /// Unclamped dual-slope RPM at `temp_24_8`, before the cooler bounds.
+    fn raw_rpm(&self, temp_24_8: i32) -> u64 {
+        if temp_24_8 <= self.tj_mid_24_8 {
             let dt = (self.tj_mid_24_8 - temp_24_8) as u64;
             let delta = (dt * u64::from(self.rpm_slope0_24_8)) >> 16;
             u64::from(self.rpm_mid).saturating_sub(delta)
@@ -913,8 +916,14 @@ impl EffectiveCurve {
             let dt = (temp_24_8 - self.tj_mid_24_8) as u64;
             let delta = (dt * u64::from(self.rpm_slope1_24_8)) >> 16;
             u64::from(self.rpm_mid).saturating_add(delta)
-        };
-        raw.clamp(min_r, max_r) as u32
+        }
+    }
+
+    /// Evaluates the PMU dual-slope RPM curve at `temp_24_8` (SFXP24.8 °C), returning RPM.
+    pub fn eval_rpm(&self, temp_24_8: i32) -> u32 {
+        let min_r = u64::from(self.rpm_min);
+        let max_r = u64::from(self.rpm_max);
+        self.raw_rpm(temp_24_8).clamp(min_r, max_r) as u32
     }
 
     /// Populates `out` with an ABI-stable summary of this effective curve for dmesg/hwmon.
@@ -1038,14 +1047,21 @@ fn merge_custom_with_vbios(
         }
     };
 
-    // Fast path: if the custom curve never exceeds VBIOS PWM or RPM on the half-degree
-    // samples the fit uses (`h << 7`), or at a VBIOS knot, preserve the exact VBIOS curve.
-    // Integer degrees alone miss a segment that ties at the knots and rises between them.
+    // Fast path: if the custom curve never exceeds VBIOS PWM or RPM on the
+    // half-degree samples the fit uses (`h << 7`), at a VBIOS knot, or at a
+    // segment/clamp breakpoint, preserve the exact VBIOS curve. Integer degrees
+    // alone miss a segment that ties at the knots and rises between them, and a
+    // stock clamp can hide the crossing between the half-degree samples (e.g.
+    // a 5 % cooler floor, stock 55/56/70 °C knots at 0/50/50 % and user
+    // "55:5,56:10": 3380 vs 3277 at 55.03125 °C).
+    let min_v = pct_to_ufxp16_16(vbios.pwm_min_pct);
+    let max_v = pct_to_ufxp16_16(vbios.pwm_max_pct);
+    let exceeds =
+        |t: i32| target_pwm(t) > vbios.eval_pwm_16_16(t) || target_rpm(t) > vbios.eval_rpm(t);
     let mut exceeds_vbios = false;
     let mut h = 0i32;
     while h <= MAX_SAMPLE_C * 2 {
-        let t = h << 7;
-        if target_pwm(t) > vbios.eval_pwm_16_16(t) || target_rpm(t) > vbios.eval_rpm(t) {
+        if exceeds(h << 7) {
             exceeds_vbios = true;
             break;
         }
@@ -1053,9 +1069,65 @@ fn merge_custom_with_vbios(
     }
     if !exceeds_vbios {
         for &kt in vbios_knots {
-            if target_pwm(kt) > vbios.eval_pwm_16_16(kt) || target_rpm(kt) > vbios.eval_rpm(kt) {
+            if exceeds(kt) {
                 exceeds_vbios = true;
                 break;
+            }
+        }
+    }
+    let max_t = MAX_SAMPLE_C << 8;
+    // Clamp breakpoints: the stock PWM/RPM curve leaving its floor (its
+    // unclamped value first reaching the cooler minimum) and the user PWM
+    // curve reaching the cooler maximum. Check the breakpoint and its
+    // predecessor, since the fixed-point stock value steps across the floor
+    // between adjacent 1/256 °C samples.
+    if !exceeds_vbios && min_v > 0 {
+        let floor = u64::from(min_v);
+        if vbios.raw_pwm_16_16(0) < floor && vbios.raw_pwm_16_16(max_t) >= floor {
+            let (mut lo, mut hi) = (0i32, max_t);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if vbios.raw_pwm_16_16(mid) >= floor {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if exceeds(lo) || (lo > 0 && exceeds(lo - 1)) {
+                exceeds_vbios = true;
+            }
+        }
+    }
+    if !exceeds_vbios && vbios.rpm_min > 0 {
+        let floor = u64::from(vbios.rpm_min);
+        if vbios.raw_rpm(0) < floor && vbios.raw_rpm(max_t) >= floor {
+            let (mut lo, mut hi) = (0i32, max_t);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if vbios.raw_rpm(mid) >= floor {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if exceeds(lo) || (lo > 0 && exceeds(lo - 1)) {
+                exceeds_vbios = true;
+            }
+        }
+    }
+    if !exceeds_vbios && max_v > min_v {
+        if curve.eval_pwm_16_16(max_t, vbios.pwm_min_pct, vbios.pwm_max_pct) >= max_v {
+            let (mut lo, mut hi) = (0i32, max_t);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if curve.eval_pwm_16_16(mid, vbios.pwm_min_pct, vbios.pwm_max_pct) >= max_v {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if exceeds(lo) || (lo > 0 && exceeds(lo - 1)) {
+                exceeds_vbios = true;
             }
         }
     }
@@ -1659,13 +1731,17 @@ impl FanLoadAccounting {
     /// Record one LOAD `execute_on`.
     ///
     /// `submitted` is `Transport::last_execute_published` (the doorbell store
-    /// completed). `Ok(true)` publishes the hwmon summary. `Ok(false)` is a
-    /// rejected load with the transport still usable. `Err` aborts the caller;
-    /// `fan_loaded` may already be set.
+    /// completed); `unanswered` is `Transport::last_execute_unanswered` (the
+    /// published request timed out before its reply). `Ok(true)` publishes the
+    /// hwmon summary. `Ok(false)` is a rejected load, or a published LOAD whose
+    /// reply timed out, with the transport still usable; in the unanswered
+    /// case `fan_loaded` stays set because the firmware may still load the
+    /// policy. `Err` aborts the caller; `fan_loaded` may already be set.
     pub fn after_load(
         &mut self,
         executed: Result<NvStatus, NvStatus>,
         submitted: bool,
+        unanswered: bool,
         transport_failed: bool,
     ) -> Result<bool, NvStatus> {
         match executed {
@@ -1680,6 +1756,13 @@ impl FanLoadAccounting {
                 Ok(true)
             }
             Ok(status) if transport_failed => Err(status),
+            Ok(status) if status == NvStatus(0x65) && submitted && unanswered => {
+                // A published LOAD whose reply never arrived: firmware may
+                // still apply the policy, so keep ownership without
+                // publishing the hwmon summary.
+                self.fan_loaded = true;
+                Ok(false)
+            }
             Ok(_) => {
                 self.fan_loaded = false;
                 Ok(false)
@@ -2527,6 +2610,91 @@ mod tests {
         assert_ne!(eff, stock_applied);
         assert!(eff.eval_pwm_16_16(half) >= user_half);
         assert_dominates_vbios_and_user(&tables, &curve);
+    }
+
+    #[test]
+    fn stock_fast_path_falls_through_when_fixed_point_sample_exceeds_vbios() {
+        // Knots 55/56/70 °C at PWM 0/50/50 %, cooler floor 5 %, user "55:5,56:10".
+        // Every integer and half-degree sample is at or below stock, but at
+        // 55.03125 °C the stock curve is still clamped to the 5 % floor (3277)
+        // while the custom curve already asks for 3380.
+        let mut cooler_tbl = std::vec::Vec::from(OUR_VBIOS_COOLER_TABLE);
+        cooler_tbl[4 + 2] = 5;
+        let mut policy_tbl = std::vec::Vec::from(OUR_VBIOS_POLICY_TABLE);
+        policy_tbl[5 + 0x11] = 0;
+        policy_tbl[5 + 0x12] = 50;
+        policy_tbl[5 + 0x13] = 50;
+        for (off, c) in [(0x15, 55i16), (0x19, 56i16), (0x1d, 70i16)] {
+            policy_tbl[5 + off..5 + off + 2].copy_from_slice(&(c * 32).to_le_bytes());
+        }
+        let rom = build_synthetic_rom(&cooler_tbl, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        let curve = FanCurve::parse("55:5,56:10").unwrap();
+        let vbios = tables.vbios_curve();
+        let floor = pct_to_ufxp16_16(vbios.pwm_min_pct);
+        let between = (55 << 8) + 8; // 55.03125 °C, 1/256 °C units.
+        for t in (0..=(MAX_SAMPLE_C << 8)).step_by(1 << 7) {
+            let user = curve.eval_pwm_16_16(t, vbios.pwm_min_pct, vbios.pwm_max_pct);
+            let stock = vbios.eval_pwm_16_16(t);
+            assert!(
+                user <= stock,
+                "half-degree sample {t} exceeds stock: user={user} stock={stock}"
+            );
+        }
+        assert_eq!(
+            curve.eval_pwm_16_16(between, vbios.pwm_min_pct, vbios.pwm_max_pct),
+            3380
+        );
+        assert_eq!(vbios.eval_pwm_16_16(between), floor);
+        assert_eq!(floor, 3277);
+
+        let eff = tables.with_custom_curve(&curve).effective_curve();
+        let mut stock_applied = vbios;
+        stock_applied.is_custom = true;
+        assert_ne!(eff, stock_applied);
+        assert!(eff.eval_pwm_16_16(between) >= 3380);
+        assert_dominates_vbios_and_user(&tables, &curve);
+    }
+
+    #[test]
+    fn published_load_timeout_keeps_fan_ownership_without_publishing_summary() {
+        let mut accounting = FanLoadAccounting::default();
+        assert_eq!(
+            accounting.after_load(Ok(NvStatus(0x65)), true, true, false),
+            Ok(false)
+        );
+        assert!(accounting.fan_loaded);
+        assert!(!accounting.reset_on_stop);
+        assert_eq!(accounting.after_release(Ok(())), Ok(()));
+        assert!(!accounting.fan_loaded);
+
+        // A clean firmware rejection still drops ownership.
+        let mut rejected = FanLoadAccounting::default();
+        assert_eq!(
+            rejected.after_load(Ok(NvStatus::NOT_SUPPORTED), true, false, false),
+            Ok(false)
+        );
+        assert!(!rejected.fan_loaded);
+        // An acknowledged firmware timeout status is a clean rejection.
+        let mut acknowledged = FanLoadAccounting::default();
+        assert_eq!(
+            acknowledged.after_load(Ok(NvStatus(0x65)), true, false, false),
+            Ok(false)
+        );
+        assert!(!acknowledged.fan_loaded);
+        // A timeout before publication is not a pending LOAD.
+        let mut unpublished = FanLoadAccounting::default();
+        assert_eq!(
+            unpublished.after_load(Ok(NvStatus(0x65)), false, true, false),
+            Ok(false)
+        );
+        assert!(!unpublished.fan_loaded);
     }
 
     #[test]
