@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
@@ -2547,8 +2548,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
     #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
-        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+    let posted_vram = if runtime
+        && matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
+        )
+    {
+        // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
+        // returns a read-only (0400) module parameter that is fixed once the module is loaded.
+        let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+        crate::devinit_bringup::gp104_runtime_vram(
+            &mut guard,
+            lease.device()?,
+            allow_unverified,
+            &legacy_fw,
+        )?
     } else {
         None
     };
@@ -2680,6 +2697,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
                 .map_err(status_errno)?;
         }
+        // GM10x (GM107/GM108) lacks GM20x's per-VAS big-page bit (0x100c80 bit 11) and
+        // selects 128 KiB big pages globally at init (`_nv045759rm`, #1337): clear `0x100c80`
+        // bit 0 and set broadcast LTC `0x17e264` bit 1 before any page directory is bound.
+        if runtime && profile.id.is_maxwell_gen1() {
+            nv_rs_core::gpu::legacy_hal::mmu_v1::init_gm10x_big_page_128k(
+                profile.id,
+                &mut McRegisters(&mut guard),
+            )
+            .map_err(status_errno)?;
+        }
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
@@ -2732,10 +2759,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             && fecs_size != u32::MAX
             && (fecs_size & 0xffff_0000) != 0xbadf_0000
         {
-            // Trigger golden GR context save via FECS when FECS responded with a valid image size.
-            let save_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
+            // Existing pre-GSP bring-up pushes FECS method 0x04 (`halt_pipeline`, not
+            // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
+            // Keep the wire sequence unchanged until stock 580 evidence settles whether 0x04
+            // should be dropped (#1918); full golden-save bring-up is tracked separately.
+            let halt_ops =
+                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
+            let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
             u64::from(fecs_size)
         } else {
             0x18_0000

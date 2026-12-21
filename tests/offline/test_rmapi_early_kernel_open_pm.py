@@ -19,8 +19,8 @@ NAMES = [
     "int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)\n{",
     "static u64 nv_rs_rmapi_attachment(int minor)\n{",
     "bool nv_rs_rmapi_kernel_gpu_starts(u32 gpu_id)\n{",
-    "int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment)\n{",
-    "void nv_rs_rmapi_kernel_close_gpu(u64 attachment)\n{",
+    "int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client, u64 *attachment)\n{",
+    "void nv_rs_rmapi_kernel_close_gpu(u64 attachment, bool external_client)\n{",
     "static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file *file)\n{",
     "static int nv_rs_rmapi_release(struct inode *inode, struct file *file)\n{",
     "static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)\n{",
@@ -50,6 +50,7 @@ static void test_unlock(void *lock);
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define atomic_read(a) (*(a))
+#define smp_store_release(p, v) (*(p) = (v))
 #define atomic_set(a, v) (*(a) = (v))
 #define atomic_inc(a) (++*(a))
 #define atomic_dec_and_test(a) (--*(a) == 0)
@@ -66,6 +67,7 @@ struct nv_rs_rmapi_gpu_node {
     bool live; struct pci_dev *pdev; struct nv_rs_gpu_owner *owner;
     atomic_t runtime_start_users, pm_refs;
     unsigned generation; bool is_platform;
+    bool dyn_bar1_runtime_live, dyn_bar1_configured; u64 dyn_bar1_static_end;
     struct device *dev; int misc; void *read32, *cookie; void (*release)(void *cookie);
 };
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
@@ -92,6 +94,8 @@ static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o)
 static int nv_rs_rmapi_gpu_minor(void *s, u32 d, u8 b, u8 l) { (void)s; (void)d; (void)b; (void)l; return 1; }
 static int nv_rs_rmapi_gpu_open(void *s, u32 m) { (void)s; (void)m; return open_rc; }
 static void nv_rs_rmapi_gpu_release(void *s, u32 m) { (void)s; (void)m; }
+#define WARN_ON(c) ((void)(c))
+static int nv_rs_rmapi_gpu_external_client(void *s, u32 m, int open) { (void)s; (void)m; (void)open; return 0; }
 static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *n, u32 m) { (void)n; (void)m; }
 
 struct inode { int unused; };
@@ -152,7 +156,10 @@ static void nv_rs_dmabuf_revoke_pdev(struct pci_dev *p, struct nv_rs_dmabuf_remo
 static void nv_rs_dmabuf_flush_unpins(void) {}
 static void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *p) { (void)p; }
 static void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *r) { (void)r; }
-static void nv_rs_modeset_unregister_gpu(u32 g) { (void)g; }
+static bool nv_rs_modeset_unregister_gpu(u32 g) { (void)g; return false; }   /* no modeset open */
+static bool nv_rs_modeset_retire_gpu(u32 g) { (void)g; return true; }
+#define pr_err(...) ((void)0)
+#define msleep(ms) ((void)(ms))
 static void nv_rs_rmapi_gpu_remove(void *s, u32 d, u8 b, u8 l) { (void)s; (void)d; (void)b; (void)l; }
 static u32 nv_rs_gpu_slot_deactivate(u32 m) { return nv_rs_rmapi_gpu_nodes[m].generation + 1; }
 static void nv_rs_rmapi_revoke_gpu_userd(int m, u32 g) { (void)m; (void)g; }
@@ -189,7 +196,7 @@ static void rebind(u32 mode, int close_in_removal)
 
     *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu, .dev = &gpu.dev, .owner = &owner };
     removal_releases_file = close_in_removal;
-    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &old_at));
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, false, &old_at));
     assert(!nv_rs_rmapi_gpu_open_index(1, NULL, &old_file));
     assert(gpu.dev.usage == 2 * held && node->pm_refs == 2 * held);
     nv_rs_rmapi_node_gpu_remove_dev(0, 1, 0, &gpu);
@@ -198,14 +205,14 @@ static void rebind(u32 mode, int close_in_removal)
     node->live = true;
     node->pdev = &gpu;
     node->owner = &owner;
-    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, false, &at));
     assert(!nv_rs_rmapi_gpu_open_index(1, NULL, &new_file));
     assert(at != old_at && gpu.dev.usage == 2 * held);
-    nv_rs_rmapi_kernel_close_gpu(old_at);
+    nv_rs_rmapi_kernel_close_gpu(old_at, false);
     if (!close_in_removal)
         assert(!nv_rs_rmapi_release(NULL, &old_file));
     assert(gpu.dev.usage == 2 * held && node->pm_refs == 2 * held);
-    nv_rs_rmapi_kernel_close_gpu(at);
+    nv_rs_rmapi_kernel_close_gpu(at, false);
     assert(gpu.dev.usage == held);
     assert(!nv_rs_rmapi_release(NULL, &new_file));
     assert(gpu.dev.usage == 0 && gpu.dev.refs == 0 && pci.refs == 0 && node->pm_refs == 0);
@@ -231,7 +238,7 @@ static void failed_open(struct pci_dev *gpu, int expected)
     struct file file = { 0 };
     u64 at = 0;
 
-    assert(nv_rs_rmapi_kernel_open_gpu(0x100, &at) == expected);
+    assert(nv_rs_rmapi_kernel_open_gpu(0x100, false, &at) == expected);
     assert(gpu->dev.usage == 0 && gpu->dev.refs == 0);
     assert(nv_rs_rmapi_gpu_open_index(1, NULL, &file) == expected);
     assert(gpu->dev.usage == 0 && gpu->dev.refs == 0);
@@ -250,9 +257,9 @@ static void run(u32 mode)
 
     *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu };
     assert(!nv_rs_rmapi_kernel_gpu_starts(0x100));
-    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));    /* stays open over the attach */
-    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));    /* closed before the attach */
-    nv_rs_rmapi_kernel_close_gpu(at);
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, false, &at));    /* stays open over the attach */
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, false, &at));    /* closed before the attach */
+    nv_rs_rmapi_kernel_close_gpu(at, false);
     assert(gpu.dev.usage == 0);
     assert(!nv_rs_rmapi_node_gpu_runtime(&gpu, &owner));
     assert(gpu.dev.usage == held);                  /* RTD3 on: the early open now holds D0 */
@@ -260,12 +267,12 @@ static void run(u32 mode)
     engines = false;                                /* runtime_engines=0 */
     assert(!nv_rs_rmapi_kernel_gpu_starts(0x100));
     engines = true;
-    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, false, &at));
     assert(gpu.dev.usage == 2 * held);
-    nv_rs_rmapi_kernel_close_gpu(at);
-    nv_rs_rmapi_kernel_close_gpu(at);
+    nv_rs_rmapi_kernel_close_gpu(at, false);
+    nv_rs_rmapi_kernel_close_gpu(at, false);
     assert(gpu.dev.usage == 0 && node->pm_refs == 0 && gpu.dev.refs == 0);
-    nv_rs_rmapi_kernel_close_gpu(at);            /* an extra close never underflows */
+    nv_rs_rmapi_kernel_close_gpu(at, false);            /* an extra close never underflows */
     assert(gpu.dev.usage == 0 && node->runtime_start_users == 0);
 
     start_rc = -EPROTO;
@@ -280,13 +287,13 @@ static void run(u32 mode)
 
     /* a failed resume, or a removed PCI owner, fails the open and leaks no reference */
     pci.fail = -EIO;
-    assert(nv_rs_rmapi_kernel_open_gpu(0x100, &at) == (mode ? -EIO : 0));
+    assert(nv_rs_rmapi_kernel_open_gpu(0x100, false, &at) == (mode ? -EIO : 0));
     if (!mode)
-        nv_rs_rmapi_kernel_close_gpu(at);
+        nv_rs_rmapi_kernel_close_gpu(at, false);
     owner.pci = NULL;
-    assert(nv_rs_rmapi_kernel_open_gpu(0x100, &at) == (mode ? -ENODEV : 0));
+    assert(nv_rs_rmapi_kernel_open_gpu(0x100, false, &at) == (mode ? -ENODEV : 0));
     if (!mode)
-        nv_rs_rmapi_kernel_close_gpu(at);
+        nv_rs_rmapi_kernel_close_gpu(at, false);
     assert(gpu.dev.usage == 0 && gpu.dev.refs == 0 && pci.refs == 0);
     assert(node->pm_refs == 0 && node->runtime_start_users == 0);
 
@@ -296,20 +303,20 @@ static void run(u32 mode)
     *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu };
     attach_gpu = &gpu;
     attach_owner = &owner;
-    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, false, &at));
     assert(node->owner == &owner && gpu.dev.usage == held);
-    nv_rs_rmapi_kernel_close_gpu(at);
+    nv_rs_rmapi_kernel_close_gpu(at, false);
     assert(gpu.dev.usage == 0 && gpu.dev.refs == 0 && pci.refs == 0);
     assert(node->pm_refs == 0 && node->runtime_start_users == 0);
 
     /* an open taken before the attach and still held at removal is released there, and only there */
     *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu, .dev = &gpu.dev };
     removal_releases_file = 0;
-    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, false, &at));
     assert(!nv_rs_rmapi_node_gpu_runtime(&gpu, &owner) && gpu.dev.usage == held);
     nv_rs_rmapi_node_gpu_remove_dev(0, 1, 0, &gpu);
     assert(gpu.dev.usage == 0 && !nv_rs_rmapi_kernel_gpu_starts(0x100));
-    nv_rs_rmapi_kernel_close_gpu(at);
+    nv_rs_rmapi_kernel_close_gpu(at, false);
     assert(gpu.dev.usage == 0 && node->pm_refs == 0);
 }
 

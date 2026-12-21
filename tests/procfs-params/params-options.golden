@@ -22,7 +22,7 @@ S0ixPowerManagementVideoMemoryThreshold: 256
 DynamicPowerManagement: 1
 DynamicPowerManagementVideoMemoryThreshold: 77
 RegisterPCIDriver: 1
-EnablePCIERelaxedOrderingMode: 0
+EnablePCIERelaxedOrderingMode: 1
 EnableResizableBar: 0
 EnableGpuFirmware: 18
 EnableGpuFirmwareLogs: 2

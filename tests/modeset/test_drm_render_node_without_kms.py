@@ -52,11 +52,15 @@ struct minor { int index; };
 struct drm_device { void *dev_private; struct device *parent; struct minor *primary; int refs; bool unplugged; };
 struct caps { void *os_device_ptr; u32 display_present, generic_page_kind, page_kind_generation, sector_layout; };
 struct crtc { int base; };
+struct completion { bool done; };
+#define init_completion(c) ((c)->done = false)
+#define init_waitqueue_head(q) ((void)(q))
 struct nv_rs_drm_device {
     struct list_head link; u32 gpu_id, num_heads, num_connectors; struct nv_rs_kms_device *kms_dev;
     struct caps caps; struct pci_dev *pdev; struct platform_device *plat_dev; struct drm_device *dev;
     bool mode_config_inited, removing, is_placeholder; struct crtc crtcs[1];
     int master_lock, master_pid; uint64_t master_start_time; struct drm_file *active_master_file; void *active_master_filp;
+    int gem_lock, semsurf_cancels_wq; struct list_head gem_list; struct completion kms_detached;
 };
 static struct nv_rs_drm_device *listed;
 static int nv_rs_drm_reg_lock, nv_rs_drm_list_lock, nv_rs_drm_devices;
@@ -159,6 +163,7 @@ enum { NV_GEM_OBJECT_NVKMS, NV_GEM_OBJECT_DMABUF, NV_GEM_OBJECT_USERMEMORY, NV_G
 struct nv_rs_gem_object {
     struct drm_gem_object base; struct nv_rs_drm_device *nv_dev; int kind; struct nv_rs_kms_memory *kms_mem;
     struct sg_table *import_sgt;
+    bool tracked, kms_disowned; struct list_head dev_link; struct sg_table *fbdev_sgt;
 };
 #define to_nv_gem(o) ((struct nv_rs_gem_object *)(o))
 static const int nv_rs_gem_object_funcs;
@@ -183,6 +188,31 @@ static int nv_rs_drm_validate_gem_export_dmabuf(u8 m, u32 p, u32 t, u64 a, u64 s
 }
 static void nv_rs_drm_setup_fbdev(struct drm_device *d) { (void)d; }
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *d);
+static void nv_rs_drm_clear_master(struct nv_rs_drm_device *nv_dev);
+/* The SRCU section of nv_rs_kms_enter()/nv_rs_kms_exit(): single-threaded here. */
+static int nv_rs_kms_srcu;
+#define srcu_read_lock(s) ((void)(s), 0)
+#define srcu_read_unlock(s, i) ((void)(s), (void)(i))
+/* GEM objects are not put on the device's list (list_add_tail is the DRM device list here), so the removal's
+ * detach has none to visit and a free never waits for it. */
+static void nv_rs_gem_track(struct nv_rs_gem_object *g) { (void)g; }
+#define wait_for_completion(c) abort()
+/* PRIME imports have no KMS memory, and no fbdev buffer exists */
+static void nv_rs_gem_release_kms(struct nv_rs_gem_object *g, struct nv_rs_kms_device *k) { (void)k; assert(!g->kms_mem); }
+#define DMA_TO_DEVICE 1
+#define dma_unmap_sgtable(d, s, dir, a) abort()
+#define sg_free_table(s) abort()
+/* The removal's KMS detach (nv_rs_drm_detach_kms) without GEM objects: the device goes at the unplug. */
+static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
+{
+    struct nv_rs_kms_device *k = nv_dev->kms_dev;
+
+    if (!k)
+        return;
+    nv_dev->kms_dev = NULL;
+    nv_dev->kms_detached.done = true;
+    nv_kms.close_device(k);
+}
 @FUNCTION@
 static void drop(struct nv_rs_drm_device *d) { listed = NULL; free(d); }
 
@@ -340,6 +370,8 @@ class RenderNodeWithoutKms(unittest.TestCase):
         dmabuf = free_object.index("} else if (nv_gem->kind == NV_RS_GEM_DMABUF)")
         create = function(source, "nv_rs_gem_create_nvkms")
         functions = [
+            function(source, "nv_rs_kms_enter"),
+            function(source, "nv_rs_kms_exit"),
             function(source, "nv_rs_drm_unplug_locked"),
             function(source, "nv_rs_drm_register_gpu"),
             function(source, "nv_rs_drm_issuer_id"),
@@ -354,7 +386,7 @@ class RenderNodeWithoutKms(unittest.TestCase):
             *(function(source, f"nv_rs_ioctl_{n}") for n in ("get_dev_info", "dmabuf_supported", "fence_supported")),
             # the rest of it needs a KMS device
             create[:create.index("\tmem = nv_kms.")] + "\t(void)size; (void)block_linear; (void)compressible;"
-            " (void)flags; (void)mem; (void)nv_gem; (void)ret;\n\tabort();\n}\n",
+            " (void)flags; (void)mem; (void)ret;\n\tabort();\n" + create[create.index("out:\n"):],
             function(source, "nv_rs_dumb_create"),
             function(source, "nv_rs_gem_prime_import_sg_table"),
             # only the arm of an imported buffer
