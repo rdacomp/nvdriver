@@ -16,10 +16,14 @@ HOOKS = r'''
 make() { :; }
 mokutil() { return 1; }
 mountpoint() { return 1; }
-rebind_gpu() {
-  local driver=/sys/bus/pci/drivers/nvidia_rs bdf=0000:01:00.0
+replace_gpu_binding() {
+  local driver=/sys/bus/pci/drivers/nvidia_rs bdf=$1
   rm -rf "$driver/$bdf"
   mkdir -p "$driver/$bdf"
+}
+rebind_gpu() {
+  local driver=/sys/bus/pci/drivers/nvidia_rs bdf=0000:01:00.0
+  replace_gpu_binding "$bdf"
   touch "$driver/$bdf/prepare_remove"
 }
 # install.sh reads the nvidia-persistenced state before touching a device.
@@ -50,12 +54,14 @@ journalctl() {
 }
 dmesg() { return 0; }
 # install.sh saves each GPU's minor through tools/nvdriver_gpu_minor.py run
-# under timeout, which execs sudo directly. The fixture has one GPU, minor 0.
+# under timeout, which execs sudo directly. The fixture reports minor 0 unless
+# /work/minors/<bdf> sets one.
 timeout() {
   case "$*" in
     *"/tools/nvdriver_gpu_minor.py "*)
       if [ "${REBIND_DURING_SNAPSHOT:-}" = 1 ]; then rebind_gpu; fi
-      echo 0 ;;
+      local bdf=${*: -1}
+      if [ -f "/work/minors/$bdf" ]; then cat "/work/minors/$bdf"; else echo 0; fi ;;
     *) printf 'unexpected:timeout %s\n' "$*" >> /work/events; return 98 ;;
   esac
 }
@@ -101,6 +107,11 @@ sudo() {
           local bdf=${2#/sys/bus/pci/drivers/nvidia_rs/}
           bdf=${bdf%/prepare_remove}
           printf 'prepare:%s\n' "$bdf" >> /work/events
+          if [ "${REPLACE_LEGACY_ON_PREPARE:-}" = "$bdf" ] && [ ! -e /work/legacy-replaced ]; then
+            replace_gpu_binding 0000:01:00.0
+            printf '2\n' > /work/minors/0000:01:00.0
+            touch /work/legacy-replaced
+          fi
           if [ "${FAIL_PREPARE:-}" = 1 ] || [ "${FAIL_PREPARE:-}" = "$bdf" ]; then
             return 1
           fi
@@ -142,16 +153,22 @@ sudo() {
 
 @unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
 class InstallPrepareRollback(unittest.TestCase):
-    def exercise(self, devices=('0000:01:00.0',), keep_loaded='', fail_prepare='',
-                 fail_unbind_once='', reboot_bdf='', sticky_bind='0',
-                 persistenced_active='0', aliases='0', rebind_during_snapshot='0',
-                 rebind_after_snapshot='0', rebind_on_alias_unmount='0'):
+    def exercise(self, devices=('0000:01:00.0',), legacy=(), minors=None,
+                 keep_loaded='', fail_prepare='', fail_unbind_once='',
+                 reboot_bdf='', sticky_bind='0', persistenced_active='0',
+                 aliases='0', rebind_during_snapshot='0',
+                 rebind_after_snapshot='0', rebind_on_alias_unmount='0',
+                 replace_legacy_on_prepare=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
+            (work / 'minors').mkdir()
+            for bdf, minor in (minors or {}).items():
+                (work / 'minors' / bdf).write_text(f'{minor}\n')
             for bdf in devices:
                 (driver / bdf).mkdir(parents=True)
-                (driver / bdf / 'prepare_remove').touch()
+                if bdf not in legacy:
+                    (driver / bdf / 'prepare_remove').touch()
             (work / 'modules').write_text('nvidia_rs 4096 1\n')
             (work / 'events').touch()
             (work / 'hooks.sh').write_text(HOOKS)
@@ -175,6 +192,7 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'REBIND_DURING_SNAPSHOT', rebind_during_snapshot,
                        '--setenv', 'REBIND_AFTER_SNAPSHOT', rebind_after_snapshot,
                        '--setenv', 'REBIND_ON_ALIAS_UNMOUNT', rebind_on_alias_unmount,
+                       '--setenv', 'REPLACE_LEGACY_ON_PREPARE', replace_legacy_on_prepare,
                        '--setenv', 'BUILD_BRIDGES', '0',
                        '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                        '--setenv', 'EXTRACT_FIRMWARE', '0',
@@ -219,6 +237,24 @@ class InstallPrepareRollback(unittest.TestCase):
         self.assertIn('umount:/dev/nvidia0', events)
         self.assertTrue(any(e.startswith('alias-bind:') for e in events))
         self.assertFalse([e for e in events if e.startswith(('prepare:', 'unbind:', 'bind:'))])
+
+    def test_legacy_binding_change_before_detach_aborts_and_keeps_replacement(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0', '0000:02:00.0'),
+            legacy=('0000:01:00.0',),
+            minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+            replace_legacy_on_prepare='0000:02:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: PCI binding changed since the rollback snapshot for '
+            '0000:01:00.0. Retry installation.',
+            proc.stderr,
+        )
+        self.assertIn('prepare:0000:02:00.0', events)
+        self.assertIn('unbind:0000:02:00.0', events)
+        self.assertNotIn('unbind:0000:01:00.0', events)
+        self.assertNotIn('bind:0000:01:00.0', events)
 
     def test_prepare_failure_says_reboot_when_the_driver_reported_it(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0')

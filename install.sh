@@ -942,6 +942,12 @@ for dev in "${bound[@]}"; do
 done
 for dev in "${bound[@]}"; do
   [ -e "$dev" ] || continue
+  # Rollback restores the saved minor and alias layout; never detach a
+  # binding that replaced the snapshotted one.
+  if ! binding_matches_snapshot "$dev"; then
+    echo "ABORT: PCI binding changed since the rollback snapshot for ${dev##*/}. Retry installation." >&2
+    exit 1
+  fi
   [ ! -e "$dev/prepare_remove" ] || continue
   legacy_unbind_attempts+=("$dev")
   printf '%s\n' "${dev##*/}" | sudo tee "${dev%/*}/unbind" >/dev/null 2>&1 || true
