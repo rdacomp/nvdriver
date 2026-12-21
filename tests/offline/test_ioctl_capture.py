@@ -148,7 +148,7 @@ static void alloc(unsigned size, uint32_t cls, uint32_t len, uint64_t ptr) {
 int main(void) {
     pthread_once(&ioctl_once, resolve_real_ioctl);
     real_ioctl = reply;
-    unsigned char params[32];
+    unsigned char params[64];
     memset(params, 0x5a, sizeof params);
     uint64_t ptr = (uintptr_t)params;
     alloc(32, 0x05, 0, ptr);
@@ -166,7 +166,7 @@ int main(void) {
             rows = [json.loads(line) for line in trace.read_text().splitlines()]
             for field, first in (("pin", "5a"), ("pout", "a5")):
                 block = first + "5a" * 23
-                self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], None, None])
+                self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], first + "5a" * 55, None])
 
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
@@ -1059,6 +1059,166 @@ int main(void) {
             self.assertEqual(score_metrics["payload_exact_matches"], 0)
             self.assertIsNone(score_metrics["payload_byte_match_rate_pct"])
 
+    def test_output_path_expansion_refuses_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "expand.c", root / "expand"
+            # The shim's helpers are static: compile them into the probe.
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "int main(void) { open_capture_out(); return out ? 0 : 3; }\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+
+            def run(path: str) -> subprocess.CompletedProcess:
+                return subprocess.run([str(probe_bin)], env=dict(os.environ, NV_CAPTURE_OUT=path), capture_output=True, text=True)
+
+            fits = run(str(root / "cap-%p.jsonl"))
+            self.assertEqual(fits.returncode, 0, fits.stderr)
+            self.assertEqual(len(list(root.glob("cap-*.jsonl"))), 1)
+            # 4092 bytes + "%c" ("expand") is 4098 > 4095: refused, not opened as a prefix.
+            base = str(root) + "/"
+            over = run(base + "d" * (4092 - len(base) - 1) + "/%c")
+            self.assertEqual(over.returncode, 3)
+            self.assertIn("expands past 4095 bytes", over.stderr)
+
+    def test_rm_alloc_zero_params_size_uses_class_size(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "alloc_size.c", root / "alloc_size"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <stdio.h>\n"
+                "int main(void) {\n"
+                "    if (rm_alloc_class_param_size(0x80) != 56) return 1;\n"
+                "    if (rm_alloc_class_param_size(0x40) != 128) return 2;\n"
+                "    if (rm_alloc_class_param_size(0xc36f) != 376) return 3;\n"
+                "    if (rm_alloc_class_param_size(0xffffffffu) != 0) return 4;\n"
+                "    if (rm_alloc_class_param_size(0x900e) != 0) return 5;\n"
+                "    uvm_abi = 580;\n"
+                "    if (rm_alloc_class_param_size(0xc36f) != 368) return 6;\n"
+                "    if (rm_alloc_class_param_size(0x80) != 56) return 7;\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run([str(probe_bin)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_child_drops_inherited_capture_fd_before_first_ioctl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "fork_fd.c", root / "fork_fd"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <fcntl.h>\n"
+                "#include <sys/file.h>\n"
+                "#include <sys/wait.h>\n"
+                "int main(void) {\n"
+                "    open_capture_out();\n"
+                "    if (!out || capture_fd < 0) return 3;\n"
+                "    if (flock(capture_fd, LOCK_EX) != 0) return 4;\n"
+                "    pid_t pid = fork();\n"
+                "    if (pid < 0) return 5;\n"
+                "    if (pid == 0) {\n"
+                "        /* capture_fd is cleared in the child; probe the old number via inherited_out. */\n"
+                "        int fd = inherited_out ? fileno(inherited_out) : -1;\n"
+                "        if (fd < 0) _exit(6);\n"
+                "        if (fcntl(fd, F_GETFD) != -1 || errno != EBADF) _exit(7);\n"
+                "        _exit(0);\n"
+                "    }\n"
+                "    int status = 0;\n"
+                "    if (waitpid(pid, &status, 0) != pid) return 8;\n"
+                "    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 9;\n"
+                "    /* Parent still holds the lock; closing it must release the description. */\n"
+                "    close(capture_fd);\n"
+                "    capture_fd = -1;\n"
+                "    out = NULL;\n"
+                "    int other = open(getenv(\"NV_CAPTURE_OUT\"), O_RDWR);\n"
+                "    if (other < 0) return 10;\n"
+                "    if (flock(other, LOCK_EX | LOCK_NB) != 0) return 11;\n"
+                "    close(other);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run(
+                [str(probe_bin)],
+                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out.jsonl")),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def _run_probe(self, body: str, out: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as td:
+            probe_c, probe_bin = Path(td) / "probe.c", Path(td) / "probe"
+            probe_c.write_text(f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n' + body)
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            return subprocess.run([str(probe_bin)], env=dict(os.environ, NV_CAPTURE_OUT=f"{td}/{out}"),
+                                  capture_output=True, text=True)
+
+    def test_child_keeps_a_file_that_reused_the_capture_descriptor(self) -> None:
+        result = self._run_probe(
+            "#include <fcntl.h>\n"
+            "#include <sys/wait.h>\n"
+            "int main(void) {\n"
+            "    open_capture_out();\n"
+            "    int fd = capture_fd, status = 0;\n"
+            "    if (!out || fd < 0) return 3;\n"
+            "    close(fd);\n"
+            '    if (open("/dev/null", O_RDWR) != fd) return 4;\n'
+            "    pid_t pid = fork();\n"
+            "    if (pid == 0) _exit(fcntl(fd, F_GETFD) == -1 ? 5 : 0);\n"
+            "    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 6;\n"
+            "    return WEXITSTATUS(status);\n"
+            "}\n", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_shared_file_gets_no_record_without_the_lock(self) -> None:
+        body = (
+            "#include <fcntl.h>\n"
+            "#include <sys/stat.h>\n"
+            "int flock(int fd, int op) { (void)fd; (void)op; errno = ENOLCK; return -1; }\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; errno = EPERM; return -1; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+            "int main(void) {\n"
+            "    unsigned char arg[32] = {0};\n"
+            "    struct stat st;\n"
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            "    if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 99;\n"
+            "    if (!out || fstat(fileno(out), &st)) return 98;\n"
+            "    return st.st_size > 0;\n"
+            "}\n")
+        shared = self._run_probe(body, "out.jsonl")
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertIn("not capturing", shared.stderr)
+        self.assertEqual(self._run_probe(body, "out-%p.jsonl").returncode, 1)
+
+    def test_capture_stream_is_close_on_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "cloexec.c", root / "cloexec"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <fcntl.h>\n"
+                "int main(void) {\n"
+                "    open_capture_out();\n"
+                "    if (!out) return 3;\n"
+                "    int flags = fcntl(fileno(out), F_GETFD);\n"
+                "    return (flags >= 0 && (flags & FD_CLOEXEC)) ? 0 : 4;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run(
+                [str(probe_bin)],
+                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out.jsonl")),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
         expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()
@@ -1130,6 +1290,23 @@ int main(void) {
             self.assertIn(f"cmd={first_cmd}", mismatches[0])
             self.assertIn(f"expected count={orig_count}", mismatches[0])
             self.assertIn(f"actual count={orig_count + 1}", mismatches[0])
+
+
+class RmAllocParamSizeTests(unittest.TestCase):
+    def test_the_table_is_the_620_class_sizes_with_580_for_the_rest(self):
+        row = re.compile(r"class: 0x([0-9a-f]+),\s*internal_class: 0x[0-9a-f]+,\s*parameter_size: (\d+),")
+
+        def sizes(path):
+            found = {int(c, 16): int(n) for c, n in row.findall((ROOT / path).read_text())}
+            self.assertGreater(len(found), 200, path)
+            return found
+
+        r580 = sizes("src/nvidia/src/resources.rs")
+        want = r580 | sizes("src/nvidia/src/profile/v620_85_02/tables.rs")
+        text = (ROOT / "tools/ioctl_capture/rm_alloc_param_sizes.h").read_text()
+        rows = [(int(c, 16), int(n), int(o)) for c, n, o in re.findall(r"\{ 0x([0-9a-f]+)u, (\d+)u, (\d+)u \}", text)]
+        # sorted, for the binary search
+        self.assertEqual(rows, sorted((c, n, r580[c] if r580.get(c, n) != n else 0) for c, n in want.items() if n))
 
 
 if __name__ == "__main__":
