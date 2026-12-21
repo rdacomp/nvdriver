@@ -730,6 +730,26 @@ static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_
 	return rc;
 }
 
+/* Map BAR1 and cache the kernel ioremap. In-kernel clients need this before
+ * accepting vidmem; later vmap reuses kmap_addr. Userspace stays lazy (SD-3). */
+static int nv_rs_kms_mem_kernel_map(struct nv_rs_drm_device *nv_dev,
+				    struct nv_rs_kms_memory *mem)
+{
+	int rc;
+
+	if (!mem)
+		return -EINVAL;
+	rc = nv_rs_kms_mem_bar1(nv_dev, mem);
+	if (rc)
+		return rc;
+	mutex_lock(&mem->bar1_lock);
+	if (!mem->kmap_addr && !mem->bar1_revoked && mem->bar1_phys)
+		mem->kmap_addr = (void __force *)ioremap_wc(mem->bar1_phys,
+							    mem->size);
+	mutex_unlock(&mem->bar1_lock);
+	return mem->kmap_addr ? 0 : -ENOMEM;
+}
+
 static void nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 {
 	struct nv_rs_gem_object *nv_gem =
@@ -977,16 +997,9 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 
 			if (!mem->kernel_map)
 				return -EOPNOTSUPP;
-			rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem);
+			rc = nv_rs_kms_mem_kernel_map(nv_gem->nv_dev, mem);
 			if (rc)
 				return rc;
-			mutex_lock(&mem->bar1_lock);
-			if (!mem->kmap_addr && !mem->bar1_revoked && mem->bar1_phys)
-				mem->kmap_addr = (void __force *)ioremap_wc(mem->bar1_phys,
-									    mem->size);
-			mutex_unlock(&mem->bar1_lock);
-			if (!mem->kmap_addr)
-				return -ENOMEM;
 			iosys_map_set_vaddr_iomem(map, (void __iomem __force *)mem->kmap_addr);
 			return 0;
 		}
@@ -3931,20 +3944,25 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
 	 * file_priv->filp == NULL) need a kernel vmap(). Like stock (SCANOUT vidmem +
 	 * nvKms->mapMemory, nvidia-drm-crtc.c:455-460) back them with video memory
-	 * marked kernel_map and map BAR1 before accepting it. Page-backed sysmem is
-	 * the fallback when vidmem is unavailable or that mapping fails (pre-C9 it
-	 * scans out only when DMA-contiguous, which a 4K console never is). */
+	 * marked kernel_map and establish the kernel CPU mapping before accepting it.
+	 * Page-backed sysmem is the fallback when the first allocation fails, vidmem
+	 * is unavailable, or that mapping fails (pre-C9 it scans out only when
+	 * DMA-contiguous, which a 4K console never is). */
 	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0U);
-	if (!IS_ERR(nv_gem) && (!file_priv || !file_priv->filp)) {
-		bool use_sysmem = !nv_gem->kms_mem->is_vidmem;
+	if (!file_priv || !file_priv->filp) {
+		bool use_sysmem = IS_ERR(nv_gem);
 
 		if (!use_sysmem) {
-			nv_gem->kms_mem->kernel_map = 1;
-			if (nv_rs_kms_mem_bar1(nv_dev, nv_gem->kms_mem))
-				use_sysmem = true;
+			use_sysmem = !nv_gem->kms_mem->is_vidmem;
+			if (!use_sysmem) {
+				nv_gem->kms_mem->kernel_map = 1;
+				if (nv_rs_kms_mem_kernel_map(nv_dev, nv_gem->kms_mem))
+					use_sysmem = true;
+			}
 		}
 		if (use_sysmem) {
-			drm_gem_object_put(&nv_gem->base);
+			if (!IS_ERR(nv_gem))
+				drm_gem_object_put(&nv_gem->base);
 			nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0,
 							NV_RS_KMS_ALLOC_FORCE_SYSMEM);
 		}
@@ -4511,25 +4529,20 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				return -EINVAL;
 		}
 		if (kms && nv_kms.validate_mode) {
-			u32 fb_format = 0U, old_fb_format = 0U;
+			u32 fb_format = 0U;
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
 
+			/* Format-only updates keep the last modeset's OR depth
+			 * (stock divergence SD-9). Validate the new format only
+			 * on a modeset, which is what reprograms the link. */
 			if (crtc->primary) {
 				struct drm_plane_state *ps =
 					drm_atomic_get_new_plane_state(state, crtc->primary);
-				struct drm_plane_state *old_ps =
-					drm_atomic_get_old_plane_state(state, crtc->primary);
 
 				if (!ps)
 					ps = crtc->primary->state;
-				if (!old_ps)
-					old_ps = crtc->primary->state;
 				if (ps && ps->fb && ps->fb->format)
 					fb_format = ps->fb->format->format;
-				if (old_ps && old_ps->fb && old_ps->fb->format)
-					old_fb_format = old_ps->fb->format->format;
-				if (fb_format != old_fb_format)
-					need_validate = true;
 			}
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;

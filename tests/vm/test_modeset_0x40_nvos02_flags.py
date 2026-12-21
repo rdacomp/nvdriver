@@ -541,10 +541,10 @@ int run_tests(void) {
     mock_bar1_map_zero_phys = true;
     if (kms_map_bar1(&dev, mem) == 0) return 31;
     mock_bar1_map_zero_phys = false;
-    if (mem->bar1_phys != 0ULL || mem->bar1_cookie != 0ULL) return 43;
+    if (mem->bar1_phys != 0ULL || mem->bar1_cookie != 0ULL || live_bar1_cookies != 0)
+        return 43;
     kms_free_memory(&dev, mem);
-    live_bar1_cookies = 0;
-    if (live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
+    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
         return 32;
 
     /* 7. Blackwell C9+ (window_channel_class >= 0xc97e) + block_linear=1:

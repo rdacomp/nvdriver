@@ -1006,7 +1006,7 @@ a new entry starts at SD-26.
 - **Stock:** derives the output depth from the dpy colour attributes (`nvkms-modeset.c:1570`, `:2986`), independent of the framebuffer format.
 - **nvdriver:** uses the surface depth at modeset; a later format-only flip keeps it.
 - **Suspect it when:** colour banding or wrong depth after switching between 8- and 10-bit surfaces.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose").
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose"); `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_crtc_atomic_check_kms` validates the new format only on a modeset).
 - **Status:** open.
 
 ### SD-23: a sysmem DRM framebuffer gets a ContextDma attempt instead of no NVKMS surface

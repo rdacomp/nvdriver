@@ -2610,7 +2610,9 @@ int run_tests(void) {
         struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 998, 65536ULL, 0);
         query_rm_mem_rc = 0;
         if (!sysm) return 14;
-        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle == 0U) return 15;
+        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle == 0U ||
+            sysm->no_scanout != 0)
+            return 15;
         kms_free_memory(&dev, sysm);
     }
 

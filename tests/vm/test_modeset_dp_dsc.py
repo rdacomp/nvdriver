@@ -1871,7 +1871,6 @@ struct nv_rs_kms_ops {
 static struct nv_rs_kms_ops nv_kms;
 static struct nv_rs_drm_device mock_nv_dev;
 static struct drm_plane_state *mock_new_ps;
-static struct drm_plane_state *mock_old_ps;
 static u32 mock_validate_calls;
 static u32 mock_validate_last_dpy;
 static u32 mock_validate_last_fmt;
@@ -1921,11 +1920,6 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
                                              struct drm_plane_state *ps) {
     (void)nv_dev; (void)ps;
     return true;
-}
-static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s,
-                                                              struct drm_plane *p) {
-    (void)s; (void)p;
-    return mock_old_ps;
 }
 static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s) {
     return s->needs_modeset;
@@ -2032,7 +2026,6 @@ int main(void) {
 
     /* atomic_check rejects on modeset with -EINVAL */
     mock_validate_calls = 0U;
-    mock_old_ps = &ps8;
     mock_new_ps = &ps8;
     st.needs_modeset = true;
     st.adjusted_mode = m;
@@ -2045,8 +2038,14 @@ int main(void) {
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
     assert(mock_validate_calls == 0U);
 
-    /* 8bpc -> 10bpc format switch triggers validate_mode even without needs_modeset! */
+    /* 8bpc -> 10bpc without needs_modeset keeps the programmed link depth (SD-9). */
     mock_new_ps = &ps10;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(mock_validate_calls == 0U);
+
+    /* A modeset still validates the new framebuffer format. */
+    mock_validate_calls = 0U;
+    st.needs_modeset = true;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
     return 0;

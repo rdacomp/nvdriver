@@ -4352,6 +4352,8 @@ static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *m
 	if (rc == 0 && (!phys || !cookie))
 		rc = -ENOMEM;
 	if (rc) {
+		if (cookie)
+			nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
 		kms_fail(0, "vidmem 0x%llx at 0x%llx: no BAR1 mapping (rc %d)",
 			 mem->size, mem->vram_offset, rc);
 		goto out;
@@ -5022,6 +5024,7 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 
 	entry->unconfirmed_ctxdma_handle = 0;
 	smp_store_release(&mem->rm_ctxdma_handle, h_ctx);
+	mem->no_scanout = 0;
 	mutex_unlock(&dev->scanout_bind_lock);
 	return 0;
 }
