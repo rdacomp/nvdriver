@@ -563,14 +563,49 @@ fn boost3_live_publish(
 }
 
 /// Publication for the early returns of `service_boost3` (a latched MCLK or
-/// thermal guard, a failed transport, a faulted or absent Boost 3.0 state): a
-/// pending rollback still withholds the rail before any of them return, so
-/// hwmon does not keep the pre-rollback sample until the age bound.
+/// thermal guard, a failed transport, a faulted or absent Boost 3.0 state) and
+/// the periodic tick's MCLK-latch return: a pending rollback still withholds
+/// the rail before any of them return, so hwmon does not keep the pre-rollback
+/// sample until the age bound.
 const fn boost3_pending_rollback_publish(pending_rollback: bool) -> Option<Boost3LivePublish> {
     if pending_rollback {
         Some(boost3_withheld_rail())
     } else {
         None
+    }
+}
+
+/// Outcome of the periodic tick check before the demand policy. A GP102
+/// periodic tick with the MCLK failure latched returns without any clock or
+/// rail transition, but a pending rollback still invalidates the unverified
+/// rail so hwmon cannot keep the pre-rollback voltage sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MclkLatchTick {
+    /// Not a periodic tick at the MCLK latch: continue to the demand policy.
+    NotLatched,
+    /// Return before the demand policy; `rail_publish` is the withheld-rail
+    /// selection when a rollback is pending.
+    Return {
+        rail_publish: Option<Boost3LivePublish>,
+    },
+}
+
+/// Whether a no-demand tick exits early at the latched MCLK failure, and the
+/// rail invalidation it applies first. The latch prohibits every clock and
+/// rail transition, but a pending rollback still withholds the unverified rail
+/// so hwmon cannot keep the pre-rollback sample.
+const fn mclk_latched_tick(
+    periodic_tick: bool,
+    gp102: bool,
+    mclk_restore_failed: bool,
+    pending_rollback: bool,
+) -> MclkLatchTick {
+    if periodic_tick && gp102 && mclk_restore_failed {
+        MclkLatchTick::Return {
+            rail_publish: boost3_pending_rollback_publish(pending_rollback),
+        }
+    } else {
+        MclkLatchTick::NotLatched
     }
 }
 
@@ -2831,7 +2866,17 @@ impl Session {
         // Before the latch return below: a latched MCLK failure idles every transition, but
         // the temperature guard has to keep sampling through it.
         if clock.hardware.gp102 { clock.hardware.service_thermal_guard(&mut io, &mut self.transport); }
-        if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
+        if let MclkLatchTick::Return { rail_publish } = mclk_latched_tick(
+            request.is_none(),
+            clock.hardware.gp102,
+            clock.hardware.mclk_restore_failed,
+            clock.hardware.has_pending_rollback(),
+        ) {
+            if let Some(selection) = rail_publish {
+                publish_boost3_live_selection(io.aperture.guard.pci_token(), selection);
+            }
+            return Ok(());
+        }
         if request.is_none() && clock.hardware.has_pending_rollback() {
             let mut ops = PmuPendingRollbackTick {
                 hardware: &mut clock.hardware,
@@ -7282,6 +7327,39 @@ mod tests {
                 gpc_mhz: None,
             },
             "a withheld rail clears the hwmon voltage sample without publishing the assumed power"
+        );
+    }
+
+    #[test]
+    fn mclk_latched_periodic_tick_withholds_pending_rollback_rail() {
+        assert_eq!(
+            mclk_latched_tick(true, true, true, true),
+            MclkLatchTick::Return {
+                rail_publish: Some(boost3_withheld_rail()),
+            },
+            "the periodic MCLK-latch return withholds a pending rollback's rail"
+        );
+        assert_eq!(
+            mclk_latched_tick(true, true, true, false),
+            MclkLatchTick::Return {
+                rail_publish: None,
+            },
+            "a steady MCLK latch without a pending rollback publishes nothing"
+        );
+        assert_eq!(
+            mclk_latched_tick(true, true, false, true),
+            MclkLatchTick::NotLatched,
+            "an unlatched periodic tick runs the pending-rollback path"
+        );
+        assert_eq!(
+            mclk_latched_tick(false, true, true, true),
+            MclkLatchTick::NotLatched,
+            "a demand tick still runs the policy with the MCLK latch set"
+        );
+        assert_eq!(
+            mclk_latched_tick(true, false, true, true),
+            MclkLatchTick::NotLatched,
+            "the MCLK-latch early return is GP102 only"
         );
     }
 

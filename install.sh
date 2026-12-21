@@ -350,6 +350,7 @@ declare -A alias_bdfs=()
 declare -A native_bdfs=()
 declare -A saved_drm_cards=()
 declare -A saved_minors=()
+declare -A saved_bindings=()
 declare -A saved_vf_counts=()
 declare -A stock_images=()
 declare -A replacement_images=()
@@ -389,6 +390,16 @@ is_native_gpu_node() {
   local name=$1 node=/dev/$1 hex_minor
   hex_minor=$(printf '%x' "${name#nvidia}")
   [ -c "$node" ] && [ "$(stat -Lc '%t:%T' "$node" 2>/dev/null)" = "c3:$hex_minor" ]
+}
+# The driver link identifies the binding. Its PCI device target can survive
+# an unbind and rebind at the same address, so stat the link itself.
+binding_identity() {
+  stat -c '%d:%i' -- "$1"
+}
+binding_matches_snapshot() {
+  local dev=$1 current_binding
+  current_binding=$(binding_identity "$dev") || return 1
+  [ "$current_binding" = "${saved_bindings[$dev]:-}" ]
 }
 has_drm_card() {
   local card
@@ -746,6 +757,11 @@ fi
 declare -A minor_devices=()
 for dev in "${bound[@]}"; do
   [ -e "$dev" ] || continue
+  if ! binding=$(binding_identity "$dev"); then
+    echo "ABORT: could not identify the PCI binding for ${dev##*/}." >&2
+    exit 1
+  fi
+  saved_bindings[$dev]=$binding
   if ! minor=$(registered_minor "$dev" 2>/dev/null) || ! [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "ABORT: could not save the original GPU minor for ${dev##*/}." >&2
     exit 1
@@ -785,6 +801,16 @@ for alias in "${aliases[@]}"; do
       fi
       alias_bdfs[$alias]=${dev##*/} ;;
   esac
+done
+# The snapshot ties each minor and alias association to the driver-link
+# identity it was read from: preparation, detach and rollback must all see
+# that same binding.
+for dev in "${bound[@]}"; do
+  [ -n "${saved_bindings[$dev]:-}" ] || continue
+  if ! binding_matches_snapshot "$dev"; then
+    echo "ABORT: PCI binding changed while saving the rollback snapshot for ${dev##*/}. Retry installation." >&2
+    exit 1
+  fi
 done
 stock_companions=(nvidia_drm nvidia_modeset nvidia_uvm)
 if [ "$UNLOAD_STOCK" = "1" ]; then
@@ -868,6 +894,15 @@ fi
 # An interrupted GP107 preparation can still own live DMA. Leave its binding
 # intact for a subsequent retry.
 trap 'set +e; ( set -e; restore_prepared_devices; clear_rollback_images ); release_policy_lock' EXIT
+# Recheck every snapshotted binding before any teardown: rollback restores the
+# minor and alias layout recorded for these bindings.
+for dev in "${bound[@]}"; do
+  [ -n "${saved_bindings[$dev]:-}" ] || continue
+  if ! binding_matches_snapshot "$dev"; then
+    echo "ABORT: PCI binding changed since the rollback snapshot for ${dev##*/}. Retry installation." >&2
+    exit 1
+  fi
+done
 # Drop the aliases before preparing any GPU. Rollback may rebind a prepared
 # device, and a surviving bind mount would still pin its old misc node.
 for alias in "${aliases[@]}"; do
@@ -878,14 +913,16 @@ for alias in "${aliases[@]}"; do
   fi
 done
 for dev in "${bound[@]}"; do
-  prepare=$dev/prepare_remove
-  [ -e "$prepare" ] || continue
-  # The driver link identifies the binding. Its PCI device target can survive
-  # an unbind and rebind at the same address.
-  if ! binding=$(stat -c '%d:%i' -- "$dev"); then
-    echo "Could not identify the binding for ${dev##*/}. Retry installation." >&2
+  # The snapshot's minor and alias layout belongs to the binding identity it
+  # was read from; never prepare a different binding after concurrent PCI
+  # management.
+  [ -n "${saved_bindings[$dev]:-}" ] || continue
+  if ! binding_matches_snapshot "$dev"; then
+    echo "PCI binding changed since the rollback snapshot for ${dev##*/}. Retry installation." >&2
     exit 1
   fi
+  prepare=$dev/prepare_remove
+  [ -e "$prepare" ] || continue
   preparing=$dev
   printf '1\n' | sudo tee "$prepare" >/dev/null || exit 1
   prepared+=("$preparing")
@@ -894,7 +931,7 @@ for dev in "${bound[@]}"; do
   # after a failed probe, so later prepared GPUs must already be detached.
   bdf=${dev##*/}
   driver=${dev%/*}
-  if ! current_binding=$(stat -c '%d:%i' -- "$dev") || [ "$current_binding" != "$binding" ]; then
+  if ! binding_matches_snapshot "$dev"; then
     echo "PCI binding changed after removal preparation for $bdf. Retry installation." >&2
     exit 1
   fi
