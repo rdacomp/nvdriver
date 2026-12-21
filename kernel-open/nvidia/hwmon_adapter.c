@@ -1846,6 +1846,22 @@ void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
+void nv_rs_hwmon_invalidate_gp10x_volt(u32 gpu_id)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+    u32 mask;
+
+    if (!slot)
+        return;
+    mask = (u32)atomic_read(&slot->valid_mask);
+    atomic_set(&slot->volt_mv, 0);
+    nv_rs_hwmon_publish_live(slot, &mask, NV_RS_HWMON_LIVE_VOLT, false);
+    atomic_set(&slot->valid_mask, (int)mask);
+    slot->mirror_seq++;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
     unsigned long flags;
@@ -1982,6 +1998,11 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
 void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz)
 {
     (void)gpu_id; (void)power_mw; (void)volt_uv; (void)gpc_mhz;
+}
+
+void nv_rs_hwmon_invalidate_gp10x_volt(u32 gpu_id)
+{
+    (void)gpu_id;
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)

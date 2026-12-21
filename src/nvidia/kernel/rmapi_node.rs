@@ -49,6 +49,7 @@ const RETAINED_GSP_CLOSE_OWNER: u64 = u64::MAX - 1;
 unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_hwmon_update_gp10x_telemetry(gpu_id: u32, power_mw: u32, volt_uv: u32, gpc_mhz: u32);
+    fn nv_rs_hwmon_invalidate_gp10x_volt(gpu_id: u32);
 }
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`,
@@ -4331,11 +4332,13 @@ pub(crate) fn gp10x_publish_power_volt(
 
 /// Publishes the rail voltage and optional SM clock after a Boost 3.0 transition.
 /// Board power is not refreshed: the sample was acquired before the transition.
+/// A withheld rail (`None`) clears hwmon's voltage sample at once while power
+/// and cap publication stay unchanged.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn gp10x_publish_transition_volt(
     pci: *mut core::ffi::c_void,
-    volt_uv: u32,
+    volt_uv: Option<u32>,
     power_cap_mw: u32,
     gpc_mhz: Option<u32>,
 ) {
@@ -4344,7 +4347,7 @@ pub(crate) fn gp10x_publish_transition_volt(
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
-                GP10X_TELEMETRY.publish_transition_volt(gpu_id, volt_uv, power_cap_mw);
+                GP10X_TELEMETRY.publish_transition_volt(gpu_id, volt_uv.unwrap_or(0), power_cap_mw);
                 gp10x_publish_power_cap(gpu_id, power_cap_mw);
                 gp10x_hwmon_volt_clock(gpu_id, volt_uv, gpc_mhz);
             }
@@ -4371,12 +4374,19 @@ fn gp10x_publish_power_cap(gpu_id: u32, power_cap_mw: u32) {
 }
 
 /// Voltage and clock only. Omitting power leaves hwmon's power stamp unchanged.
+/// A withheld rail invalidates the voltage channel immediately so an earlier
+/// sample cannot remain readable while the rail is unverified.
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-fn gp10x_hwmon_volt_clock(gpu_id: u32, volt_uv: u32, gpc_mhz: Option<u32>) {
+fn gp10x_hwmon_volt_clock(gpu_id: u32, volt_uv: Option<u32>, gpc_mhz: Option<u32>) {
     let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
-    if volt_uv >= 1_000 {
-        sample.volt_mv = volt_uv / 1_000;
-        sample.valid_mask |= nv_rs_core::gpu::hwmon_telemetry::VALID_VOLT;
+    match volt_uv {
+        Some(uv) if uv >= 1_000 => {
+            sample.volt_mv = uv / 1_000;
+            sample.valid_mask |= nv_rs_core::gpu::hwmon_telemetry::VALID_VOLT;
+        }
+        _ => unsafe {
+            nv_rs_hwmon_invalidate_gp10x_volt(gpu_id);
+        },
     }
     if let Some(mhz) = gpc_mhz {
         if mhz > 0 {

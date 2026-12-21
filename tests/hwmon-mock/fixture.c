@@ -114,6 +114,13 @@ static long read_power(void)
     return rc ? rc : val;
 }
 
+static long read_in0(void)
+{
+    long val = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 0, &val);
+    return rc ? rc : val;
+}
+
 static long read_temp_max(void)
 {
     long val = 0;
@@ -1957,6 +1964,45 @@ static void test_gp10x_telemetry_validity_transitions(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+/* Withholding the rail must clear the hwmon voltage channel at once while
+ * the published power and clock samples stay untouched. */
+static void test_gp10x_volt_invalidation_is_immediate_and_scoped(void)
+{
+    const u32 unrelated = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER_CAP;
+    struct nv_rs_hwmon_slot *target;
+    u64 power_seq;
+    u64 clock_seq;
+    u64 volt_seq;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 30) == 0, "register voltage invalidation slot");
+    target = dev_get_drvdata(&mock_dev);
+    atomic_set(&target->valid_mask, (int)unrelated);
+    nv_rs_hwmon_update_gp10x_telemetry(30, 26000, 693000, 139);
+    CHECK(read_in0() == 693, "published voltage is readable");
+    CHECK(read_power() == 26000000, "published power is readable");
+    power_seq = target->pub_seq[NV_RS_HWMON_LIVE_POWER];
+    clock_seq = target->pub_seq[NV_RS_HWMON_LIVE_GPC_CLK];
+    volt_seq = target->pub_seq[NV_RS_HWMON_LIVE_VOLT];
+
+    nv_rs_hwmon_invalidate_gp10x_volt(30);
+    CHECK(read_in0() == -ENODATA, "invalidation makes in0_input unavailable at once");
+    CHECK(read_power() == 26000000, "invalidation leaves the power sample readable");
+    CHECK((u32)atomic_read(&target->valid_mask) ==
+              (unrelated | NV_RS_HWMON_VALID_POWER | NV_RS_HWMON_VALID_GPC_CLK),
+          "invalidation clears only the voltage valid bit");
+    CHECK(target->pub_seq[NV_RS_HWMON_LIVE_POWER] == power_seq &&
+              target->pub_seq[NV_RS_HWMON_LIVE_GPC_CLK] == clock_seq &&
+              target->pub_seq[NV_RS_HWMON_LIVE_VOLT] == volt_seq + 1,
+          "invalidation counts as a voltage publication only");
+    CHECK(atomic_read(&target->gpc_mhz) == 139 &&
+              atomic64_read(&target->power_uw) == 26000000,
+          "invalidation leaves the published power and clock values unchanged");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
 /* The slot is unregistered and registered again for GPU 26 while a
  * publisher for GPU 25 waits for its lock. */
 static void reuse_slot_for_another_gpu(void)
@@ -2042,6 +2088,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_update_pwm(77, 128);
     nv_rs_hwmon_update_gp10x_telemetry(77, 61000, 843750, 1582);
+    nv_rs_hwmon_invalidate_gp10x_volt(77);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_set_fan_curve(77, NULL);
@@ -2100,6 +2147,7 @@ int main(void)
     test_fan_publishers_recheck_the_slot_under_the_lock();
     test_gp10x_telemetry_publication_is_fresh_by_itself();
     test_gp10x_telemetry_validity_transitions();
+    test_gp10x_volt_invalidation_is_immediate_and_scoped();
 #else
     test_disabled_hwmon_stubs();
 #endif

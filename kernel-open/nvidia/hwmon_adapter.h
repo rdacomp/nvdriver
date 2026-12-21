@@ -142,6 +142,9 @@ void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *in
 /* Immediately publish GP10x power/voltage/clock telemetry (0 = unavailable / -ENODATA; gpc_mhz == U32_MAX leaves clock unchanged). */
 void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz);
 
+/* Immediately invalidate the GP10x rail-voltage channel without touching power, cap or clock. */
+void nv_rs_hwmon_invalidate_gp10x_volt(u32 gpu_id);
+
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 
