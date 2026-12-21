@@ -2331,9 +2331,10 @@ impl Ga10xGsp {
     }
 
     /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`: gated on `layout.oom_report_bytes`
-    /// (`GSP_OOM_REPORT_BUFFER_SIZE`; 0 in 615). As stock (`kgspAllocBootArgsCommon`: "OOM diagnostics
-    /// disabled"), a region that cannot be set up is logged and left out of the LibOS arguments. A 620 TU104 boot
-    /// without it stalls after LibOS start, so `gsp_strict=1` fails the boot here instead, at the cause.
+    /// (`GSP_OOM_REPORT_BUFFER_SIZE`; 0 in 615). A region that cannot be set up is logged and left out of the LibOS
+    /// arguments, and the boot goes on, as in stock (620.85.02 `kernel_gsp.c:8229`, `kgspAllocBootArgsCommon`: warns
+    /// "OOM diagnostics disabled" and sets `nvStatus = NV_OK`; `:8401`, `kgspSetupLibosInitArgs`: skips the entry).
+    /// A 620 TU104 boot without it stalls after LibOS start, so `gsp_strict=1` fails the boot here, at the cause.
     #[inline(never)]
     fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
         if !self.gmc {

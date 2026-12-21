@@ -34,18 +34,14 @@ fn every_profile_is_consistent() {
         assert_eq!(p.identity.driver_version, p.version.as_bytes());
         assert!(p.firmware.gsp_ga10x.ends_with(b"/gsp_ga10x.bin\0"));
         assert!(p.firmware.ucodes_ga10x.ends_with(b"/ucodes_ga10x.bin\0"));
-        if p.version == "620.73.04" {
-            assert_eq!(
-                p.firmware.gsp_fmc_gb20x,
-                b"nvidia/gb202/gsp/fmc-620.73.04.bin\0"
-            );
-            assert_eq!(
-                p.firmware.gsp_bootloader_gb20x,
-                b"nvidia/gb202/gsp/bootloader-620.73.04.bin\0"
-            );
+        // GB20x boot files: both of the release's own, or neither
+        if p.firmware.gsp_fmc_gb20x.is_empty() {
+            assert!(p.firmware.gsp_bootloader_gb20x.is_empty(), "{}", p.version);
         } else {
-            assert!(p.firmware.gsp_fmc_gb20x.is_empty());
-            assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
+            let name =
+                |file| std::format!("nvidia/gb202/gsp/{file}-{}.bin\0", p.version).into_bytes();
+            assert_eq!(p.firmware.gsp_fmc_gb20x, name("fmc"));
+            assert_eq!(p.firmware.gsp_bootloader_gb20x, name("bootloader"));
         }
         // the tables are sorted by (class, id) and the resource list names each class once
         for pair in p.tables.methods.windows(2) {
