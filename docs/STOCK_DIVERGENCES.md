@@ -673,6 +673,22 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
+### SD-42: a CRC stop that did not complete is retried before the next capture
+- **Stock:** `nvReadCRC32Evo` (580.178.04 `nvkms-evo.c:9399`) allocates a notifier per query, starts and stops the
+  capture with one synchronous update each, and always frees the notifier. When an update's completion is lost,
+  `EvoCheckNotifier` logs "Lost display notification" (`nvkms-dma.c:316`) and goes on as if it had completed. There
+  is no retry.
+- **nvdriver:** each head keeps one notifier buffer for all queries. A stop whose completion was not seen leaves the
+  head marked, and the next query repeats the stop first. Until one is confirmed, no capture starts, the buffer is
+  not cleared, and the query fails with `-ETIMEDOUT`.
+- **Why:** an armed head writes an entry per frame without limit, so clearing or re-arming a buffer that may still
+  be written corrupts the next result.
+- **Stock's likely reason:** guess: a lost notification was treated as cosmetic, for a debug query.
+- **Suspect it when:** CRC reads keep failing on one head after a single timeout. dmesg:
+  `pending CRC stop still not FINISHED; not capturing`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_capture_crc32`).
+- **Status:** open.
+
 ## RM API objects
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client

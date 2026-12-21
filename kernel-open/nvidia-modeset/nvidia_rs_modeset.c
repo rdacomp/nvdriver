@@ -8574,7 +8574,7 @@ static int kms_capture_crc32(struct nv_rs_kms_device *dev, u32 head)
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u: no core ring space for CRC capture\n", head);
 		return -EBUSY;
 	}
-	/* Stock divergence: stock logs a lost notification and frees its per-query notifier
+	/* stock divergence SD-42: stock logs a lost notification and frees its per-query notifier
 	 * (EvoCheckNotifier, nvReadCRC32Evo). Ours is per head and reused, so an unconfirmed stop
 	 * is retried here, and capture is not armed again or the notifier cleared until it latches. */
 	if (hs->crc_stop_pending) {
