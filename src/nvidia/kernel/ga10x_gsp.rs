@@ -6333,15 +6333,22 @@ impl Ga10xGsp {
         )
     }
 
-    /// A GMCAPI falcon request that failed or was refused. Stock logs it and goes on (`_kgspRpcDrainOneEvent`
-    /// path of 620.73.04 `kernel_gsp.c`: "GMCAPI event 0x%08x failed"), though GSP-RM may then wait for the
-    /// falcon and later RPCs time out under the RM lock. `gsp_strict=1` stops the transport here instead, so every
-    /// later RPC fails at once with ENODEV.
+    /// A GMCAPI falcon request that failed or was refused: logged, and the transport keeps running, as in stock.
+    /// 620.85.02 `_kgspRpcDrainOneEvent` (`kernel_gsp.c:2116`) prints "GMCAPI event 0x%08x failed" and returns
+    /// `NV_OK`; `kgspLoadAndExecuteGenericBootloader_TU102` returns on a halt timeout before the core resume, and
+    /// neither sets `bFatalError`.
+    ///
+    /// Later RPCs are still sent. If GSP-RM stays suspended, each waits for its own deadline (`RPC_TIMEOUT_MS`) under
+    /// the RM lock. Stock ends that series at the RPC timeout, not here: the third at the latest
+    /// (`RmGspRpcTimeoutGpuResetThreshold`, `kernel_gsp.c:3888`, `:4075`) sets `bFatalError`, and
+    /// `_kgspRpcSanityCheck` then refuses every RPC. This path has no such count for any RPC timeout.
+    /// `gsp_strict=1` stops the transport here instead, so every later RPC fails at once with ENODEV.
     #[cold]
     fn failed_falcon_request(&mut self, what: &'static [u8], value: u32) -> Result<(), i32> {
         self.error(what, u64::from(value), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
         self.dump(b"gmc: GMCAPI falcon request\0");
         if !self.strict {
+            // `running` stays set on purpose: stock does not stop here either (see above)
             return Ok(());
         }
         self.error(b"gmc: gsp_strict: GSP-RM transport stopped after a failed falcon request\0", 0, 0, 0, 0);
@@ -6406,10 +6413,8 @@ impl Ga10xGsp {
     /// `EXEC_GENERIC_BOOTLOADER` (Turing) run; other kernel-side commands are only logged in this boot-only mode;
     /// refusals are logged as the reference does.
     ///
-    /// A failed or refused falcon command is logged and the drain continues, as stock `_kgspRpcDrainOneEvent`
-    /// ("GMCAPI event 0x%08x failed"). A halt timeout in `exec_hs_binary` / `exec_generic_bootloader` skips
-    /// `core_resume`, so GSP-RM may sit waiting and later RPCs time out under the RM lock. `gsp_strict=1` stops
-    /// the transport here instead ([`Self::failed_falcon_request`]).
+    /// A failed or refused falcon command, a halt timeout that skips `core_resume` included, is logged and the drain
+    /// continues, as stock ([`Self::failed_falcon_request`], also for what later RPCs then do).
     #[inline(never)]
     fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
