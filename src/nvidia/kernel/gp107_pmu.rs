@@ -525,6 +525,17 @@ enum Boost3LivePublish {
     },
 }
 
+/// Withheld-rail selection for a pending rollback: the hardware rail is not
+/// known to match the published point, so the voltage sample is cleared at
+/// once without touching power, cap or clock.
+const fn boost3_withheld_rail() -> Boost3LivePublish {
+    Boost3LivePublish::TransitionVolt {
+        volt_uv: None,
+        power_cap_mw: 0,
+        gpc_mhz: None,
+    }
+}
+
 /// Routes a Boost 3.0 sample: in assume-power mode (`gp10x_boost3=2`) the fabricated
 /// governor input is not board-power telemetry, so rail, cap and clock publish without
 /// a power sample.
@@ -548,6 +559,18 @@ fn boost3_live_publish(
             power_cap_mw,
             gpc_mhz,
         }
+    }
+}
+
+/// Publication for the early returns of `service_boost3` (a latched MCLK or
+/// thermal guard, a failed transport, a faulted or absent Boost 3.0 state): a
+/// pending rollback still withholds the rail before any of them return, so
+/// hwmon does not keep the pre-rollback sample until the age bound.
+const fn boost3_pending_rollback_publish(pending_rollback: bool) -> Option<Boost3LivePublish> {
+    if pending_rollback {
+        Some(boost3_withheld_rail())
+    } else {
+        None
     }
 }
 
@@ -627,13 +650,7 @@ fn boost3_idle_publish(
                 gpc_mhz,
             ))
         }
-        None if pending_rollback => {
-            Boost3IdlePublish::Publish(Boost3LivePublish::TransitionVolt {
-                volt_uv: None,
-                power_cap_mw: 0,
-                gpc_mhz: None,
-            })
-        }
+        None if pending_rollback => Boost3IdlePublish::Publish(boost3_withheld_rail()),
         None => Boost3IdlePublish::Keep,
     }
 }
@@ -3318,16 +3335,28 @@ const fn pending_video_restore(video_lowered: bool, deep_idle: bool) -> bool {
     video_lowered && !deep_idle
 }
 
-/// Whether an unraised runtime still has a clock, rail or video change left to
-/// restore. A deep-idle park keeps its lowered video clock on purpose until
-/// wake restores it, so only a video restore pending outside the park counts.
+/// True when the host divider is parked and no deep-idle park still owns it:
+/// the wake, raise or restore path must put the nominal divider back.
+const fn pending_divider_restore(host_divider_parked: bool, deep_idle: bool) -> bool {
+    host_divider_parked && !deep_idle
+}
+
+/// Whether an unraised runtime still has a clock, rail, video or host-divider
+/// change left to restore. A deep-idle park keeps its lowered video clock and
+/// parked divider on purpose until wake restores them, so only a video or
+/// divider restore pending outside the park counts.
 const fn rollback_pending(
     raised: bool,
     clock_changed: bool,
     voltage_changed: bool,
     video_restore_pending: bool,
+    divider_restore_pending: bool,
 ) -> bool {
-    !raised && (clock_changed || voltage_changed || video_restore_pending)
+    !raised
+        && (clock_changed
+            || voltage_changed
+            || video_restore_pending
+            || divider_restore_pending)
 }
 
 /// Bounded retry policy for a pending rollback: a poisoned transport or an
@@ -3336,12 +3365,27 @@ const fn rollback_can_retry(transport_failed: bool, retries: u8) -> bool {
     !transport_failed && retries < LIVE_ROLLBACK_RETRIES
 }
 
-/// Whether a restore attempt that left the parked video clock lowered keeps
-/// the 20 ms wake tick active so the runtime worker retries the bounded
-/// restore instead of leaving the video clock parked until a boost demand or
-/// teardown.
-const fn restore_keeps_wake_tick(result_failed: bool, video_restore_pending: bool) -> bool {
-    result_failed && video_restore_pending
+/// Whether a restore attempt that left a parked clock restore pending (the
+/// lowered video client clock or the parked host divider) keeps the 20 ms
+/// wake tick active so the runtime worker retries the bounded restore instead
+/// of leaving the clock parked until a boost demand or teardown.
+const fn restore_keeps_wake_tick(result_failed: bool, restore_pending: bool) -> bool {
+    result_failed && restore_pending
+}
+
+/// Transfers a verified deep park into the pending-rollback flags when its
+/// wake owner is cancelled. The park lowered the FLLs, rail, video clock and
+/// host divider without setting the recovery flags; cancelling the scheduled
+/// restore leaves the worker's bounded retry/retirement path to restore them.
+fn transfer_cancelled_deep_park(
+    deep_idle: bool,
+    clock_changed: &mut bool,
+    voltage_changed: &mut bool,
+) {
+    if deep_idle {
+        *clock_changed = true;
+        *voltage_changed = true;
+    }
 }
 
 trait HostDividerOps {
@@ -3624,7 +3668,17 @@ impl ClockHardware {
     }
 
     fn cancel_idle_park(&mut self, pci: *mut c_void) {
+        transfer_cancelled_deep_park(
+            self.deep_idle,
+            &mut self.clock_changed,
+            &mut self.voltage_changed,
+        );
         self.park_resume = None;
+        // SAFETY: every caller passes `pci` from the live `LockedGpuRegisters`
+        // guard it holds across this call, so the pointer to the GPU's
+        // `struct nv_rs_pci` stays valid; the FFI only looks the runtime owner
+        // up by that pointer and updates its wake-tick flag synchronously
+        // without retaining the pointer.
         unsafe { nv_rs_runtime_set_wake_tick(pci, false) };
         Self::set_live_pstate_flag(pci, false);
         self.idle_park.reset();
@@ -4397,12 +4451,17 @@ impl ClockHardware {
         pending_video_restore(self.video_lowered, self.deep_idle)
     }
 
+    fn has_pending_divider_restore(&self) -> bool {
+        pending_divider_restore(self.host_divider_parked, self.deep_idle)
+    }
+
     fn has_pending_rollback(&self) -> bool {
         rollback_pending(
             self.raised,
             self.clock_changed,
             self.voltage_changed,
             self.has_pending_video_restore(),
+            self.has_pending_divider_restore(),
         )
     }
 
@@ -4448,10 +4507,20 @@ impl ClockHardware {
                 self.restore_gp102(io, transport),
                 &mut self.rollback_retries,
             );
-            if restore_keeps_wake_tick(result.is_err(), self.has_pending_video_restore()) {
-                // Keep the 20 ms wake tick active while only the parked video
-                // clock is left to restore: the next ticks retry the bounded
-                // rollback instead of leaving the video clock lowered.
+            if restore_keeps_wake_tick(
+                result.is_err(),
+                self.has_pending_video_restore() || self.has_pending_divider_restore(),
+            ) {
+                // Keep the 20 ms wake tick active while a parked clock restore
+                // is left pending: the next ticks retry the bounded rollback
+                // instead of leaving the video clock or host divider parked.
+                // SAFETY: `io` is borrowed for this call and its
+                // `aperture.guard` holds the GPU's retained lease and
+                // register-operation lock, so the `pci_token()` pointer to the
+                // live `struct nv_rs_pci` stays valid for the whole call;
+                // `nv_rs_runtime_set_wake_tick` only looks the owner up by that
+                // pointer and updates its wake-tick flag synchronously without
+                // retaining it.
                 unsafe { nv_rs_runtime_set_wake_tick(io.aperture.guard.pci_token(), true) };
             }
             return result;
@@ -5058,6 +5127,9 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) {
+        if let Some(selection) = boost3_pending_rollback_publish(self.has_pending_rollback()) {
+            publish_boost3_live_selection(io.aperture.guard.pci_token(), selection);
+        }
         if self.mclk_restore_failed || self.thermal_guard.is_latched() {
             return;
         }
@@ -7261,6 +7333,20 @@ mod tests {
             Boost3IdlePublish::Keep,
             "without a pending rollback a failed sample keeps the previous reading"
         );
+        assert_eq!(
+            boost3_pending_rollback_publish(true),
+            Some(Boost3LivePublish::TransitionVolt {
+                volt_uv: None,
+                power_cap_mw: 0,
+                gpc_mhz: None,
+            }),
+            "the latched, failed-transport, faulted and absent-boost3 early returns withhold the rail"
+        );
+        assert_eq!(
+            boost3_pending_rollback_publish(false),
+            None,
+            "without a pending rollback the early returns leave the previous reading"
+        );
     }
 
     struct MockFailedParkVideo {
@@ -7350,14 +7436,14 @@ mod tests {
         // video clock, only the parked video flag is left.
         let video_pending = pending_video_restore(true, false);
         assert!(video_pending);
-        assert!(rollback_pending(false, false, false, video_pending));
+        assert!(rollback_pending(false, false, false, video_pending, false));
         assert!(restore_keeps_wake_tick(true, video_pending));
         assert!(!restore_keeps_wake_tick(false, video_pending));
         assert!(!restore_keeps_wake_tick(true, false));
 
         // A lower clock or rail change is still a pending rollback on its own.
-        assert!(rollback_pending(false, true, false, false));
-        assert!(rollback_pending(false, false, true, false));
+        assert!(rollback_pending(false, true, false, false, false));
+        assert!(rollback_pending(false, false, true, false, false));
         // An intentional deep-idle park keeps its lowered video clock without
         // a pending rollback, and a raised point is not a rollback.
         assert!(!pending_video_restore(true, true));
@@ -7365,15 +7451,16 @@ mod tests {
             false,
             false,
             false,
-            pending_video_restore(true, true)
+            pending_video_restore(true, true),
+            false
         ));
-        assert!(!rollback_pending(true, false, false, video_pending));
+        assert!(!rollback_pending(true, false, false, video_pending, false));
 
         // Each failed retry spends one bounded attempt; retirement follows when
         // the budget is exhausted while the video restore is still pending.
         let mut retries = 0u8;
         let mut attempts = 0u8;
-        while rollback_pending(false, false, false, video_pending)
+        while rollback_pending(false, false, false, video_pending, false)
             && rollback_can_retry(false, retries)
         {
             retries += 1;
@@ -7383,12 +7470,106 @@ mod tests {
         assert_eq!(attempts, LIVE_ROLLBACK_RETRIES);
         assert_eq!(retries, LIVE_ROLLBACK_RETRIES);
         assert!(!rollback_can_retry(false, retries));
-        assert!(rollback_pending(false, false, false, video_pending));
+        assert!(rollback_pending(false, false, false, video_pending, false));
         // A successful restore clears the retry budget, and a poisoned
         // transport retires immediately even with retries left.
         assert!(gp107_boost::settle_retry_budget(Ok(()), &mut retries).is_ok());
         assert_eq!(retries, 0);
         assert!(!rollback_can_retry(true, 0));
+    }
+
+    #[test]
+    fn divider_only_rollback_pending_drives_bounded_retry_and_retirement() {
+        // After a wake restored the FLL and rail but failed to put the nominal
+        // host divider back, only the parked divider flag is left.
+        let divider_pending = pending_divider_restore(true, false);
+        assert!(divider_pending);
+        assert!(rollback_pending(false, false, false, false, divider_pending));
+        assert!(restore_keeps_wake_tick(true, divider_pending));
+        assert!(!restore_keeps_wake_tick(false, divider_pending));
+        assert!(!restore_keeps_wake_tick(true, false));
+
+        // An intentional deep-idle park keeps its parked divider without a
+        // pending rollback, an unparked divider is not pending, and a raised
+        // point is not a rollback.
+        assert!(!pending_divider_restore(true, true));
+        assert!(!pending_divider_restore(false, false));
+        assert!(!rollback_pending(
+            false,
+            false,
+            false,
+            false,
+            pending_divider_restore(true, true)
+        ));
+        assert!(!rollback_pending(true, false, false, false, divider_pending));
+
+        // Each failed retry spends one bounded attempt; retirement follows when
+        // the budget is exhausted while the divider restore is still pending.
+        let mut retries = 0u8;
+        let mut attempts = 0u8;
+        while rollback_pending(false, false, false, false, divider_pending)
+            && rollback_can_retry(false, retries)
+        {
+            retries += 1;
+            attempts += 1;
+            assert!(gp107_boost::settle_retry_budget(Err(INVALID_STATE), &mut retries).is_err());
+        }
+        assert_eq!(attempts, LIVE_ROLLBACK_RETRIES);
+        assert_eq!(retries, LIVE_ROLLBACK_RETRIES);
+        assert!(!rollback_can_retry(false, retries));
+        assert!(rollback_pending(false, false, false, false, divider_pending));
+        // A poisoned transport retires immediately instead of leaving the
+        // parked divider unverified.
+        assert!(!rollback_can_retry(true, 0));
+        assert!(
+            rollback_pending(false, false, false, false, divider_pending)
+                && !rollback_can_retry(true, 0)
+        );
+    }
+
+    #[test]
+    fn cancelled_deep_park_transfers_to_pending_rollback() {
+        // Cancelling the wake owner of a verified deep park gives up the
+        // scheduled restore, so the parked FLL and rail become a pending
+        // rollback even though the park itself set no recovery flags.
+        let mut clock_changed = false;
+        let mut voltage_changed = false;
+        transfer_cancelled_deep_park(true, &mut clock_changed, &mut voltage_changed);
+        assert!(clock_changed && voltage_changed);
+        let video_pending = pending_video_restore(true, true);
+        let divider_pending = pending_divider_restore(true, true);
+        assert!(!video_pending && !divider_pending);
+        assert!(rollback_pending(
+            false,
+            clock_changed,
+            voltage_changed,
+            video_pending,
+            divider_pending
+        ));
+        // A dead transport retires the runtime instead of cancelling the wake
+        // owner with no recovery scheduled.
+        assert!(
+            rollback_pending(
+                false,
+                clock_changed,
+                voltage_changed,
+                video_pending,
+                divider_pending
+            ) && !rollback_can_retry(true, 0)
+        );
+
+        // Cancelling a park that never lowered the point leaves no rollback.
+        let mut clock_changed = false;
+        let mut voltage_changed = false;
+        transfer_cancelled_deep_park(false, &mut clock_changed, &mut voltage_changed);
+        assert!(!clock_changed && !voltage_changed);
+        assert!(!rollback_pending(
+            false,
+            clock_changed,
+            voltage_changed,
+            pending_video_restore(false, false),
+            pending_divider_restore(false, false)
+        ));
     }
 
     struct MockPendingRollbackTick {
