@@ -62,12 +62,47 @@ static int nv_rs_turing_bar1_rebar_ctrl(struct pci_dev *pdev, int bar1)
 
 static void nv_rs_turing_bar1_assigned_addr(struct pci_dev *pdev, int bar1, u32 *lo, u32 *hi, bool *is64)
 {
-    resource_size_t start = pci_resource_start(pdev, bar1);
+    /* BAR registers hold the PCI bus address. pci_resource_start() is the CPU
+     * address, which differs on a translating host bridge. ioremap() still uses
+     * the CPU address; only config-space programming and read-back use this. */
+    pci_bus_addr_t start = pci_bus_address(pdev, bar1);
     unsigned long flags = pci_resource_flags(pdev, bar1);
 
     *is64 = flags & IORESOURCE_MEM_64;
     *lo = ((u32)start & PCI_BASE_ADDRESS_MEM_MASK) | (flags & ~PCI_BASE_ADDRESS_MEM_MASK);
     *hi = *is64 ? upper_32_bits(start) : 0;
+}
+
+/* True when BAR1's ReBAR control already advertises the assigned resource size,
+ * or when there is no ReBAR control or no assigned BAR1 to compare. */
+static int nv_rs_turing_bar1_assigned_size_matches(struct pci_dev *pdev, int bar1)
+{
+    int ctrl_pos = nv_rs_turing_bar1_rebar_ctrl(pdev, bar1);
+    resource_size_t len = pci_resource_len(pdev, bar1);
+    int want = len ? pci_rebar_bytes_to_size(len) : -1;
+    u32 ctrl;
+
+    if (!ctrl_pos || want < 0)
+        return 1;
+    if (pci_read_config_dword(pdev, ctrl_pos, &ctrl))
+        return 0;
+    return FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, ctrl) == (u32)want;
+}
+
+/* Probe may continue when the stock aperture still matches the assigned
+ * resource. Recovery after reset must not: an 8 GiB assignment can sit on a
+ * 256 MiB hardware aperture if the strap restore was skipped. */
+static int nv_rs_turing_bar1_skip_unless_size_matches(struct pci_dev *pdev, int bar1)
+{
+    u16 cmd;
+
+    if (nv_rs_turing_bar1_assigned_size_matches(pdev, bar1))
+        return 0;
+    if (!pci_read_config_word(pdev, PCI_COMMAND, &cmd))
+        pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 hardware aperture does not match the assigned %llu MiB; memory decode left off\n",
+            (unsigned long long)(pci_resource_len(pdev, bar1) >> 20));
+    return -EIO;
 }
 
 static int nv_rs_turing_bar1_addr_matches(struct pci_dev *pdev, int bar1)
@@ -229,12 +264,14 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
     int ret = 0;
     u16 cmd, now;
 
-    if (!turing_bar1_straps || pci_resource_len(pdev, 0) < NV_TURING_BAR1_STRAPS1 + 4 ||
-        !nv_rs_turing_bar1_rebar_ctrl(pdev, bar1))
+    if (!turing_bar1_straps)
         return 0;
+    if (pci_resource_len(pdev, 0) < NV_TURING_BAR1_STRAPS1 + 4 ||
+        !nv_rs_turing_bar1_rebar_ctrl(pdev, bar1))
+        return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
     if (pci_read_config_word(pdev, PCI_COMMAND, &cmd)) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot read the command register\n");
-        return 0;
+        return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
     }
     /* Decode of every memory BAR, including an undefined BAR1, starts below if it was off. Repair the
      * assigned address first so a retry after a failed restore cannot enable decode on garbage. */
@@ -246,17 +283,21 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
     }
     if (!(now & PCI_COMMAND_MEMORY) && pci_write_config_word(pdev, PCI_COMMAND, now | PCI_COMMAND_MEMORY)) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot turn on memory decode to read the straps\n");
-        return 0;
+        return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
     }
     bar0 = ioremap(pci_resource_start(pdev, 0), NV_TURING_BAR1_STRAPS1 + 4);
     if (!bar0) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot map BAR0\n");
+        ret = nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
         goto out;
     }
     boot0 = readl(bar0 + NV_PMC_BOOT_0);
     vram_mib = nv_rs_turing_vram_mib(boot0, readl(bar0 + NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE));
-    if (vram_mib < 64)
-        goto unmap; /* not Turing, or the FB size is not readable (unposted) */
+    if (vram_mib < 64) {
+        /* not Turing, or the FB size is not readable (unposted) */
+        ret = nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
+        goto unmap;
+    }
 
     /* The smallest BAR1 that covers VRAM: 64 MiB << sel. */
     sel = min_t(u32, order_base_2(vram_mib) - 6, NV_TURING_BAR1_MAX_SELECTOR);
@@ -275,6 +316,7 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
         writel(s1, bar0 + NV_TURING_BAR1_STRAPS1);
         dev_warn(&pdev->dev, "turing_bar1_straps: GPU did not take the %u MiB BAR1 strap override; restored\n",
                  64u << sel);
+        ret = nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
         goto unmap;
     }
     if (!(s1 & NV_TURING_BAR1_STRAPS_OVERRIDE))
@@ -289,9 +331,3 @@ out:
     return ret;
 }
 
-/* pci_error_handlers.reset_done: a failure is logged above and leaves memory decode off; the hook cannot report
- * it, and the driver's next PM power-on or AER slot_reset fails on it. */
-void nv_rs_turing_bar1_reset_done(struct pci_dev *pdev)
-{
-    nv_rs_turing_bar1_straps(pdev); /* silent-ok: logged by nv_rs_turing_bar1_restore_ctrl */
-}
