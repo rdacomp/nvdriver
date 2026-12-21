@@ -36,6 +36,7 @@
 #include <linux/sysfs.h>
 #include <linux/time64.h>
 #include <linux/timekeeping.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 #include "hwmon_adapter.h"
 
@@ -543,10 +544,17 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
     }
 
     /* Do not touch BAR0 or wake an RTD3-suspended GPU just for passive hwmon
-     * polling; live readings expire on their age bound and return -ENODATA. */
+     * polling; live readings expire on their age bound and return -ENODATA.
+     * The gate is the runtime-PM state, not the usage count: an active GPU
+     * nobody holds (the autosuspend delay after its last close) is polled. */
     pm_dev = READ_ONCE(slot->dev);
     if (!READ_ONCE(slot->removing) && pm_dev && pm_runtime_enabled(pm_dev)) {
-        int pm_rc = pm_runtime_get_if_in_use(pm_dev);
+#if defined(NV_RS_PM_RUNTIME_GET_IF_ACTIVE_IGN_USAGE) || \
+    (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0))
+        int pm_rc = pm_runtime_get_if_active(pm_dev, true);
+#else
+        int pm_rc = pm_runtime_get_if_active(pm_dev);
+#endif
 
         if (pm_rc == 0) {
             mutex_unlock(&slot->poll_lock);

@@ -229,20 +229,42 @@ static inline void mock_run_delayed_work(struct delayed_work *w)
 #define EOPNOTSUPP 95
 #define ENODEV 19
 
-/* Runtime PM: get_if_in_use answers mock_pm_get_rc and takes a reference only when positive. */
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#ifndef LINUX_VERSION_CODE
+#define LINUX_VERSION_CODE KERNEL_VERSION(7, 3, 0)
+#endif
+
+/* Runtime PM as drivers/base/power/runtime.c answers the conditional gets: -EINVAL while disabled
+ * (mock_pm_disabled; pm_runtime_enabled() answers mock_pm_enabled, read earlier), else a reference
+ * and 1 only for an RPM_ACTIVE device, and get_if_in_use only with a usage count above zero.
+ * Neither resumes the device: mock_pm_active never changes here. */
 static bool mock_pm_enabled;
-static int mock_pm_get_rc;
+static bool mock_pm_disabled;
+static bool mock_pm_active;
 static int mock_pm_usage;
 static int mock_pm_gets;
 static inline bool pm_runtime_enabled(struct device *dev) { (void)dev; return mock_pm_enabled; }
-static inline int pm_runtime_get_if_in_use(struct device *dev)
+static inline int mock_pm_get_if(bool ign_usage_count)
+{
+    mock_pm_gets++;
+    if (mock_pm_disabled)
+        return -22;
+    if (!mock_pm_active || (!ign_usage_count && mock_pm_usage == 0))
+        return 0;
+    mock_pm_usage++;
+    return 1;
+}
+static inline int pm_runtime_get_if_in_use(struct device *dev) { (void)dev; return mock_pm_get_if(false); }
+#if defined(NV_RS_PM_RUNTIME_GET_IF_ACTIVE_IGN_USAGE) || \
+    (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0))
+static inline int pm_runtime_get_if_active(struct device *dev, bool ign_usage_count)
 {
     (void)dev;
-    mock_pm_gets++;
-    if (mock_pm_get_rc > 0)
-        mock_pm_usage++;
-    return mock_pm_get_rc;
+    return mock_pm_get_if(ign_usage_count);
 }
+#else
+static inline int pm_runtime_get_if_active(struct device *dev) { (void)dev; return mock_pm_get_if(true); }
+#endif
 static inline void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; }
 static inline int pm_runtime_put_autosuspend(struct device *dev)
 {

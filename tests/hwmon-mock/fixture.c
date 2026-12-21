@@ -156,7 +156,8 @@ static void reset_slot(void)
     mock_rmapi_lock_calls = 0;
     mock_rmapi_lock_depth = 0;
     mock_pm_enabled = false;
-    mock_pm_get_rc = 0;
+    mock_pm_disabled = false;
+    mock_pm_active = false;
     mock_pm_usage = 0;
     mock_pm_gets = 0;
     mock_set_hwmon_poll_ms(500);
@@ -194,7 +195,7 @@ static void note_pm_usage(void)
 }
 
 /* State exercised: a GPU that was never opened is the one that can be suspended here. After the
- * first open the runtime worker keeps it in D0 and pm_runtime_get_if_in_use() returns 1. */
+ * first open the runtime worker keeps it in D0 and holds a usage reference. */
 static void test_runtime_pm_never_wakes_and_balances(void)
 {
     reset_slot();
@@ -204,30 +205,56 @@ static void test_runtime_pm_never_wakes_and_balances(void)
     mock_jiffies += 1000;
     CHECK(read_temp() == -ENODATA && mock_poll_calls == 0 && mock_pm_gets == 1,
           "a suspended GPU is not polled");
-    CHECK(mock_pm_usage == 0, "a refused get leaves no usage reference");
+    CHECK(mock_pm_usage == 0 && !mock_pm_active, "a refused get leaves no usage reference and no wake");
 
-    mock_pm_get_rc = 1;
+    mock_pm_active = true;
+    mock_pm_usage = 1;
     mock_pm_usage_in_poll = 0;
     CHECK(read_temp() == 40000 && mock_poll_calls == 1, "a GPU in use is polled at once");
-    CHECK(mock_pm_usage_in_poll == 1, "the poll runs with the usage reference held");
-    CHECK(mock_pm_usage == 0, "a successful poll drops its usage reference");
+    CHECK(mock_pm_usage_in_poll == 2, "the poll runs with the usage reference held");
+    CHECK(mock_pm_usage == 1, "a successful poll drops its usage reference");
 
     mock_poll_rc = -5;
     mock_jiffies += 1000;
     (void)read_temp();
-    CHECK(mock_poll_calls == 2 && mock_pm_usage == 0, "a failed poll drops its usage reference");
+    CHECK(mock_poll_calls == 2 && mock_pm_usage == 1, "a failed poll drops its usage reference");
 
     mock_poll_rc = -EOPNOTSUPP;
     mock_jiffies += 1000;
     (void)read_temp();
-    CHECK(mock_poll_calls == 3 && mock_pm_usage == 0,
+    CHECK(mock_poll_calls == 3 && mock_pm_usage == 1,
           "an unsupported poll drops its usage reference");
 
     mock_poll_rc = 0;
-    mock_pm_get_rc = -EINVAL;
+    mock_pm_disabled = true;
     mock_jiffies += 1000;
-    CHECK(read_temp() == 40000 && mock_poll_calls == 4 && mock_pm_usage == 0,
+    CHECK(read_temp() == 40000 && mock_poll_calls == 4 && mock_pm_usage == 1,
           "runtime PM disabled meanwhile: polled without a reference to drop");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+/* State exercised: RPM_ACTIVE with a zero usage count, as in the autosuspend delay after the last
+ * close: the GPU is awake and is polled. Gating on the usage count (pm_runtime_get_if_in_use)
+ * skipped it. Once it suspends it is no longer polled, and the poll never resumes it. */
+static void test_runtime_pm_polls_active_gpu_without_users(void)
+{
+    reset_slot();
+    mock_on_poll = note_pm_usage;
+    mock_pm_enabled = true;
+    mock_pm_active = true;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 1) == 0, "register");
+    mock_jiffies += 1000;
+    mock_pm_usage_in_poll = 0;
+    CHECK(read_temp() == 40000 && mock_poll_calls == 1,
+          "an active GPU with a zero usage count is polled");
+    CHECK(mock_pm_usage_in_poll == 1 && mock_pm_usage == 0,
+          "it is polled under a reference, which is dropped");
+
+    mock_pm_active = false;
+    mock_jiffies += 1000;
+    (void)read_temp();
+    CHECK(mock_poll_calls == 1, "after autosuspend it is no longer polled");
+    CHECK(mock_pm_usage == 0 && !mock_pm_active, "and it is not woken");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -1476,6 +1503,7 @@ int main(void)
 #if IS_ENABLED(CONFIG_HWMON)
     test_successful_equal_temperatures();
     test_runtime_pm_never_wakes_and_balances();
+    test_runtime_pm_polls_active_gpu_without_users();
     test_first_read_error_and_recovery();
     test_repeated_read_errors();
     test_partial_sample_without_temperature();
