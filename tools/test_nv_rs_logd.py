@@ -455,6 +455,24 @@ class RotationBudget(unittest.TestCase):
             self.assertFalse(os.path.exists(old))
             self.assertTrue(os.path.exists(os.path.join(root, "current.log")))
 
+    def test_privatize_does_not_follow_file_symlinks(self):
+        with tempfile.TemporaryDirectory() as root:
+            tree = os.path.join(root, "tree")
+            os.makedirs(tree)
+            outside = os.path.join(root, "outside")
+            with open(outside, "w") as f:
+                f.write("keep\n")
+            os.chmod(outside, 0o644)
+            os.symlink(outside, os.path.join(tree, "link"))
+            kept = os.path.join(tree, "current.log")
+            with open(kept, "w") as f:
+                f.write("log\n")
+            os.chmod(kept, 0o644)
+            d.privatize_tree(tree)
+            self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
+            self.assertEqual(os.stat(kept).st_mode & 0o777, 0o600)
+            self.assertTrue(os.path.islink(os.path.join(tree, "link")))
+
 
 class Timeline(unittest.TestCase):
     def test_merge_order_and_offsets(self):
@@ -592,6 +610,35 @@ class Timeline(unittest.TestCase):
             self.assertEqual([t for t, _ in grouped], [101 * 10**9, 102 * 10**9])
             alone_b, _ = tl.gsp_events(b)
             self.assertEqual([t for t, _ in alone_b], [110 * 10**9])
+
+    def test_compressing_segment_is_listed_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            line = f"{d.iso_ns(10**15)} 1 5 LOGRM site 0x1\n"
+            raw = os.path.join(root, "gsp-20260101T000000.000000000Z.log")
+            with open(raw, "w") as f:
+                f.write(line)
+            with gzip.open(raw + ".gz", "wt") as f:
+                f.write(line)
+            with open(os.path.join(root, "current.log"), "w") as f:
+                f.write("")
+            files = tl.gsp_files(root)
+            listed = [p for p in files if os.path.basename(p).startswith("gsp-20260101")]
+            self.assertEqual(listed, [raw + ".gz"])
+            events, _ = tl.gsp_events(root)
+            self.assertEqual(len(events), 1)
+
+    def test_host_monotonic_reset_starts_new_offset(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = os.path.join(root, "current.log")
+            # Host reboot: CLOCK_MONOTONIC resets, and the new GSP timestamp is above the previous boot's max.
+            # Without the monotonic test both lines would share the first boot's offset.
+            rows = [(10**12 + 8 * 10**9, 5 * 10**9, 8 * 10**9),
+                    (2 * 10**12 + 9 * 10**9, 10**6, 9 * 10**9)]
+            with open(p, "w") as f:
+                for wall, mono, gsp in rows:
+                    f.write(f"{d.iso_ns(wall)} {mono} {gsp} LOGRM site 0x1\n")
+            events, _ = tl.gsp_events(p)
+            self.assertEqual([t for t, _ in events], [10**12 + 8 * 10**9, 2 * 10**12 + 9 * 10**9])
 
 
 class Cli(unittest.TestCase):

@@ -97,11 +97,15 @@ def open_private(path, mode="a"):
 
 
 def privatize_tree(root):
-    """Force every directory under `root` to 0700 and every file to 0600."""
+    """Force every directory under `root` to 0700 and every file to 0600.
+
+    Symlink entries are left alone: `chmod` would follow a file symlink and change the target."""
     for d, _, files in os.walk(root):
         os.chmod(d, DIR_MODE)
         for f in files:
             p = os.path.join(d, f)
+            if os.path.islink(p):
+                continue
             try:
                 os.chmod(p, FILE_MODE)
             except FileNotFoundError:

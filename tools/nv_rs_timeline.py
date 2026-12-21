@@ -12,7 +12,8 @@ Sources:
 
 Clocks: a GSP timestamp is GSP ns, not host time. The daemon stamps each record with the end of the poll that
 read it, so host - GSP is an upper bound of the true offset at every line; the offset used is its minimum,
-per GSP boot (a new boot begins where the GSP timestamp goes backwards). Trace timestamps are CLOCK_MONOTONIC;
+per GSP boot (a new boot begins where the GSP timestamp goes backwards, or where host CLOCK_MONOTONIC
+decreases after a host reboot). Trace timestamps are CLOCK_MONOTONIC;
 they are moved to wall time by the median (wall - monotonic) of the GSP log lines, else this host's current one.
 GSP logs that span several host boots (or a suspend: (wall - monotonic) values more than a second apart) do not
 tell which one a trace was recorded in: then --trace-offset gives its (wall - monotonic) ns.
@@ -79,10 +80,26 @@ def _stat_id(path):
     return st.st_ino, st.st_mtime_ns, st.st_size
 
 
+def _logical_gsp_seg(path):
+    """The uncompressed segment name: `gsp-….log.gz` and `gsp-….log.zst` share `gsp-….log`."""
+    for ext in (".zst", ".gz"):
+        if path.endswith(ext):
+            return path.removesuffix(ext)
+    return path
+
+
 def _list_gsp_dir(path):
-    """Rotated segments (compressed, or still uncompressed during rotation) then `current.log`."""
-    segs = sorted(glob.glob(os.path.join(path, "gsp-*.log")))
-    segs += sorted(p for p in glob.glob(os.path.join(path, "gsp-*.log.*")) if p not in segs)
+    """Rotated segments (compressed, or still uncompressed during rotation) then `current.log`.
+
+    `compress()` publishes the archive before it removes the source, so both names can exist. Each
+    logical segment is listed once: the completed archive when it is there, otherwise the raw file."""
+    chosen = {}
+    for p in glob.glob(os.path.join(path, "gsp-*.log")) + glob.glob(os.path.join(path, "gsp-*.log.*")):
+        key = _logical_gsp_seg(p)
+        prev = chosen.get(key)
+        if prev is None or (prev == key and p != key):
+            chosen[key] = p
+    segs = [chosen[k] for k in sorted(chosen)]
     cur = os.path.join(path, "current.log")
     return segs, cur
 
@@ -112,7 +129,7 @@ def gsp_gpu_key(path):
 
 
 def gsp_rows(path, label):
-    """Raw (wall, gsp, text) rows of one directory or file, and its (wall - mono) samples."""
+    """Raw (wall, gsp, mono, text) rows of one directory or file, and its (wall - mono) samples."""
     rows, clock = [], []
     for f in gsp_files(path):
         try:
@@ -133,7 +150,7 @@ def gsp_rows(path, label):
                 print(f"nv_rs_timeline: {f}:{n}: skipped ({e})", file=sys.stderr)
                 continue
             clock.append(wall - mono)
-            rows.append((wall, gsp, f"gsp    {label} {cols[3]} " + (f"gsp={gsp} " if gsp is not None else "")
+            rows.append((wall, gsp, mono, f"gsp    {label} {cols[3]} " + (f"gsp={gsp} " if gsp is not None else "")
                          + (cols[4] if len(cols) > 4 else "")))
     return rows, clock
 
@@ -142,25 +159,34 @@ def gsp_events_from_rows(rows):
     """Place GSP records on the host clock with one minimum offset per boot."""
     # per GSP boot, the smallest (host - GSP) is the tightest offset. The rings of one poll are read at slightly
     # different times, so the GSP time may step back a little between polls; a step back of over 10 ms is taken
-    # as a new boot (shortcut: not measured on hardware; raise it if one boot splits often). A false split only
-    # gives the lines after it a looser minimum (later by up to one poll's lag); a missed reset would move the
-    # new boot's records by the old boot's offset.
-    offsets, boot, last = [], 0, None
-    for wall, gsp, _ in rows:
+    # as a new boot (shortcut: not measured on hardware; raise it if one boot splits often). A host reboot
+    # resets CLOCK_MONOTONIC, which can land the new GSP timestamp at or above the previous boot's largest
+    # value, so a decrease of the host monotonic stamp also starts a new boot. A GSP-only restart that does
+    # not reboot the host still depends on the GSP rollback test. A false split only gives the lines after it
+    # a looser minimum (later by up to one poll's lag); a missed reset would move the new boot's records by
+    # the old boot's offset.
+    offsets, boot, last, last_mono = [], 0, None, None
+    for wall, gsp, mono, _ in rows:
+        host_reboot = last_mono is not None and mono < last_mono
+        last_mono = mono
         if gsp is None:
             offsets.append(None)
+            if host_reboot:
+                boot += 1
+                last = None
             continue
-        if last is not None and gsp < last - 10_000_000:
+        gsp_reboot = last is not None and gsp < last - 10_000_000
+        if host_reboot or gsp_reboot:
             boot += 1
             last = gsp
         else:
             last = gsp if last is None else max(last, gsp)
         offsets.append(boot)
     best = {}
-    for (wall, gsp, _), b in zip(rows, offsets):
+    for (wall, gsp, _, _), b in zip(rows, offsets):
         if b is not None:
             best[b] = min(best.get(b, wall - gsp), wall - gsp)
-    return [(wall if b is None else gsp + best[b], text) for (wall, gsp, text), b in zip(rows, offsets)]
+    return [(wall if b is None else gsp + best[b], text) for (wall, gsp, _, text), b in zip(rows, offsets)]
 
 
 def gsp_events(path):

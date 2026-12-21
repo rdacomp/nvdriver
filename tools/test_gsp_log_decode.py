@@ -264,6 +264,18 @@ class LibOS3Poison(unittest.TestCase):
         recs = g.records(ring(16, [0, 0, meta, 30]))
         self.assertEqual([(r[0], r[3]) for r in recs], [(30, [0, 0])])
 
+    def test_packed_record_whose_arguments_cross_a_poison_gap_is_rejected(self):
+        poison = g.LOG_LOST_POISON
+        older = self.packed(2)
+        rec = self.packed(3)  # one argument, then metadata and timestamp
+        # Kernel poison of qwords 0-21 leaves qword 22 intact. A 3-qword packed record at 21-23
+        # then has an intact metadata/timestamp pair and a poisoned argument.
+        recs = g.records(ring(32, [poison] * 22 + [rec, 30]), lost=22)
+        self.assertEqual(recs, [])
+        recs = g.records(ring(32, [older, 10] + [poison] * 20 + [rec, 30]), lost=20)
+        self.assertEqual([r[0] for r in recs], [10])
+        self.assertEqual(recs[0][3], [])
+
 
 if __name__ == "__main__":
     unittest.main()
