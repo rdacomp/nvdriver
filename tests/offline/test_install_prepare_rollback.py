@@ -16,12 +16,22 @@ HOOKS = r'''
 make() { :; }
 mokutil() { return 1; }
 mountpoint() { return 1; }
+rebind_gpu() {
+  local driver=/sys/bus/pci/drivers/nvidia_rs bdf=0000:01:00.0
+  rm -rf "$driver/$bdf"
+  mkdir -p "$driver/$bdf"
+  touch "$driver/$bdf/prepare_remove"
+}
 # install.sh reads the nvidia-persistenced state before touching a device.
 # The fixture reports it inactive, or active until install.sh stops it when
 # PERSISTENCED_ACTIVE=1, so the prepare path is reached either way.
 systemctl() {
   case "$1" in
     show)
+      if [ "${REBIND_AFTER_SNAPSHOT:-}" = 1 ] && [ ! -e /work/rebound ]; then
+        rebind_gpu
+        touch /work/rebound
+      fi
       if [ "${PERSISTENCED_ACTIVE:-}" = 1 ] && [ ! -e /work/persistenced-stopped ]; then
         echo active
       else
@@ -43,7 +53,9 @@ dmesg() { return 0; }
 # under timeout, which execs sudo directly. The fixture has one GPU, minor 0.
 timeout() {
   case "$*" in
-    *"/tools/nvdriver_gpu_minor.py "*) echo 0 ;;
+    *"/tools/nvdriver_gpu_minor.py "*)
+      if [ "${REBIND_DURING_SNAPSHOT:-}" = 1 ]; then rebind_gpu; fi
+      echo 0 ;;
     *) printf 'unexpected:timeout %s\n' "$*" >> /work/events; return 98 ;;
   esac
 }
@@ -62,11 +74,24 @@ sudo() {
         return 0
       fi
       printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
+    umount)
+      printf 'umount:%s\n' "${@: -1}" >> /work/events
+      if [ "${REBIND_ON_ALIAS_UNMOUNT:-}" = 1 ] && [ ! -e /work/rebound ]; then
+        rebind_gpu
+        touch /work/rebound
+      fi
+      return 0 ;;
     bash)
-      # The alias snapshot: no /dev/nvidia aliases are bound in the fixture.
-      if [ "$2 $3" = "tools/bind_dev_nodes.sh --list-bound" ]; then
+      # The alias snapshot: no /dev/nvidia aliases are bound unless ALIASES=1.
+      if [ "$#" = 3 ] && [ "$2 $3" = "tools/bind_dev_nodes.sh --list-bound" ]; then
+        if [ "${ALIASES:-}" = 1 ]; then printf 'nvidia0\n'; fi
         return 0
       fi
+      case "$2 $3" in
+        "tools/bind_dev_nodes.sh --list-bound"|"tools/bind_dev_nodes.sh --check-bind") return 0 ;;
+        "tools/bind_dev_nodes.sh --bind")
+          printf 'alias-bind:%s\n' "$*" >> /work/events; return 0 ;;
+      esac
       printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
     tee)
       local data
@@ -119,7 +144,8 @@ sudo() {
 class InstallPrepareRollback(unittest.TestCase):
     def exercise(self, devices=('0000:01:00.0',), keep_loaded='', fail_prepare='',
                  fail_unbind_once='', reboot_bdf='', sticky_bind='0',
-                 persistenced_active='0'):
+                 persistenced_active='0', aliases='0', rebind_during_snapshot='0',
+                 rebind_after_snapshot='0', rebind_on_alias_unmount='0'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -145,6 +171,10 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'REBOOT_REQUIRED_BDF', reboot_bdf,
                        '--setenv', 'STICKY_BIND', sticky_bind,
                        '--setenv', 'PERSISTENCED_ACTIVE', persistenced_active,
+                       '--setenv', 'ALIASES', aliases,
+                       '--setenv', 'REBIND_DURING_SNAPSHOT', rebind_during_snapshot,
+                       '--setenv', 'REBIND_AFTER_SNAPSHOT', rebind_after_snapshot,
+                       '--setenv', 'REBIND_ON_ALIAS_UNMOUNT', rebind_on_alias_unmount,
                        '--setenv', 'BUILD_BRIDGES', '0',
                        '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                        '--setenv', 'EXTRACT_FIRMWARE', '0',
@@ -157,6 +187,38 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertFalse((work / 'policy.lock').exists(), 'install.sh left its policy lock')
             return proc, events
 
+
+    def test_binding_change_after_snapshot_aborts_before_preparation(self):
+        proc, events = self.exercise(rebind_after_snapshot='1')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: PCI binding changed since the rollback snapshot for '
+            '0000:01:00.0. Retry installation.',
+            proc.stderr,
+        )
+        self.assertFalse([e for e in events if e.startswith(('prepare:', 'unbind:', 'bind:'))])
+
+    def test_binding_change_during_snapshot_aborts_before_teardown(self):
+        proc, events = self.exercise(rebind_during_snapshot='1')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: PCI binding changed while saving the rollback snapshot for '
+            '0000:01:00.0. Retry installation.',
+            proc.stderr,
+        )
+        self.assertFalse([e for e in events if e.startswith(('prepare:', 'unbind:', 'bind:'))])
+
+    def test_binding_change_during_alias_teardown_aborts_before_preparation(self):
+        proc, events = self.exercise(aliases='1', rebind_on_alias_unmount='1')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'PCI binding changed since the rollback snapshot for '
+            '0000:01:00.0. Retry installation.',
+            proc.stderr,
+        )
+        self.assertIn('umount:/dev/nvidia0', events)
+        self.assertTrue(any(e.startswith('alias-bind:') for e in events))
+        self.assertFalse([e for e in events if e.startswith(('prepare:', 'unbind:', 'bind:'))])
 
     def test_prepare_failure_says_reboot_when_the_driver_reported_it(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0')

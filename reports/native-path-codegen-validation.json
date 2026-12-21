@@ -87,11 +87,11 @@
       280
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
-      280
+      "<nv_rs_codegen_audit::fault_owner::FaultOwner<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::prepare_default",
+      264
     ]
   ],
-  "object_sha256": "391464dec78acefc431c5b0b22f222737a14c10af98fc6e2fce07488e5e67fd1",
+  "object_sha256": "914286c0daa92d534ac3e4133011d8319ffc083c4c1526f2ca8737c2ca6a5332",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
