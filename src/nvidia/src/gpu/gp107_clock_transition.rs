@@ -10,6 +10,8 @@ use super::{
 use nv_rs_abi::NvStatus;
 
 pub const REQUEST_BYTES: usize = 0xd8;
+/// CLK `0x0d` fn `0x0c` client clock update (`_nv020897rm`).
+pub const CLOCK_CLIENT_REQUEST_BYTES: usize = 0x1c;
 
 pub const GPC2CLK: u32 = 0x1000;
 pub const XBAR2CLK: u32 = 0x4000;
@@ -51,7 +53,7 @@ fn write_u32(out: &mut [u8], offset: usize, value: u32) {
     }
 }
 
-fn initialize(out: &mut [u8; REQUEST_BYTES], unit: u8, function: u8) {
+fn initialize(out: &mut [u8], unit: u8, function: u8) {
     let zero = core::hint::black_box(0);
     for byte in &mut out[..] {
         *byte = core::hint::black_box(zero);
@@ -124,6 +126,74 @@ impl FllClocks {
         rail.write_record(out, 0xa8);
         Ok(())
     }
+}
+
+/// The non-FLL video clock targets for the GP102 deep park: the VBIOS P8
+/// state's minimum video clock and the boot P8 nominal it is restored to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParkedVideoClient {
+    pub target_khz: u32,
+    pub restore_khz: u32,
+}
+
+impl ParkedVideoClient {
+    /// CLK `0x0d` fn `0x0c` request (`_nv020897rm`): the request carries the
+    /// domain's target frequency in kHz at +0x10 and the caller flag byte at
+    /// +0x18, and is posted asynchronously (`request[0] = 2`).  The domain
+    /// is the single non-FLL clock client the ClockManager selected before
+    /// the request; the frequency is the same `domain+0x50` value the FLL
+    /// CLK_0d 0x0b packet carries, so it uses the same kHz units.
+    pub fn video_request(
+        self,
+        target_khz: u32,
+        transition: u8,
+        out: &mut [u8; CLOCK_CLIENT_REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        if target_khz == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        initialize(out, 0x0d, 0x0c);
+        out[0] = 2;
+        write_u32(out, 0x10, target_khz);
+        out[0x18] = transition;
+        Ok(())
+    }
+
+    pub fn park_request(
+        self,
+        transition: u8,
+        out: &mut [u8; CLOCK_CLIENT_REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        self.video_request(self.target_khz, transition, out)
+    }
+
+    pub fn restore_request(
+        self,
+        transition: u8,
+        out: &mut [u8; CLOCK_CLIENT_REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        self.video_request(self.restore_khz, transition, out)
+    }
+}
+
+/// The VBIOS boot P-state's video clock bounds when the P8 minimum is below
+/// the P8 nominal (GTX 1080 Ti P8: 405 MHz min, 1080 MHz nominal).
+pub fn p8_video_client(rom: &[u8]) -> Result<Option<ParkedVideoClient>, NvStatus> {
+    let pstates = ClockPstates::from_rom(rom)?;
+    let p8 = pstates
+        .state_by_id(pstates.initial_id())
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let video = p8
+        .clocks
+        .get(usize::from(VIDEO_DOMAIN))
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    if video.min_mhz == 0 || video.nominal_mhz == 0 || video.min_mhz >= video.nominal_mhz {
+        return Ok(None);
+    }
+    Ok(Some(ParkedVideoClient {
+        target_khz: u32::from(video.min_mhz) * 1000,
+        restore_khz: u32::from(video.nominal_mhz) * 1000,
+    }))
 }
 
 fn point_at_or_above(
@@ -262,10 +332,13 @@ pub fn boost_operating_point(
 /// The rail is therefore the maximum of the evaluated V/F point voltages the
 /// board's PMU VFE returns for the clocks the parked domains keep: GPC at the
 /// P8-min GPC2CLK, MCLK at the P8 nominal 405 MHz and video at the P8 nominal
-/// 1080 MHz (the P8-min request only moves GPC/XBAR/SYS). On this board the
-/// video 1080 MHz V/F point equals the boot rail (693.75 mV), so the guard
-/// keeps the baseline rail until the display clock is also lowered; it drops
-/// the rail only when every parked domain's V/F point is below it. The GPC-only
+/// 1080 MHz (the P8-min request only moves GPC/XBAR/SYS). The park lowers the
+/// video clock with CLK `0x0d` fn `0x0c` first, so `p8_min_operating_point`
+/// evaluates video at the P8 minimum (405 MHz); `p8_fallback_operating_point`
+/// keeps the video nominal for the fallback when the client request fails.
+/// The video 1080 MHz V/F point equals the boot rail (693.75 mV), so the
+/// fallback keeps the baseline rail; it drops the rail only when every parked
+/// domain's V/F point is below it. The GPC-only
 /// 450 mV floor is below the memory/video points and requesting it hung the
 /// GP102 on 2026-12-20 (PCIe Completion Timeout, PMU error 0x40). Never lower
 /// the rail below the computed V/F maximum or raise it above `baseline`.
@@ -276,6 +349,28 @@ pub fn p8_min_operating_point(
     baseline: OperatingPoint,
     status: &[u8],
 ) -> Result<Option<OperatingPoint>, NvStatus> {
+    p8_min_point(rom, fll, baseline, status, true)
+}
+
+/// The same P8 minimum point with the video domain kept at the P8 nominal
+/// clock: the fallback when the video clock client (`CLK 0x0d` fn `0x0c`) is
+/// not accepted and the park returns to the previous FLL-only point.
+pub fn p8_fallback_operating_point(
+    rom: &[u8],
+    fll: &[u8],
+    baseline: OperatingPoint,
+    status: &[u8],
+) -> Result<Option<OperatingPoint>, NvStatus> {
+    p8_min_point(rom, fll, baseline, status, false)
+}
+
+fn p8_min_point(
+    rom: &[u8],
+    fll: &[u8],
+    baseline: OperatingPoint,
+    status: &[u8],
+    video_lowered: bool,
+) -> Result<Option<OperatingPoint>, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
     let p8 = pstates
         .state_by_id(pstates.initial_id())
@@ -283,19 +378,21 @@ pub fn p8_min_operating_point(
     let Some(clocks) = p8_min_clocks(&p8, fll, baseline.clocks)? else {
         return Ok(None);
     };
-    let rail = p8_min_rail(rom, status, &p8, clocks, baseline.rail)?;
+    let rail = p8_min_rail(rom, status, &p8, clocks, baseline.rail, video_lowered)?;
     Ok(Some(OperatingPoint { clocks, rail }))
 }
 
 /// Maximum evaluated V/F point voltage for the domains that stay clocked at
 /// the P8 minimum. GPC uses the target P8-min GPC2CLK; the other master
-/// domains keep their P8 nominal clocks (MCLK 405 MHz, video 1080 MHz).
+/// domains keep their P8 clock: MCLK at 405 MHz and video at its P8 minimum
+/// when `video_lowered` (the park applies `p8_video_client`), else nominal.
 fn p8_min_rail(
     rom: &[u8],
     status: &[u8],
     p8: &Pstate,
     clocks: FllClocks,
     baseline: LogicRail,
+    video_lowered: bool,
 ) -> Result<LogicRail, NvStatus> {
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
@@ -308,10 +405,15 @@ fn p8_min_rail(
         let target_mhz = if domain.index == GPC_DOMAIN {
             u16::try_from(clocks.gpc_khz / 1000).map_err(|_| NvStatus::NOT_SUPPORTED)?
         } else {
-            p8.clocks
+            let bounds = p8
+                .clocks
                 .get(usize::from(domain.index))
-                .map(|bounds| bounds.nominal_mhz)
-                .ok_or(NvStatus::NOT_SUPPORTED)?
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
+            if video_lowered && domain.index == VIDEO_DOMAIN {
+                bounds.min_mhz
+            } else {
+                bounds.nominal_mhz
+            }
         };
         if target_mhz == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -1033,7 +1135,7 @@ mod tests {
         fll
     }
 
-    fn p8_rail_status(video_1080_uv: u32) -> std::vec::Vec<u8> {
+    fn p8_rail_status(video_405_uv: u32) -> std::vec::Vec<u8> {
         const STATUS_BYTES: usize = 0x110 + 2048 * 0xa0;
         let mut status = std::vec![0u8; STATUS_BYTES];
         status[..3].copy_from_slice(&[5, 0xff, 5]);
@@ -1066,17 +1168,16 @@ mod tests {
         {
             set_point(&mut status, 80 + offset, frequency, uv);
         }
-        // Video programs 0..6: points 85..91, 1080 MHz at the caller's voltage.
+        // Video programs 0..6: points 85..91, 405 MHz at the caller's voltage
+        // and 1080 MHz 50 mV above it.
         for (offset, frequency) in [405u16, 540, 648, 810, 945, 1080, 1325]
             .into_iter()
             .enumerate()
         {
-            let uv = if frequency == 1080 {
-                video_1080_uv
-            } else if frequency > 1080 {
-                video_1080_uv + 50_000
+            let uv = if frequency == 1325 {
+                video_405_uv + 100_000
             } else {
-                600_000 + (offset as u32) * 10_000
+                video_405_uv + (offset as u32) * 10_000
             };
             set_point(&mut status, 85 + offset, frequency, uv);
         }
@@ -1098,7 +1199,7 @@ mod tests {
                 minimum_uv: 693_750,
             },
         };
-        let status = p8_rail_status(650_000);
+        let status = p8_rail_status(600_000);
         let point = p8_min_operating_point(&rom, &fll, baseline, &status)
             .unwrap()
             .unwrap();
@@ -1110,19 +1211,57 @@ mod tests {
                 sys_khz: 1_088_000,
             }
         );
-        // GPC 278 MHz picks the 450 mV floor, MCLK 405 MHz 600 mV, video 1080 MHz
-        // 650 mV; the non-GPC maximum is the binding rail.
+        // GPC 278 MHz picks the 450 mV floor, MCLK 405 MHz 600 mV, video 405 MHz
+        // (lowered by CLK_0d 0x0c) 600 mV; the non-GPC maximum is the binding rail.
         assert_eq!(
             point.rail,
+            LogicRail {
+                target_uv: 600_000,
+                minimum_uv: 600_000,
+            }
+        );
+        // Without the video client the video 1080 MHz point (650 mV) still binds,
+        // which is the FLL-only fallback point.
+        let fallback = p8_fallback_operating_point(&rom, &fll, baseline, &status)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.clocks, point.clocks);
+        assert_eq!(
+            fallback.rail,
             LogicRail {
                 target_uv: 650_000,
                 minimum_uv: 650_000,
             }
         );
+        // The P8 video client target/restore clocks come from the same state.
+        assert_eq!(
+            p8_video_client(&rom),
+            Ok(Some(ParkedVideoClient {
+                target_khz: 405_000,
+                restore_khz: 1_080_000,
+            }))
+        );
+        let mut request = [0u8; CLOCK_CLIENT_REQUEST_BYTES];
+        p8_video_client(&rom)
+            .unwrap()
+            .unwrap()
+            .park_request(1, &mut request)
+            .unwrap();
+        assert_eq!(request[..3], [2, 0x0d, 0x0c]);
+        assert_eq!(
+            u32::from_le_bytes(request[0x10..0x14].try_into().unwrap()),
+            405_000
+        );
+        assert_eq!(request[0x18], 1);
+        assert!(request[3..0x10].iter().all(|byte| *byte == 0));
         // A V/F point above the boot rail is refused rather than lowering under it.
         let high = p8_rail_status(700_000);
         assert_eq!(
             p8_min_operating_point(&rom, &fll, baseline, &high),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            p8_fallback_operating_point(&rom, &fll, baseline, &high),
             Err(NvStatus::NOT_SUPPORTED)
         );
         // Missing VF status is refused (no blind rail lowering).
