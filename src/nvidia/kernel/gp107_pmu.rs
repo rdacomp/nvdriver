@@ -589,10 +589,58 @@ fn boost3_idle_publish_args(
     )
 }
 
+/// Publication selected for one idle Boost 3.0 tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Boost3IdlePublish {
+    /// No fresh sample and no pending rollback: keep the previous reading.
+    Keep,
+    /// Publish this selection.
+    Publish(Boost3LivePublish),
+}
+
+/// Chooses the idle-tick publication. A pending rollback withholds the rail on
+/// every tick: a fresh sample still publishes power, cap and clock without the
+/// rail, while a rate-limited or failed sample (`None`) publishes only the
+/// withheld rail (`volt_uv` set to `None`) with power, cap and clock
+/// unchanged.
+fn boost3_idle_publish(
+    current: OperatingPoint,
+    pending_rollback: bool,
+    assume_power_mw: u32,
+    fresh_sample: Option<(u32, u32)>,
+) -> Boost3IdlePublish {
+    match fresh_sample {
+        Some((power_mw, power_cap_mw)) => {
+            let (assume_power, volt_uv, power_mw, cap_mw, gpc_mhz) =
+                boost3_idle_publish_args(
+                    current,
+                    pending_rollback,
+                    assume_power_mw,
+                    power_mw,
+                    power_cap_mw,
+                );
+            Boost3IdlePublish::Publish(boost3_live_publish(
+                assume_power,
+                volt_uv,
+                power_mw,
+                cap_mw,
+                gpc_mhz,
+            ))
+        }
+        None if pending_rollback => {
+            Boost3IdlePublish::Publish(Boost3LivePublish::TransitionVolt {
+                volt_uv: None,
+                power_cap_mw: 0,
+                gpc_mhz: None,
+            })
+        }
+        None => Boost3IdlePublish::Keep,
+    }
+}
+
 /// Publishes a Boost 3.0 sample. In assume-power mode (`gp10x_boost3=2`) the fabricated
 /// governor input is not board-power telemetry: publish rail, cap and clock only and keep
 /// hwmon/NVML power invalid instead.
-#[inline(never)]
 fn publish_boost3_live(
     pci: *mut core::ffi::c_void,
     assume_power: bool,
@@ -601,7 +649,15 @@ fn publish_boost3_live(
     power_cap_mw: u32,
     gpc_mhz: Option<u32>,
 ) {
-    match boost3_live_publish(assume_power, volt_uv, power_mw, power_cap_mw, gpc_mhz) {
+    publish_boost3_live_selection(
+        pci,
+        boost3_live_publish(assume_power, volt_uv, power_mw, power_cap_mw, gpc_mhz),
+    );
+}
+
+#[inline(never)]
+fn publish_boost3_live_selection(pci: *mut core::ffi::c_void, selection: Boost3LivePublish) {
+    match selection {
         Boost3LivePublish::TransitionVolt {
             volt_uv,
             power_cap_mw,
@@ -3256,6 +3312,38 @@ const fn restore_fll_ascending(deep_idle: bool) -> bool {
     deep_idle
 }
 
+/// True when the park lowered the video client clock and no deep-idle park
+/// still owns it: the restore path must put the nominal video clock back.
+const fn pending_video_restore(video_lowered: bool, deep_idle: bool) -> bool {
+    video_lowered && !deep_idle
+}
+
+/// Whether an unraised runtime still has a clock, rail or video change left to
+/// restore. A deep-idle park keeps its lowered video clock on purpose until
+/// wake restores it, so only a video restore pending outside the park counts.
+const fn rollback_pending(
+    raised: bool,
+    clock_changed: bool,
+    voltage_changed: bool,
+    video_restore_pending: bool,
+) -> bool {
+    !raised && (clock_changed || voltage_changed || video_restore_pending)
+}
+
+/// Bounded retry policy for a pending rollback: a poisoned transport or an
+/// exhausted retry budget (`LIVE_ROLLBACK_RETRIES`) retires the runtime.
+const fn rollback_can_retry(transport_failed: bool, retries: u8) -> bool {
+    !transport_failed && retries < LIVE_ROLLBACK_RETRIES
+}
+
+/// Whether a restore attempt that left the parked video clock lowered keeps
+/// the 20 ms wake tick active so the runtime worker retries the bounded
+/// restore instead of leaving the video clock parked until a boost demand or
+/// teardown.
+const fn restore_keeps_wake_tick(result_failed: bool, video_restore_pending: bool) -> bool {
+    result_failed && video_restore_pending
+}
+
 trait HostDividerOps {
     fn read_divider(&mut self) -> Result<u32, NvStatus>;
     fn write_divider(&mut self, value: u32) -> Result<(), NvStatus>;
@@ -3536,10 +3624,8 @@ impl ClockHardware {
     }
 
     fn cancel_idle_park(&mut self, pci: *mut c_void) {
-        if self.park_resume.is_some() || self.idle_park.is_parked() {
-            self.park_resume = None;
-            unsafe { nv_rs_runtime_set_wake_tick(pci, false) };
-        }
+        self.park_resume = None;
+        unsafe { nv_rs_runtime_set_wake_tick(pci, false) };
         Self::set_live_pstate_flag(pci, false);
         self.idle_park.reset();
     }
@@ -4008,7 +4094,6 @@ impl ClockHardware {
                     self.park_resume = None;
                     self.idle_park.abort_transition();
                     Self::set_live_pstate_flag(pci, false);
-                    unsafe { nv_rs_runtime_set_wake_tick(pci, false) };
                     return;
                 }
             }
@@ -4308,12 +4393,21 @@ impl ClockHardware {
         Ok(())
     }
 
+    fn has_pending_video_restore(&self) -> bool {
+        pending_video_restore(self.video_lowered, self.deep_idle)
+    }
+
     fn has_pending_rollback(&self) -> bool {
-        !self.raised && (self.clock_changed || self.voltage_changed)
+        rollback_pending(
+            self.raised,
+            self.clock_changed,
+            self.voltage_changed,
+            self.has_pending_video_restore(),
+        )
     }
 
     fn can_retry_rollback(&self, transport: &pmu_fbq::Transport) -> bool {
-        !transport.has_failed() && self.rollback_retries < LIVE_ROLLBACK_RETRIES
+        rollback_can_retry(transport.has_failed(), self.rollback_retries)
     }
 
     #[inline(never)]
@@ -4350,10 +4444,17 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
         if self.gp102 {
-            return gp107_boost::settle_retry_budget(
+            let result = gp107_boost::settle_retry_budget(
                 self.restore_gp102(io, transport),
                 &mut self.rollback_retries,
             );
+            if restore_keeps_wake_tick(result.is_err(), self.has_pending_video_restore()) {
+                // Keep the 20 ms wake tick active while only the parked video
+                // clock is left to restore: the next ticks retry the bounded
+                // rollback instead of leaving the video clock lowered.
+                unsafe { nv_rs_runtime_set_wake_tick(io.aperture.guard.pci_token(), true) };
+            }
+            return result;
         }
         if !self.voltage_changed && !self.clock_changed {
             return Ok(());
@@ -4478,6 +4579,11 @@ impl ClockHardware {
         );
         if res.is_ok() {
             let (io_ref, transport_ref, _, _, _) = ctx;
+            // The FLL and rail are back at the baseline: the deep-idle park no
+            // longer owns the lowered video clock, so a failed video restore
+            // below leaves a pending video rollback for the worker to retry.
+            self.current = self.baseline;
+            self.deep_idle = false;
             if self.video_lowered {
                 if let Some(client) = self.video_client {
                     match Self::set_video_client(io_ref, transport_ref, client, true, 0) {
@@ -4511,8 +4617,6 @@ impl ClockHardware {
                 self.host_divider_parked = false;
                 io_ref.note(0x4c47_02e9, nominal);
             }
-            self.current = self.baseline;
-            self.deep_idle = false;
             if let Some(b3) = self.boost3.as_mut() {
                 let b3: &mut Boost3State = b3;
                 let sample = if b3.assume_power_mw != 0 {
@@ -4987,19 +5091,17 @@ impl ClockHardware {
         if !self.raised {
             // Keep hwmon power1_average live at 1 Hz while idle. A failed sample keeps the
             // previous one (aged out by POWER_SAMPLE_MAX_AGE_NS) instead of publishing 0.
-            if last_step_ns != 0
-                && now.wrapping_sub(last_step_ns) < gp10x_boost3::BOOST3_CURVE_REFRESH_NS
-            {
-                return;
-            }
-            // The active rail is the parked point while deep idle, not the boot
-            // baseline: publishing the baseline here would overwrite hwmon's
-            // parked voltage on every idle power sample. A pending rollback
-            // leaves the hardware rail unverified, so withhold the rail until
-            // the restore completes.
+            // The active rail is the parked point while deep idle, not the boot baseline:
+            // publishing the baseline here would overwrite hwmon's parked voltage on every
+            // idle power sample. A pending rollback withholds the rail on every tick: a
+            // rate-limited or failed sample still invalidates it before returning so hwmon
+            // cannot keep the pre-rollback voltage.
             let pending_rollback = self.has_pending_rollback();
-            let current = self.current;
-            if let Some(b3) = self.boost3.as_mut() {
+            let rate_limited = last_step_ns != 0
+                && now.wrapping_sub(last_step_ns) < gp10x_boost3::BOOST3_CURVE_REFRESH_NS;
+            let fresh_sample = if rate_limited {
+                None
+            } else if let Some(b3) = self.boost3.as_mut() {
                 let b3: &mut Boost3State = b3;
                 b3.last_step_ns = now;
                 let sample = if b3.assume_power_mw != 0 {
@@ -5016,34 +5118,29 @@ impl ClockHardware {
                         None,
                     )
                 };
-                if let Ok((Some(mw), path)) = sample {
-                    if path != 0 {
-                        b3.surface_only = path == PMGR_POWER_PATH_CHANNEL_STATUS;
-                        b3.note_pmgr_sample_once(
-                            io,
-                            path,
-                            mw,
-                            path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
-                        );
+                match sample {
+                    Ok((Some(mw), path)) => {
+                        if path != 0 {
+                            b3.surface_only = path == PMGR_POWER_PATH_CHANNEL_STATUS;
+                            b3.note_pmgr_sample_once(
+                                io,
+                                path,
+                                mw,
+                                path == PMGR_POWER_PATH_PWR_MONITOR_STATUS,
+                            );
+                        }
+                        Some((mw, b3.effective_power_limit_mw(io)))
                     }
-                    let eff_cap_mw = b3.effective_power_limit_mw(io);
-                    let (assume_power, volt_uv, power_mw, cap_mw, gpc_mhz) =
-                        boost3_idle_publish_args(
-                            current,
-                            pending_rollback,
-                            b3.assume_power_mw,
-                            mw,
-                            eff_cap_mw,
-                        );
-                    publish_boost3_live(
-                        pci,
-                        assume_power,
-                        volt_uv,
-                        power_mw,
-                        cap_mw,
-                        gpc_mhz,
-                    );
+                    _ => None,
                 }
+            } else {
+                None
+            };
+            let assume_power_mw = self.boost3.as_ref().map_or(0, |b3| b3.assume_power_mw);
+            if let Boost3IdlePublish::Publish(selection) =
+                boost3_idle_publish(self.current, pending_rollback, assume_power_mw, fresh_sample)
+            {
+                publish_boost3_live_selection(pci, selection);
             }
             return;
         }
@@ -7116,6 +7213,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_rollback_idle_tick_withholds_the_rail_before_early_exits() {
+        let current = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 139_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            },
+            rail: LogicRail {
+                target_uv: 650_000,
+                minimum_uv: 650_000,
+            },
+        };
+        assert_eq!(
+            boost3_idle_publish(current, true, 0, Some((17_000, 250_000))),
+            Boost3IdlePublish::Publish(Boost3LivePublish::PowerVolt {
+                volt_uv: None,
+                power_mw: 17_000,
+                power_cap_mw: 250_000,
+                gpc_mhz: None,
+            }),
+            "the sampled path keeps publishing power and cap with the rail withheld"
+        );
+        assert_eq!(
+            boost3_idle_publish(current, true, 17_000, Some((17_000, 250_000))),
+            Boost3IdlePublish::Publish(Boost3LivePublish::TransitionVolt {
+                volt_uv: None,
+                power_cap_mw: 250_000,
+                gpc_mhz: None,
+            }),
+            "assume-power publishes the cap with the rail withheld"
+        );
+        for assume_power_mw in [0, 17_000] {
+            assert_eq!(
+                boost3_idle_publish(current, true, assume_power_mw, None),
+                Boost3IdlePublish::Publish(Boost3LivePublish::TransitionVolt {
+                    volt_uv: None,
+                    power_cap_mw: 0,
+                    gpc_mhz: None,
+                }),
+                "the rate-limited and failed-sample exits withhold the rail immediately"
+            );
+        }
+        assert_eq!(
+            boost3_idle_publish(current, false, 0, None),
+            Boost3IdlePublish::Keep,
+            "without a pending rollback a failed sample keeps the previous reading"
+        );
+    }
+
     struct MockFailedParkVideo {
         events: Vec<&'static str>,
         rail_result: Result<(), NvStatus>,
@@ -7197,6 +7344,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn video_only_rollback_pending_drives_bounded_retry_and_retirement() {
+        // After a failed wake restored the FLL and rail but not the nominal
+        // video clock, only the parked video flag is left.
+        let video_pending = pending_video_restore(true, false);
+        assert!(video_pending);
+        assert!(rollback_pending(false, false, false, video_pending));
+        assert!(restore_keeps_wake_tick(true, video_pending));
+        assert!(!restore_keeps_wake_tick(false, video_pending));
+        assert!(!restore_keeps_wake_tick(true, false));
+
+        // A lower clock or rail change is still a pending rollback on its own.
+        assert!(rollback_pending(false, true, false, false));
+        assert!(rollback_pending(false, false, true, false));
+        // An intentional deep-idle park keeps its lowered video clock without
+        // a pending rollback, and a raised point is not a rollback.
+        assert!(!pending_video_restore(true, true));
+        assert!(!rollback_pending(
+            false,
+            false,
+            false,
+            pending_video_restore(true, true)
+        ));
+        assert!(!rollback_pending(true, false, false, video_pending));
+
+        // Each failed retry spends one bounded attempt; retirement follows when
+        // the budget is exhausted while the video restore is still pending.
+        let mut retries = 0u8;
+        let mut attempts = 0u8;
+        while rollback_pending(false, false, false, video_pending)
+            && rollback_can_retry(false, retries)
+        {
+            retries += 1;
+            attempts += 1;
+            assert!(gp107_boost::settle_retry_budget(Err(INVALID_STATE), &mut retries).is_err());
+        }
+        assert_eq!(attempts, LIVE_ROLLBACK_RETRIES);
+        assert_eq!(retries, LIVE_ROLLBACK_RETRIES);
+        assert!(!rollback_can_retry(false, retries));
+        assert!(rollback_pending(false, false, false, video_pending));
+        // A successful restore clears the retry budget, and a poisoned
+        // transport retires immediately even with retries left.
+        assert!(gp107_boost::settle_retry_budget(Ok(()), &mut retries).is_ok());
+        assert_eq!(retries, 0);
+        assert!(!rollback_can_retry(true, 0));
+    }
+
     struct MockPendingRollbackTick {
         events: Vec<&'static str>,
         published: Option<Boost3LivePublish>,
@@ -7217,9 +7411,12 @@ mod tests {
                     minimum_uv: 650_000,
                 },
             };
-            let (assume, volt, power, cap, gpc) =
-                boost3_idle_publish_args(current, true, 0, 17_000, 250_000);
-            self.published = Some(boost3_live_publish(assume, volt, power, cap, gpc));
+            let Boost3IdlePublish::Publish(selection) =
+                boost3_idle_publish(current, true, 0, Some((17_000, 250_000)))
+            else {
+                panic!("a pending rollback with a fresh sample publishes");
+            };
+            self.published = Some(selection);
         }
 
         fn retry_rollback(&mut self) -> Result<(), NvStatus> {
