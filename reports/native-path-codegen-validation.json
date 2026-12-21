@@ -47,15 +47,15 @@
       360
     ],
     [
+      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
+      344
+    ],
+    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
       344
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
-      344
-    ],
-    [
-      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
       344
     ],
     [
@@ -71,6 +71,10 @@
       312
     ],
     [
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
+      296
+    ],
+    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push",
       296
     ],
@@ -79,19 +83,15 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
-      296
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      280
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
       280
-    ],
-    [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
-      280
     ]
   ],
-  "object_sha256": "9264303cddc4f0eb6ca893ada13ca669186fe38614ba6aa54f7946c0fcaa150f",
+  "object_sha256": "9ec3c6834ef6f35ea19fab41104fd19b695121a96259e1bdd982ef0412e20acc",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -236,6 +236,7 @@
     "                 U nv_rs_hbm_clock_quiesce_abort_log",
     "                 U nv_rs_hwmon_12vhpwr_pins",
     "                 U nv_rs_hwmon_bound_pin_source",
+    "                 U nv_rs_hwmon_invalidate_gp10x_volt",
     "                 U nv_rs_hwmon_invalidate_mem_clk",
     "                 U nv_rs_hwmon_mark_polled",
     "                 U nv_rs_hwmon_poll_ms",

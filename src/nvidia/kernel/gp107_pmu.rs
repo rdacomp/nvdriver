@@ -517,7 +517,9 @@ enum Boost3LivePublish {
     },
     /// Assumed power or a transition: rail, cap and clock only.
     TransitionVolt {
-        volt_uv: u32,
+        /// `None` withholds an unverified rail, which clears hwmon's voltage
+        /// sample at once instead of leaving the previous one valid.
+        volt_uv: Option<u32>,
         power_cap_mw: u32,
         gpc_mhz: Option<u32>,
     },
@@ -535,7 +537,7 @@ fn boost3_live_publish(
 ) -> Boost3LivePublish {
     if assume_power {
         Boost3LivePublish::TransitionVolt {
-            volt_uv: volt_uv.unwrap_or(0),
+            volt_uv,
             power_cap_mw,
             gpc_mhz,
         }
@@ -2758,7 +2760,12 @@ impl Session {
         if clock.hardware.gp102 { clock.hardware.service_thermal_guard(&mut io, &mut self.transport); }
         if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
         if request.is_none() && clock.hardware.has_pending_rollback() {
-            return clock.hardware.retry_rollback(&mut io, &mut self.transport);
+            let mut ops = PmuPendingRollbackTick {
+                hardware: &mut clock.hardware,
+                io: &mut io,
+                transport: &mut self.transport,
+            };
+            return service_pending_rollback_tick(&mut ops);
         }
         let mut policy = RuntimeClockPolicy {
             io: &mut io,
@@ -3213,6 +3220,34 @@ impl DeepIdleRecord {
     }
 }
 
+/// Runtime recovery state after the deep-idle transition failed and the
+/// terminal baseline restore was attempted. The parked video clock stays
+/// recorded whenever its compensating restore did not succeed, so wake and
+/// teardown restore the nominal clock; a failed baseline FLL/rail recovery
+/// keeps both recovery flags set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FailedParkState {
+    video_lowered: bool,
+    clock_changed: bool,
+    voltage_changed: bool,
+}
+
+impl FailedParkState {
+    const fn terminal(video_moved: bool, baseline_recovered: bool) -> Self {
+        Self {
+            video_lowered: video_moved,
+            clock_changed: !baseline_recovered,
+            voltage_changed: !baseline_recovered,
+        }
+    }
+
+    fn apply(self, hardware: &mut ClockHardware) {
+        hardware.video_lowered = self.video_lowered;
+        hardware.clock_changed = self.clock_changed;
+        hardware.voltage_changed = self.voltage_changed;
+    }
+}
+
 /// Whether the baseline FLL restore must use the ascending order: the FLLs are
 /// at a verified deep-idle point below the baseline. `deep_idle` is recorded
 /// before the host-divider transaction, so an unconfirmed divider rollback
@@ -3329,6 +3364,107 @@ impl HostDividerOps for PmuDividerOps<'_, '_, '_> {
 
     fn note(&mut self, stage: u32, value: u32) {
         self.io.note(stage, value);
+    }
+}
+
+/// Outcome of restoring the nominal video clock after a failed deep-idle
+/// transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailedParkVideoRestore {
+    /// The nominal video clock was restored (or was never moved).
+    Restored,
+    /// The baseline rail could not be restored, so the nominal video clock
+    /// was not requested.
+    RailFailed,
+    /// The baseline rail is back but the video client refused the nominal
+    /// clock request.
+    VideoFailed(NvStatus),
+}
+
+trait FailedParkVideoOps {
+    fn restore_baseline_rail(&mut self) -> Result<(), NvStatus>;
+    fn restore_video(&mut self) -> Result<(), NvStatus>;
+}
+
+/// Restores the nominal video clock after the descending park transition
+/// failed. The failed descending CLK_0b request may have applied the lower
+/// rail, so the baseline rail is restored and verified before the faster
+/// nominal video clock is requested (voltage before frequency); the nominal
+/// clock is not requested when the rail restore fails.
+fn restore_video_after_failed_park(
+    ops: &mut impl FailedParkVideoOps,
+    rail_changed: bool,
+) -> FailedParkVideoRestore {
+    if rail_changed {
+        if ops.restore_baseline_rail().is_err() {
+            return FailedParkVideoRestore::RailFailed;
+        }
+    }
+    match ops.restore_video() {
+        Ok(()) => FailedParkVideoRestore::Restored,
+        Err(status) => FailedParkVideoRestore::VideoFailed(status),
+    }
+}
+
+struct PmuVideoRestoreOps<'a, 'b, 'c> {
+    io: &'a mut PmuIo<'b, 'c>,
+    transport: &'a mut pmu_fbq::Transport,
+    vid: &'a gp107_voltage::ThermalVid,
+    packet: &'a mut ImageBuffer,
+    baseline: LogicRail,
+    gp102: bool,
+    client: gp107_clock_transition::ParkedVideoClient,
+}
+
+impl FailedParkVideoOps for PmuVideoRestoreOps<'_, '_, '_> {
+    fn restore_baseline_rail(&mut self) -> Result<(), NvStatus> {
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let mut voltage_set = false;
+        BoardGroups::set_verified_voltage(
+            self.io,
+            self.transport,
+            self.vid,
+            self.baseline,
+            packet,
+            &mut voltage_set,
+            self.gp102,
+        )
+        .map(|_| ())
+        .inspect_err(|status| self.io.note(0x4c47_01bb, status.0))
+    }
+
+    fn restore_video(&mut self) -> Result<(), NvStatus> {
+        ClockHardware::set_video_client(self.io, self.transport, self.client, true, 0)
+    }
+}
+
+/// Side effects of one periodic no-demand tick while a core clock/rail
+/// rollback is pending: the idle Boost 3.0 sample still runs (power, cap and
+/// clock, with the unverified rail withheld) before the rollback is retried.
+trait PendingRollbackTickOps {
+    fn publish_idle(&mut self);
+    fn retry_rollback(&mut self) -> Result<(), NvStatus>;
+}
+
+fn service_pending_rollback_tick(ops: &mut impl PendingRollbackTickOps) -> Result<(), NvStatus> {
+    ops.publish_idle();
+    ops.retry_rollback()
+}
+
+struct PmuPendingRollbackTick<'a, 'b, 'c> {
+    hardware: &'a mut ClockHardware,
+    io: &'a mut PmuIo<'b, 'c>,
+    transport: &'a mut pmu_fbq::Transport,
+}
+
+impl PendingRollbackTickOps for PmuPendingRollbackTick<'_, '_, '_> {
+    fn publish_idle(&mut self) {
+        self.hardware.service_boost3(self.io, self.transport);
+    }
+
+    fn retry_rollback(&mut self) -> Result<(), NvStatus> {
+        self.hardware.retry_rollback(self.io, self.transport)
     }
 }
 
@@ -3653,9 +3789,22 @@ impl ClockHardware {
             Err(status) => {
                 if video_moved {
                     if let Some(client) = video {
-                        match Self::set_video_client(io, transport, client, true, 0) {
-                            Ok(()) => video_moved = false,
-                            Err(restore_status) => {
+                        let outcome = {
+                            let mut ops = PmuVideoRestoreOps {
+                                io: &mut *io,
+                                transport: &mut *transport,
+                                vid: &self.vid,
+                                packet: &mut self.packet,
+                                baseline: baseline.rail,
+                                gp102: self.gp102,
+                                client,
+                            };
+                            restore_video_after_failed_park(&mut ops, rail_changed)
+                        };
+                        match outcome {
+                            FailedParkVideoRestore::Restored => video_moved = false,
+                            FailedParkVideoRestore::RailFailed => {}
+                            FailedParkVideoRestore::VideoFailed(restore_status) => {
                                 io.note(0x4c47_02e3, restore_status.0);
                             }
                         }
@@ -3718,10 +3867,7 @@ impl ClockHardware {
                         baseline.rail.target_uv,
                     )
                     .is_ok();
-                if fallback.is_err() || !rail_verified {
-                    self.clock_changed = true;
-                    self.voltage_changed = true;
-                }
+                FailedParkState::terminal(video_moved, fallback.is_ok() && rail_verified).apply(self);
                 Err(status)
             }
         }
@@ -3842,7 +3988,7 @@ impl ClockHardware {
             .map_or(0, |b3| b3.effective_power_limit_mw(io));
         crate::rmapi_node::gp10x_publish_transition_volt(
             pci,
-            target.rail.target_uv,
+            Some(target.rail.target_uv),
             cap_mw,
             Some(target.clocks.gpc_khz / 2000),
         );
@@ -4416,7 +4562,7 @@ impl ClockHardware {
                     // No sample now: keep the previous power reading, publish rail/clock only.
                     _ => crate::rmapi_node::gp10x_publish_transition_volt(
                         pci,
-                        self.baseline.rail.target_uv,
+                        Some(self.baseline.rail.target_uv),
                         eff_cap_mw,
                         Some(self.baseline.clocks.gpc_khz / 2000),
                     ),
@@ -4541,7 +4687,7 @@ impl ClockHardware {
             // would stamp it with the completion time and revive an expired sample.
             crate::rmapi_node::gp10x_publish_transition_volt(
                 pci,
-                point.rail.target_uv,
+                Some(point.rail.target_uv),
                 eff_power_cap_mw,
                 gpc_mhz,
             );
@@ -6885,7 +7031,7 @@ mod tests {
         assert_eq!(
             boost3_live_publish(assume, volt, power, cap, gpc),
             Boost3LivePublish::TransitionVolt {
-                volt_uv: 693_750,
+                volt_uv: Some(693_750),
                 power_cap_mw: 250_000,
                 gpc_mhz: Some(69),
             }
@@ -6937,7 +7083,7 @@ mod tests {
         assert_eq!(
             boost3_live_publish(assume, volt, power, cap, gpc),
             Boost3LivePublish::TransitionVolt {
-                volt_uv: 650_000,
+                volt_uv: Some(650_000),
                 power_cap_mw: 250_000,
                 gpc_mhz: None,
             }
@@ -6954,6 +7100,160 @@ mod tests {
                 power_cap_mw: 250_000,
                 gpc_mhz: None,
             }
+        );
+        let (assume, volt, power, cap, gpc) =
+            boost3_idle_publish_args(current, true, 17_000, 17_000, 250_000);
+        assert!(assume);
+        assert_eq!(volt, None);
+        assert_eq!(
+            boost3_live_publish(assume, volt, power, cap, gpc),
+            Boost3LivePublish::TransitionVolt {
+                volt_uv: None,
+                power_cap_mw: 250_000,
+                gpc_mhz: None,
+            },
+            "a withheld rail clears the hwmon voltage sample without publishing the assumed power"
+        );
+    }
+
+    struct MockFailedParkVideo {
+        events: Vec<&'static str>,
+        rail_result: Result<(), NvStatus>,
+        video_result: Result<(), NvStatus>,
+    }
+
+    impl FailedParkVideoOps for MockFailedParkVideo {
+        fn restore_baseline_rail(&mut self) -> Result<(), NvStatus> {
+            self.events.push("restore-rail");
+            self.rail_result
+        }
+
+        fn restore_video(&mut self) -> Result<(), NvStatus> {
+            self.events.push("restore-video");
+            self.video_result
+        }
+    }
+
+    #[test]
+    fn failed_park_restores_the_baseline_rail_before_the_nominal_video_clock() {
+        let mut ops = MockFailedParkVideo {
+            events: Vec::new(),
+            rail_result: Ok(()),
+            video_result: Ok(()),
+        };
+        assert_eq!(
+            restore_video_after_failed_park(&mut ops, true),
+            FailedParkVideoRestore::Restored
+        );
+        assert_eq!(
+            ops.events,
+            ["restore-rail", "restore-video"],
+            "voltage before frequency: the baseline rail is restored before the nominal video clock"
+        );
+
+        let mut ops = MockFailedParkVideo {
+            events: Vec::new(),
+            rail_result: Err(INVALID_STATE),
+            video_result: Ok(()),
+        };
+        assert_eq!(
+            restore_video_after_failed_park(&mut ops, true),
+            FailedParkVideoRestore::RailFailed
+        );
+        assert_eq!(
+            ops.events,
+            ["restore-rail"],
+            "a failed baseline rail restore withholds the nominal video clock request"
+        );
+
+        let mut ops = MockFailedParkVideo {
+            events: Vec::new(),
+            rail_result: Ok(()),
+            video_result: Err(INVALID_STATE),
+        };
+        assert_eq!(
+            restore_video_after_failed_park(&mut ops, false),
+            FailedParkVideoRestore::VideoFailed(INVALID_STATE)
+        );
+        assert_eq!(
+            ops.events,
+            ["restore-video"],
+            "an unchanged rail already supports the nominal video clock"
+        );
+    }
+
+    #[test]
+    fn failed_park_terminal_state_keeps_the_video_flag_for_wake_and_teardown() {
+        for video_moved in [false, true] {
+            for baseline_recovered in [false, true] {
+                let state = FailedParkState::terminal(video_moved, baseline_recovered);
+                assert_eq!(
+                    state.video_lowered, video_moved,
+                    "wake and teardown restore a video clock left parked by the failed park"
+                );
+                assert_eq!(state.clock_changed, !baseline_recovered);
+                assert_eq!(state.voltage_changed, !baseline_recovered);
+            }
+        }
+    }
+
+    struct MockPendingRollbackTick {
+        events: Vec<&'static str>,
+        published: Option<Boost3LivePublish>,
+        retry_status: NvStatus,
+    }
+
+    impl PendingRollbackTickOps for MockPendingRollbackTick {
+        fn publish_idle(&mut self) {
+            self.events.push("publish-idle");
+            let current = OperatingPoint {
+                clocks: FllClocks {
+                    gpc_khz: 139_000,
+                    xbar_khz: 1_088_000,
+                    sys_khz: 1_088_000,
+                },
+                rail: LogicRail {
+                    target_uv: 650_000,
+                    minimum_uv: 650_000,
+                },
+            };
+            let (assume, volt, power, cap, gpc) =
+                boost3_idle_publish_args(current, true, 0, 17_000, 250_000);
+            self.published = Some(boost3_live_publish(assume, volt, power, cap, gpc));
+        }
+
+        fn retry_rollback(&mut self) -> Result<(), NvStatus> {
+            self.events.push("retry-rollback");
+            if self.retry_status == NvStatus::OK {
+                Ok(())
+            } else {
+                Err(self.retry_status)
+            }
+        }
+    }
+
+    #[test]
+    fn pending_rollback_tick_keeps_the_idle_publish_running() {
+        let mut tick = MockPendingRollbackTick {
+            events: Vec::new(),
+            published: None,
+            retry_status: INVALID_STATE,
+        };
+        assert_eq!(service_pending_rollback_tick(&mut tick), Err(INVALID_STATE));
+        assert_eq!(
+            tick.events,
+            ["publish-idle", "retry-rollback"],
+            "the idle sample runs before the pending rollback retry returns"
+        );
+        assert_eq!(
+            tick.published,
+            Some(Boost3LivePublish::PowerVolt {
+                volt_uv: None,
+                power_mw: 17_000,
+                power_cap_mw: 250_000,
+                gpc_mhz: None,
+            }),
+            "power and cap publish with the unverified rail withheld"
         );
     }
 }
