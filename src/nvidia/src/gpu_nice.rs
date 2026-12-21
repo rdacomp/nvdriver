@@ -28,6 +28,8 @@ pub const MAX_DRM_MASTERS: usize = 32;
 /// Number of periodic poller ticks (~250ms each) to back off after an ambiguous/timed-out
 /// `CMD_TSG_PREEMPT` before issuing a bounded-wait completion preempt.
 pub const PREEMPT_AMBIGUOUS_BACKOFF: u8 = 4;
+/// Minimum wall-clock interval (ns) before a newly recorded ambiguous-preempt backoff ticks.
+pub const PREEMPT_BACKOFF_MIN_TICK_NS: u64 = 250_000_000;
 
 /// Default TSG timeslice in microseconds (`128 << 3` from `kfifoChannelGroupGetDefaultTimeslice_GV100`).
 pub const DEFAULT_TIMESLICE_US: u64 = 1024;
@@ -854,6 +856,11 @@ struct TsgEntry {
     preempt_ambiguous: bool,
     /// Remaining periodic poller ticks before retrying an ambiguous `CMD_TSG_PREEMPT`.
     preempt_backoff: u8,
+    preempt_backoff_set_ns: Option<u64>,
+    /// Set when a budgeted drain pass requeues a failed action on this slot; cleared on
+    /// fresh policy/backoff dirtying or at pass end so mid-pass refreshes behind cursor
+    /// continue promptly without looping on already-failed slots.
+    requeued_failed_in_pass: bool,
     /// True when a `FREE` RPC on this TSG or its ancestor had an unknown post-publication
     /// outcome; scheduling writes are deferred until GSP-RM confirms the TSG is still live.
     free_pending: bool,
@@ -883,11 +890,29 @@ impl TsgEntry {
             preempt_owner_policy: None,
             preempt_ambiguous: false,
             preempt_backoff: 0,
+            preempt_backoff_set_ns: None,
+            requeued_failed_in_pass: false,
             free_pending: false,
             channel_preempt_supported: true,
             interleave_fallback: false,
         }
     }
+}
+
+/// Outcome of applying a single [`TsgSyncAction`] to hardware or GSP-RM during a drain pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncSlotKind {
+    Excluded,
+    Actionable,
+    BookkeepingOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TsgSyncApplyOutcome {
+    pub sched: SchedSyncOutcome,
+    pub preempt: PreemptSyncOutcome,
+    pub channels_ok: bool,
+    pub timed_out: bool,
 }
 
 /// Outcome of applying TSG preemption (`CMD_TSG_PREEMPT` `0xa06c_0105`).
@@ -993,6 +1018,15 @@ pub struct GpuNiceTable {
     config: GlobalPolicyConfig,
     next_pid_seq: u64,
     drain_cursor: usize,
+    drain_remaining: usize,
+    /// First-timeout restart slot of the circular pass in progress, kept across
+    /// budgeted continuation batches until the pass completes.
+    drain_restart: Option<usize>,
+    /// GPUs that timed out earlier in the pass in progress (skipped for the rest of it).
+    drain_timed_out: [u32; crate::rmapi::client::MAX_GPUS],
+    drain_timed_out_count: usize,
+    /// Monotonic kernel clock sample (ns) updated before ticks and after hardware syncs.
+    clock_ns: Option<u64>,
 }
 
 impl Default for GpuNiceTable {
@@ -1034,6 +1068,11 @@ impl GpuNiceTable {
             config: GlobalPolicyConfig::default_enabled(),
             next_pid_seq: 1,
             drain_cursor: 0,
+            drain_remaining: 0,
+            drain_restart: None,
+            drain_timed_out: [0; crate::rmapi::client::MAX_GPUS],
+            drain_timed_out_count: 0,
+            clock_ns: None,
         }
     }
 
@@ -1041,8 +1080,63 @@ impl GpuNiceTable {
         self.drain_cursor
     }
 
+    pub const fn drain_remaining(&self) -> usize {
+        if self.drain_remaining == 0 || self.drain_remaining > MAX_TRACKED_TSGS {
+            MAX_TRACKED_TSGS
+        } else {
+            self.drain_remaining
+        }
+    }
+
+    /// Returns `true` while a budgeted circular drain pass has remaining unvisited slots.
+    /// Cleared automatically when the pass finishes or an unlimited drain (`max_actions == 0`) runs.
+    pub const fn is_drain_continuing(&self) -> bool {
+        self.drain_remaining != 0
+    }
+
+    /// Advances the table's monotonic clock (ms) used to ensure newly recorded
+    /// ambiguous-preempt backoffs wait at least [`PREEMPT_BACKOFF_MIN_TICK_NS`] before
+    /// their first periodic decrement.
+    pub fn set_clock_ns(&mut self, now_ms: u64) {
+        self.clock_ns = Some(match self.clock_ns {
+            Some(prev) => prev.max(now_ms),
+            None => now_ms,
+        });
+    }
+
+    /// Ends the circular pass: the next pass starts at `cursor` with no carried timeouts.
     pub fn set_drain_cursor(&mut self, cursor: usize) {
         self.drain_cursor = cursor % MAX_TRACKED_TSGS;
+        self.drain_remaining = 0;
+        self.drain_restart = None;
+        self.drain_timed_out_count = 0;
+        let mut t = 0usize;
+        while t < MAX_TRACKED_TSGS {
+            self.tsgs[t].requeued_failed_in_pass = false;
+            t += 1;
+        }
+    }
+
+    /// Timeout state carried by the pass in progress: the first-timeout restart slot and
+    /// the GPUs already skipped. Empty when no continuation is pending.
+    pub fn drain_timeouts(&self) -> (Option<usize>, &[u32]) {
+        (
+            self.drain_restart,
+            &self.drain_timed_out[..self.drain_timed_out_count],
+        )
+    }
+
+    /// Saves the pass-in-progress timeout state alongside [`Self::set_drain_continuation`].
+    pub fn set_drain_timeouts(&mut self, restart: Option<usize>, timed_out_gpus: &[u32]) {
+        self.drain_restart = restart.map(|c| c % MAX_TRACKED_TSGS);
+        let n = timed_out_gpus.len().min(self.drain_timed_out.len());
+        crate::le::idx::copy(&mut self.drain_timed_out[..n], &timed_out_gpus[..n]);
+        self.drain_timed_out_count = n;
+    }
+
+    pub fn set_drain_continuation(&mut self, cursor: usize, remaining: usize) {
+        self.drain_cursor = cursor % MAX_TRACKED_TSGS;
+        self.drain_remaining = remaining.min(MAX_TRACKED_TSGS);
     }
 
     fn alloc_pid_seq(&mut self) -> u64 {
@@ -1581,6 +1675,8 @@ impl GpuNiceTable {
         tsg_slot.preempt_owner_policy = None;
         tsg_slot.preempt_ambiguous = false;
         tsg_slot.preempt_backoff = 0;
+        tsg_slot.preempt_backoff_set_ns = None;
+        tsg_slot.requeued_failed_in_pass = false;
         tsg_slot.free_pending = false;
         tsg_slot.channel_preempt_supported = true;
         tsg_slot.interleave_fallback = false;
@@ -1772,7 +1868,7 @@ impl GpuNiceTable {
                 if self.tsgs[i].applied_policy != Some(desired)
                     || self.tsg_has_pending_channel_preempt(i, desired)
                 {
-                    self.tsgs[i].needs_sync = true;
+                    self.mark_tsg_dirty(i);
                 }
                 return Some((self.tsgs[i].subdevice_handle, channel_handle, desired));
             }
@@ -2112,7 +2208,7 @@ impl GpuNiceTable {
         if let Some(tidx) = matched_tsg_idx {
             let pol = self.compute_tsg_policy(&self.pids[pidx], &self.tsgs[tidx]);
             if self.tsgs[tidx].applied_policy != Some(pol) {
-                self.tsgs[tidx].needs_sync = true;
+                self.mark_tsg_dirty(tidx);
             }
             pol.interleave
         } else {
@@ -2196,7 +2292,7 @@ impl GpuNiceTable {
                     self.tsgs[t].baseline_policy = Some(max_hw_scheduling(base, cand));
                 }
                 self.tsgs[t].applied_policy = None;
-                self.tsgs[t].needs_sync = true;
+                self.mark_tsg_dirty(t);
                 return;
             }
             t += 1;
@@ -2243,7 +2339,7 @@ impl GpuNiceTable {
                 {
                     let _ = self.refresh_tsg_dirty_state(t, pidx);
                 } else {
-                    self.tsgs[t].needs_sync = true;
+                    self.mark_tsg_dirty(t);
                 }
                 return;
             }
@@ -2288,7 +2384,7 @@ impl GpuNiceTable {
                 {
                     let _ = self.refresh_tsg_dirty_state(t, pidx);
                 } else {
-                    self.tsgs[t].needs_sync = true;
+                    self.mark_tsg_dirty(t);
                 }
                 return;
             }
@@ -2800,9 +2896,17 @@ impl GpuNiceTable {
         let sched_pending = self.tsgs[t].applied_policy != Some(new_pol);
         let chan_pending = self.tsg_has_pending_channel_preempt(t, new_pol);
         let preempt_pending = self.tsgs[t].preempt_needed && self.tsgs[t].preempt_backoff == 0;
-        let dirty = sched_pending || preempt_pending || chan_pending || self.tsgs[t].free_pending;
-        self.tsgs[t].needs_sync = dirty;
-        dirty
+        let work_pending = sched_pending || preempt_pending || chan_pending;
+        if work_pending {
+            self.mark_tsg_dirty(t);
+            true
+        } else if self.tsgs[t].free_pending {
+            self.tsgs[t].needs_sync = true;
+            true
+        } else {
+            self.tsgs[t].needs_sync = false;
+            false
+        }
     }
 
     fn mark_pid_dirty(&mut self, pidx: usize) -> usize {
@@ -2845,19 +2949,14 @@ impl GpuNiceTable {
         count
     }
 
-    fn try_pop_sync_slot(
-        &mut self,
+    /// Computes the hardware sync plan for active, dirty slot `t` without mutating state.
+    /// Returns `None` if `t` has no live PID or no actionable work (scheduling, preemption,
+    /// channel preempt, or `free_pending` probe). Shared by pop and pending-window checks.
+    fn inspect_sync_slot(
+        &self,
         t: usize,
-        allow_gpu: &mut impl FnMut(u32) -> bool,
-    ) -> Option<TsgSyncAction> {
-        if !(self.tsgs[t].active && self.tsgs[t].needs_sync && allow_gpu(self.tsgs[t].gpu_id)) {
-            return None;
-        }
-        let Some(pidx) = self.find_pid_instance_idx(self.tsgs[t].pid, self.tsgs[t].start_time)
-        else {
-            self.tsgs[t].needs_sync = false;
-            return None;
-        };
+    ) -> Option<(TsgSyncAction, bool, Option<TsgSchedulePolicy>, bool)> {
+        let pidx = self.find_pid_instance_idx(self.tsgs[t].pid, self.tsgs[t].start_time)?;
         let prev_applied_policy = self.tsgs[t].applied_policy;
         let prev_policy = self.tsgs[t]
             .baseline_policy
@@ -2896,27 +2995,7 @@ impl GpuNiceTable {
         let preempt_now = want_preempt && !preempt_backoff_active;
         let preempt_wait = preempt_now && prev_preempt_ambiguous;
         let channel_preempt_now = self.tsg_has_pending_channel_preempt(t, policy);
-        let policy_changed = prev_applied_policy != Some(policy);
-        if !free_pending && !sched_now && !preempt_now && !channel_preempt_now {
-            if policy_changed {
-                self.tsgs[t].applied_policy = Some(policy);
-                self.tsgs[t].baseline_policy = Some(policy);
-            }
-            self.tsgs[t].needs_sync = false;
-            self.tsgs[t].preempt_needed = want_preempt;
-            self.tsgs[t].preempt_owner_policy = next_preempt_owner;
-            return None;
-        }
-        self.tsgs[t].needs_sync = false;
-        self.tsgs[t].applied_policy = Some(policy);
-        self.tsgs[t].baseline_policy = Some(policy);
-        self.tsgs[t].preempt_needed = want_preempt && preempt_backoff_active;
-        self.tsgs[t].preempt_owner_policy = if want_preempt {
-            next_preempt_owner
-        } else {
-            None
-        };
-        Some(TsgSyncAction {
+        let action = TsgSyncAction {
             gpu_id: self.tsgs[t].gpu_id,
             client: self.tsgs[t].client,
             handle: self.tsgs[t].handle,
@@ -2934,7 +3013,62 @@ impl GpuNiceTable {
             preempt_now,
             preempt_wait,
             channel_preempt_now,
-        })
+        };
+        let actionable = free_pending || sched_now || preempt_now || channel_preempt_now;
+        Some((action, want_preempt, next_preempt_owner, actionable))
+    }
+
+    fn slot_is_sync_eligible(
+        &self,
+        t: usize,
+        skip_requeued_failed: bool,
+        skip_free_pending: bool,
+        allow_gpu: &mut impl FnMut(u32) -> bool,
+    ) -> bool {
+        self.tsgs[t].active
+            && self.tsgs[t].needs_sync
+            && (!skip_requeued_failed || !self.tsgs[t].requeued_failed_in_pass)
+            && (!skip_free_pending || !self.tsgs[t].free_pending)
+            && allow_gpu(self.tsgs[t].gpu_id)
+    }
+
+    fn try_pop_sync_slot(
+        &mut self,
+        t: usize,
+        skip_requeued_failed: bool,
+        allow_gpu: &mut impl FnMut(u32) -> bool,
+    ) -> Option<TsgSyncAction> {
+        if !self.slot_is_sync_eligible(t, skip_requeued_failed, false, allow_gpu) {
+            return None;
+        }
+        let Some((action, want_preempt, next_preempt_owner, actionable)) =
+            self.inspect_sync_slot(t)
+        else {
+            self.tsgs[t].needs_sync = false;
+            return None;
+        };
+        let policy_changed = action.prev_applied_policy != Some(action.policy);
+        if !actionable {
+            if policy_changed {
+                self.tsgs[t].applied_policy = Some(action.policy);
+                self.tsgs[t].baseline_policy = Some(action.policy);
+            }
+            self.tsgs[t].needs_sync = false;
+            self.tsgs[t].preempt_needed = want_preempt;
+            self.tsgs[t].preempt_owner_policy = next_preempt_owner;
+            return None;
+        }
+        let preempt_backoff_active = action.prev_preempt_backoff > 0;
+        self.tsgs[t].needs_sync = false;
+        self.tsgs[t].applied_policy = Some(action.policy);
+        self.tsgs[t].baseline_policy = Some(action.policy);
+        self.tsgs[t].preempt_needed = want_preempt && preempt_backoff_active;
+        self.tsgs[t].preempt_owner_policy = if want_preempt {
+            next_preempt_owner
+        } else {
+            None
+        };
+        Some(action)
     }
 
     /// Pops the next TSG needing hardware/GSP-RM synchronization starting at slot `start`
@@ -2946,10 +3080,28 @@ impl GpuNiceTable {
     ) -> Option<(usize, TsgSyncAction)> {
         let mut t = start;
         while t < MAX_TRACKED_TSGS {
-            if let Some(action) = self.try_pop_sync_slot(t, &mut allow_gpu) {
+            if let Some(action) = self.try_pop_sync_slot(t, false, &mut allow_gpu) {
                 return Some((t, action));
             }
             t += 1;
+        }
+        None
+    }
+
+    fn pop_next_sync_circular_impl(
+        &mut self,
+        cursor: &mut usize,
+        remaining: &mut usize,
+        skip_requeued_failed: bool,
+        mut allow_gpu: impl FnMut(u32) -> bool,
+    ) -> Option<(usize, TsgSyncAction)> {
+        while *remaining > 0 {
+            let t = *cursor % MAX_TRACKED_TSGS;
+            *cursor = (t + 1) % MAX_TRACKED_TSGS;
+            *remaining -= 1;
+            if let Some(action) = self.try_pop_sync_slot(t, skip_requeued_failed, &mut allow_gpu) {
+                return Some((t, action));
+            }
         }
         None
     }
@@ -2961,17 +3113,195 @@ impl GpuNiceTable {
         &mut self,
         cursor: &mut usize,
         remaining: &mut usize,
-        mut allow_gpu: impl FnMut(u32) -> bool,
+        allow_gpu: impl FnMut(u32) -> bool,
     ) -> Option<(usize, TsgSyncAction)> {
-        while *remaining > 0 {
-            let t = *cursor % MAX_TRACKED_TSGS;
-            *cursor = (t + 1) % MAX_TRACKED_TSGS;
-            *remaining -= 1;
-            if let Some(action) = self.try_pop_sync_slot(t, &mut allow_gpu) {
-                return Some((t, action));
+        self.pop_next_sync_circular_impl(cursor, remaining, false, allow_gpu)
+    }
+
+    #[inline]
+    fn mark_tsg_dirty(&mut self, slot: usize) {
+        self.tsgs[slot].needs_sync = true;
+        self.tsgs[slot].requeued_failed_in_pass = false;
+    }
+
+    fn classify_sync_slot(
+        &self,
+        t: usize,
+        skip_requeued_failed: bool,
+        skip_free_pending: bool,
+        allow_gpu: &mut impl FnMut(u32) -> bool,
+    ) -> SyncSlotKind {
+        if !self.slot_is_sync_eligible(t, skip_requeued_failed, skip_free_pending, allow_gpu) {
+            return SyncSlotKind::Excluded;
+        }
+        match self.inspect_sync_slot(t) {
+            Some((_, _, _, true)) => SyncSlotKind::Actionable,
+            _ => SyncSlotKind::BookkeepingOnly,
+        }
+    }
+
+    fn has_pending_sync_matching(
+        &self,
+        cursor: usize,
+        remaining: usize,
+        skip_requeued_failed: bool,
+        skip_free_pending: bool,
+        mut allow_gpu: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let steps = remaining.min(MAX_TRACKED_TSGS);
+        let mut step = 0usize;
+        while step < steps {
+            let t = (cursor + step) % MAX_TRACKED_TSGS;
+            if self.classify_sync_slot(t, skip_requeued_failed, skip_free_pending, &mut allow_gpu)
+                == SyncSlotKind::Actionable
+            {
+                return true;
+            }
+            step += 1;
+        }
+        false
+    }
+
+    /// Returns `true` if any active TSG in the unvisited circular window
+    /// `[cursor, cursor + remaining) mod MAX_TRACKED_TSGS` has actionable sync work
+    /// for a GPU satisfying `allow_gpu`.
+    pub fn has_pending_sync_in_window(
+        &self,
+        cursor: usize,
+        remaining: usize,
+        allow_gpu: impl FnMut(u32) -> bool,
+    ) -> bool {
+        self.has_pending_sync_matching(cursor, remaining, false, false, allow_gpu)
+    }
+
+    #[inline]
+    fn gpu_eligible_for_drain(timed_out_gpus: &[u32], gpu_id: u32) -> bool {
+        !timed_out_gpus.contains(&gpu_id)
+    }
+
+    /// Reconciles all remaining non-actionable dirty slots for eligible GPUs in-place
+    /// (dead PIDs and software-only policy/preempt-ownership bookkeeping) without
+    /// popping any actionable hardware slot.
+    fn reconcile_non_actionable_slots(
+        &mut self,
+        skip_requeued_failed: bool,
+        mut allow_gpu: impl FnMut(u32) -> bool,
+    ) {
+        let mut t = 0usize;
+        while t < MAX_TRACKED_TSGS {
+            if self.classify_sync_slot(t, skip_requeued_failed, false, &mut allow_gpu)
+                == SyncSlotKind::BookkeepingOnly
+            {
+                let _ = self.try_pop_sync_slot(t, skip_requeued_failed, &mut |_| true);
+            }
+            t += 1;
+        }
+    }
+
+    /// Runs up to `max_actions` (`0` = unlimited) circular TSG sync actions in a single pass,
+    /// carrying cursor, remaining window, and per-GPU timeout skip state across budgeted batches.
+    ///
+    /// Returns `true` when additional unvisited or freshly dirtied TSGs remain so the caller can
+    /// release locks and continue in a follow-up batch.
+    pub fn drain_sync_budget<F>(&mut self, max_actions: usize, mut apply: F) -> bool
+    where
+        F: FnMut(&mut Self, &mut TsgSyncAction) -> TsgSyncApplyOutcome,
+    {
+        let budgeted = max_actions != 0;
+        let limit = if budgeted { max_actions } else { usize::MAX };
+        let mut cursor = if budgeted {
+            self.drain_cursor()
+        } else {
+            self.drain_timeouts()
+                .0
+                .unwrap_or_else(|| self.drain_cursor())
+        };
+        let remaining_at_start = if budgeted {
+            self.drain_remaining()
+        } else {
+            MAX_TRACKED_TSGS
+        };
+        let mut remaining = remaining_at_start;
+        let mut timed_out_gpus = [0u32; crate::rmapi::client::MAX_GPUS];
+        let mut timed_out_count = 0usize;
+        let mut next_cursor: Option<usize> = None;
+        if budgeted {
+            // Budgeted batch: resume the pass in progress with its earlier timeouts.
+            let (restart, carried) = self.drain_timeouts();
+            next_cursor = restart;
+            timed_out_count = carried.len().min(timed_out_gpus.len());
+            crate::le::idx::copy(
+                &mut timed_out_gpus[..timed_out_count],
+                &carried[..timed_out_count],
+            );
+        }
+        let mut drained = 0usize;
+        while drained < limit {
+            let Some((slot, mut action)) =
+                self.pop_next_sync_circular_impl(&mut cursor, &mut remaining, budgeted, |gid| {
+                    Self::gpu_eligible_for_drain(&timed_out_gpus[..timed_out_count], gid)
+                })
+            else {
+                break;
+            };
+            drained += 1;
+            let gpu_id = action.gpu_id;
+            let outcome = apply(self, &mut action);
+            self.finish_tsg_sync_result(
+                &action,
+                outcome.sched,
+                outcome.preempt,
+                outcome.channels_ok,
+            );
+            if budgeted && self.tsgs[slot].active && self.tsgs[slot].needs_sync {
+                self.tsgs[slot].requeued_failed_in_pass = true;
+            }
+            if outcome.timed_out {
+                if next_cursor.is_none() {
+                    next_cursor = Some((slot + 1) % MAX_TRACKED_TSGS);
+                }
+                if timed_out_count < timed_out_gpus.len()
+                    && Self::gpu_eligible_for_drain(&timed_out_gpus[..timed_out_count], gpu_id)
+                {
+                    timed_out_gpus[timed_out_count] = gpu_id;
+                    timed_out_count += 1;
+                }
             }
         }
-        None
+        let window_pending = budgeted
+            && drained >= limit
+            && remaining > 0
+            && self.has_pending_sync_matching(cursor, remaining, true, false, |gid| {
+                Self::gpu_eligible_for_drain(&timed_out_gpus[..timed_out_count], gid)
+            });
+        if window_pending {
+            self.set_drain_continuation(cursor, remaining);
+            self.set_drain_timeouts(next_cursor, &timed_out_gpus[..timed_out_count]);
+            return true;
+        }
+        // Pass finished its circular window. Check before resetting whether a mid-pass
+        // refresh freshly dirtied an actionable non-deferred slot behind `cursor`; if so,
+        // start a FRESH pass (clearing carried timeouts and failed-slot markers so a
+        // timed-out GPU is never excluded across pass boundaries).
+        let fresh_behind = budgeted
+            && (drained > 0 || remaining_at_start < MAX_TRACKED_TSGS)
+            && self.has_pending_sync_matching(0, MAX_TRACKED_TSGS, true, true, |gid| {
+                Self::gpu_eligible_for_drain(&timed_out_gpus[..timed_out_count], gid)
+            });
+        self.set_drain_cursor(next_cursor.unwrap_or(0));
+        if fresh_behind {
+            self.set_drain_continuation(self.drain_cursor(), MAX_TRACKED_TSGS);
+            return true;
+        }
+        // Pass is ending: reconcile any remaining non-actionable bookkeeping-only dirty
+        // slots for eligible GPUs (for example, beyond an exhausted budget or behind
+        // `cursor` after a mid-pass refresh) so software state matches an unlimited drain.
+        if budgeted {
+            self.reconcile_non_actionable_slots(true, |gid| {
+                Self::gpu_eligible_for_drain(&timed_out_gpus[..timed_out_count], gid)
+            });
+        }
+        false
     }
 
     /// Advances periodic backoff timers for TSGs whose `CMD_TSG_PREEMPT` timed out ambiguously.
@@ -2981,9 +3311,18 @@ impl GpuNiceTable {
         let mut t = 0usize;
         while t < MAX_TRACKED_TSGS {
             if self.tsgs[t].active && self.tsgs[t].preempt_backoff > 0 {
+                if let (Some(now), Some(set_at)) =
+                    (self.clock_ns, self.tsgs[t].preempt_backoff_set_ns)
+                {
+                    if now.saturating_sub(set_at) < PREEMPT_BACKOFF_MIN_TICK_NS {
+                        t += 1;
+                        continue;
+                    }
+                }
+                self.tsgs[t].preempt_backoff_set_ns = None;
                 self.tsgs[t].preempt_backoff -= 1;
                 if self.tsgs[t].preempt_backoff == 0 && self.tsgs[t].preempt_needed {
-                    self.tsgs[t].needs_sync = true;
+                    self.mark_tsg_dirty(t);
                 }
             }
             t += 1;
@@ -3113,6 +3452,7 @@ impl GpuNiceTable {
                                     self.tsgs[t].preempt_owner_policy = None;
                                     self.tsgs[t].preempt_ambiguous = false;
                                     self.tsgs[t].preempt_backoff = 0;
+                                    self.tsgs[t].preempt_backoff_set_ns = None;
                                 }
                                 PreemptSyncOutcome::Rejected => {
                                     self.tsgs[t].preempt_needed = true;
@@ -3121,6 +3461,7 @@ impl GpuNiceTable {
                                     }
                                     self.tsgs[t].preempt_ambiguous = action.prev_preempt_ambiguous;
                                     self.tsgs[t].preempt_backoff = 0;
+                                    self.tsgs[t].preempt_backoff_set_ns = None;
                                     self.tsgs[t].needs_sync = true;
                                 }
                                 PreemptSyncOutcome::AmbiguousTimeout => {
@@ -3130,6 +3471,7 @@ impl GpuNiceTable {
                                     }
                                     self.tsgs[t].preempt_ambiguous = true;
                                     self.tsgs[t].preempt_backoff = PREEMPT_AMBIGUOUS_BACKOFF;
+                                    self.tsgs[t].preempt_backoff_set_ns = self.clock_ns;
                                 }
                             }
                         } else if !self.tsgs[t].preempt_needed {
@@ -3210,7 +3552,7 @@ impl GpuNiceTable {
             if self.tsgs[t].active && self.tsgs[t].client == client && self.tsgs[t].handle == handle
             {
                 self.tsgs[t].applied_policy = prev_applied_policy;
-                self.tsgs[t].needs_sync = true;
+                self.mark_tsg_dirty(t);
                 return;
             }
             t += 1;
@@ -3224,7 +3566,7 @@ impl GpuNiceTable {
         while t < MAX_TRACKED_TSGS {
             if self.tsgs[t].active && self.tsgs[t].client == client && self.tsgs[t].handle == handle
             {
-                self.tsgs[t].needs_sync = true;
+                self.mark_tsg_dirty(t);
                 return;
             }
             t += 1;
@@ -3252,7 +3594,7 @@ impl GpuNiceTable {
                 self.tsgs[t].baseline_policy = Some(max_hw_scheduling(base, attempted));
                 self.tsgs[t].applied_policy = None;
                 self.tsgs[t].interleave_fallback = false;
-                self.tsgs[t].needs_sync = true;
+                self.mark_tsg_dirty(t);
                 return;
             }
             t += 1;
@@ -6658,6 +7000,898 @@ mod tests {
             assert!(!interleave_table_requires_nice(cmd), "621 {cmd:#x}");
         }
         crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn drain_sync_budget_carries_real_timeout_across_batches_and_clears_on_pass_end() {
+        let mut tbl = GpuNiceTable::new();
+        // Register 12 dirty TSGs interleaved across GPU 1 (even slots) and GPU 2 (odd slots).
+        for i in 0..12u32 {
+            let gpu_id = if i % 2 == 0 { 1 } else { 2 };
+            let _ = tbl
+                .register_tsg(
+                    9100 + (i % 3),
+                    9100 + u64::from(i % 3),
+                    1000,
+                    b"cuda_worker",
+                    false,
+                    10,
+                    gpu_id,
+                    0xc1d0_9100 + i,
+                    0x50 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+
+        // Batch 1 (budget 4): slot 0 (GPU 1) times out ambiguously -> GPU 1 is skipped for the
+        // rest of Batch 1 AND carried into Batch 2 while GPU 2 TSGs still drain.
+        let mut visited_handles = [0u32; 16];
+        let mut visited_count = 0usize;
+        let more1 = tbl.drain_sync_budget(4, |_tbl, action| {
+            visited_handles[visited_count] = action.handle;
+            visited_count += 1;
+            if action.handle == 0x50 {
+                TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::Applied,
+                    preempt: PreemptSyncOutcome::AmbiguousTimeout,
+                    channels_ok: true,
+                    timed_out: true,
+                }
+            } else {
+                TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::Applied,
+                    preempt: PreemptSyncOutcome::Applied,
+                    channels_ok: true,
+                    timed_out: false,
+                }
+            }
+        });
+        assert!(more1, "remaining GPU 2 TSGs must request continuation");
+        assert!(tbl.is_drain_continuing());
+        // Visited: 0x50 (slot 0, GPU 1 timed out), then GPU 2 slots 1, 3, 5 -> 0x51, 0x53, 0x55.
+        assert_eq!(&visited_handles[..visited_count], &[0x50, 0x51, 0x53, 0x55]);
+        assert_eq!(tbl.drain_cursor(), 6);
+        assert_eq!(tbl.drain_remaining(), MAX_TRACKED_TSGS - 6);
+        assert_eq!(tbl.drain_timeouts(), (Some(1), &[1u32][..]));
+
+        // Batch 2 (budget 4): carries GPU 1 skip; visits remaining GPU 2 slots 7, 9, 11 only.
+        let before_b2 = visited_count;
+        let more2 = tbl.drain_sync_budget(4, |_tbl, action| {
+            assert_eq!(
+                action.gpu_id, 2,
+                "timed-out GPU 1 must remain skipped in batch 2"
+            );
+            visited_handles[visited_count] = action.handle;
+            visited_count += 1;
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert!(
+            !more2,
+            "pass ends once unvisited non-timed-out TSGs are done"
+        );
+        assert_eq!(
+            &visited_handles[before_b2..visited_count],
+            &[0x57, 0x59, 0x5b]
+        );
+        // Pass end resets cursor to first-timeout restart slot (0 + 1 = 1) and clears carried timeouts.
+        assert_eq!(tbl.drain_cursor(), 1);
+        assert_eq!(tbl.drain_remaining(), MAX_TRACKED_TSGS);
+        assert_eq!(tbl.drain_timeouts(), (None, &[][..]));
+        assert!(!tbl.is_drain_continuing());
+
+        // Next pass starts at slot 1 and can now visit the skipped GPU 1 slots (2, 4, 6, 8, 10).
+        let mut next_pass_gpu1 = 0usize;
+        let more3 = tbl.drain_sync_budget(0, |_tbl, action| {
+            assert_eq!(action.gpu_id, 1);
+            next_pass_gpu1 += 1;
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert!(!more3);
+        assert_eq!(next_pass_gpu1, 5);
+        assert_eq!(tbl.drain_cursor(), 0);
+    }
+
+    #[test]
+    fn drain_sync_budget_intervening_unlimited_drain_clears_continuation_and_timeouts() {
+        let mut tbl = GpuNiceTable::new();
+        for i in 0..10u32 {
+            let gpu_id = if i % 2 == 0 { 1 } else { 2 };
+            let _ = tbl
+                .register_tsg(
+                    9150,
+                    9150,
+                    1000,
+                    b"cuda_worker",
+                    false,
+                    10,
+                    gpu_id,
+                    0xc1d0_9150 + i,
+                    0x70 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        // Start a budgeted pass where slot 0 (GPU 1) times out and continuation is saved.
+        let more = tbl.drain_sync_budget(3, |_tbl, action| {
+            let timed_out = action.handle == 0x70;
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: if timed_out {
+                    PreemptSyncOutcome::AmbiguousTimeout
+                } else {
+                    PreemptSyncOutcome::Applied
+                },
+                channels_ok: true,
+                timed_out,
+            }
+        });
+        assert!(more);
+        assert!(tbl.is_drain_continuing());
+        assert_eq!(tbl.drain_timeouts(), (Some(1), &[1u32][..]));
+        assert!(tbl.drain_remaining() < MAX_TRACKED_TSGS);
+
+        // An intervening synchronous unlimited drain (max_actions == 0) must scan the full table,
+        // ignore stale carried timeouts from the interrupted budgeted pass, and reset state.
+        let mut saw_gpu1 = 0usize;
+        let mut saw_gpu2 = 0usize;
+        let more_sync = tbl.drain_sync_budget(0, |_tbl, action| {
+            if action.gpu_id == 1 {
+                saw_gpu1 += 1;
+            } else {
+                saw_gpu2 += 1;
+            }
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert!(!more_sync);
+        // Remaining 4 GPU 1 TSGs (slots 2,4,6,8) and remaining 3 GPU 2 TSGs (slots 5,7,9) all drained.
+        assert_eq!(saw_gpu1, 4);
+        assert_eq!(saw_gpu2, 3);
+        assert_eq!(tbl.drain_cursor(), 0);
+        assert_eq!(tbl.drain_remaining(), MAX_TRACKED_TSGS);
+        assert_eq!(tbl.drain_timeouts(), (None, &[][..]));
+        assert!(!tbl.is_drain_continuing());
+
+        // Oversized timeout slice is clamped to MAX_GPUS.
+        let many = [7u32; crate::rmapi::client::MAX_GPUS + 4];
+        tbl.set_drain_timeouts(Some(MAX_TRACKED_TSGS + 2), &many);
+        assert_eq!(tbl.drain_timeouts().0, Some(2));
+        assert_eq!(tbl.drain_timeouts().1.len(), crate::rmapi::client::MAX_GPUS);
+    }
+
+    #[test]
+    fn drain_sync_budget_batches_all_dirty_tsgs_and_ignores_requeued_behind_cursor() {
+        let mut tbl = GpuNiceTable::new();
+        for i in 0..20u32 {
+            let handle = 0x100 + i;
+            let _ = tbl
+                .register_tsg(
+                    9200 + (i % 4),
+                    9200 + u64::from(i % 4),
+                    1000,
+                    b"cuda_worker",
+                    false,
+                    10,
+                    1,
+                    0xc1d0_9200 + i,
+                    handle,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+
+        // Drive the real production drain_sync_budget() with budget 8 per batch.
+        let mut batch_sizes = [0usize; 4];
+        let mut batch_count = 0usize;
+        let mut seen = [false; 20];
+        loop {
+            let mut batch_drained = 0usize;
+            let more = tbl.drain_sync_budget(8, |_tbl, action| {
+                batch_drained += 1;
+                let idx = (action.handle - 0x100) as usize;
+                assert!(!seen[idx], "TSG {} popped twice in one pass", idx);
+                seen[idx] = true;
+                // Slot 1 returns UnchangedFailed (requeued behind cursor); it must NOT cause a
+                // spurious continuation batch after all 20 slots are visited.
+                let sched = if idx == 1 {
+                    SchedSyncOutcome::UnchangedFailed
+                } else {
+                    SchedSyncOutcome::Applied
+                };
+                TsgSyncApplyOutcome {
+                    sched,
+                    preempt: PreemptSyncOutcome::Applied,
+                    channels_ok: true,
+                    timed_out: false,
+                }
+            });
+            batch_sizes[batch_count] = batch_drained;
+            batch_count += 1;
+            if !more {
+                break;
+            }
+        }
+
+        assert_eq!(batch_count, 3);
+        assert_eq!(&batch_sizes[..3], &[8, 8, 4]);
+        assert!(seen.iter().all(|&s| s));
+        assert_eq!(tbl.drain_cursor(), 0);
+        assert_eq!(tbl.drain_remaining(), MAX_TRACKED_TSGS);
+        // The UnchangedFailed slot (idx 1) remains pending for the next 250 ms tick.
+        assert!(tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+        assert!(!tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |gid| gid != 1));
+    }
+
+    #[test]
+    fn continuation_ambiguous_timeout_respects_real_elapsed_ns_before_first_tick() {
+        const MS: u64 = 1_000_000;
+        let mut tbl = GpuNiceTable::new();
+        tbl.set_clock_ns(1_000 * MS);
+        for i in 0..6u32 {
+            let _ = tbl
+                .register_tsg(
+                    9400,
+                    9400,
+                    1000,
+                    b"blender",
+                    false,
+                    0,
+                    1,
+                    0xc1d0_9400 + i,
+                    0x300 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        assert!(
+            !tbl.drain_sync_budget(0, |_tbl, _action| TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            })
+        );
+        assert_eq!(tbl.update_linux_nice(9400, 9400, 19, None), 6);
+
+        // Batch 1 at 1250 ms succeeds and enters continuation.
+        tbl.set_clock_ns(1_250 * MS);
+        let more1 = tbl.drain_sync_budget(3, |_tbl, action| {
+            assert!(action.preempt_now);
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert!(more1 && tbl.is_drain_continuing());
+
+        // Batch 2 (continuation) at 1499.9 ms hits AmbiguousTimeout on slot 5 (0x305).
+        let more2 = tbl.drain_sync_budget(3, |tbl, action| {
+            tbl.set_clock_ns(1_499_900_000);
+            let ambig = action.handle == 0x305;
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: if ambig {
+                    PreemptSyncOutcome::AmbiguousTimeout
+                } else {
+                    PreemptSyncOutcome::Applied
+                },
+                channels_ok: true,
+                timed_out: ambig,
+            }
+        });
+        assert!(!more2 && !tbl.is_drain_continuing());
+
+        // Tick at 1749.0 ms (249.1 ms < 250.0 ms): sub-millisecond precision blocks early tick!
+        tbl.set_clock_ns(1_749_000_000);
+        tbl.tick_preempt_backoffs();
+        assert!(!tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+
+        // Full 250 ms ticks starting at 1750.0 ms (>= 1499.9 + 250.0 ms) decrement once per tick.
+        for tick in 0..PREEMPT_AMBIGUOUS_BACKOFF {
+            assert!(
+                !tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true),
+                "continuation timeout expired early after {tick} full ticks"
+            );
+            tbl.set_clock_ns((1_750 + u64::from(tick) * 250) * MS);
+            tbl.tick_preempt_backoffs();
+        }
+        assert!(tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+    }
+
+    #[test]
+    fn unlimited_drain_ambiguous_timeout_distinguishes_immediate_vs_full_interval_tick() {
+        const MS: u64 = 1_000_000;
+        let make_timed_out_table = |pid: u32, handle_base: u32, timeout_ns: u64| -> GpuNiceTable {
+            let mut tbl = GpuNiceTable::new();
+            tbl.set_clock_ns(1_000 * MS);
+            for i in 0..3u32 {
+                let _ = tbl
+                    .register_tsg(
+                        pid,
+                        u64::from(pid),
+                        1000,
+                        b"blender",
+                        false,
+                        0,
+                        1,
+                        0xc1d0_0000 + pid * 16 + i,
+                        handle_base + i,
+                        0x20,
+                        1,
+                    )
+                    .unwrap();
+            }
+            assert!(
+                !tbl.drain_sync_budget(0, |_tbl, _action| TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::Applied,
+                    preempt: PreemptSyncOutcome::Applied,
+                    channels_ok: true,
+                    timed_out: false,
+                })
+            );
+            assert_eq!(tbl.update_linux_nice(pid, u64::from(pid), 19, None), 3);
+            let target = handle_base + 2;
+            assert!(!tbl.drain_sync_budget(0, |tbl, action| {
+                tbl.set_clock_ns(timeout_ns);
+                let ambig = action.handle == target;
+                TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::Applied,
+                    preempt: if ambig {
+                        PreemptSyncOutcome::AmbiguousTimeout
+                    } else {
+                        PreemptSyncOutcome::Applied
+                    },
+                    channels_ok: true,
+                    timed_out: ambig,
+                }
+            }));
+            tbl
+        };
+
+        // Case A: timeout right after a periodic poll (1250.0 ms); next tick after a complete
+        // 250.0 ms interval (1500.0 ms) MUST decrement on that first tick (no extra tick).
+        let mut tbl_full = make_timed_out_table(9410, 0x320, 1_250 * MS);
+        for tick in 0..PREEMPT_AMBIGUOUS_BACKOFF {
+            assert!(!tbl_full.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+            tbl_full.set_clock_ns((1_500 + u64::from(tick) * 250) * MS);
+            tbl_full.tick_preempt_backoffs();
+        }
+        assert!(tbl_full.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+
+        // Case B: timeout at 1499.9 ms; ticks at 1500.0 ms (0.1 ms) and 1749.0 ms (249.1 ms)
+        // must NOT decrement; full PREEMPT_AMBIGUOUS_BACKOFF intervals follow from 1750.0 ms.
+        let mut tbl_imm = make_timed_out_table(9411, 0x330, 1_499_900_000);
+        for early_ns in [1_500 * MS, 1_749 * MS] {
+            tbl_imm.set_clock_ns(early_ns);
+            tbl_imm.tick_preempt_backoffs();
+            assert!(!tbl_imm.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+        }
+        for tick in 0..PREEMPT_AMBIGUOUS_BACKOFF {
+            assert!(!tbl_imm.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+            tbl_imm.set_clock_ns((1_750 + u64::from(tick) * 250) * MS);
+            tbl_imm.tick_preempt_backoffs();
+        }
+        assert!(tbl_imm.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+    }
+
+    #[test]
+    fn mid_pass_refresh_on_visited_slot_continues_without_looping_on_failed_slot() {
+        let mut tbl = GpuNiceTable::new();
+        for i in 0..9u32 {
+            let _ = tbl
+                .register_tsg(
+                    9500 + i,
+                    9500 + u64::from(i),
+                    1000,
+                    b"blender",
+                    false,
+                    0,
+                    1,
+                    0xc1d0_9500 + i,
+                    0x400 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        // Batch 1 (budget 8): drains slots 0..8; slot 1 fails UnchangedFailed.
+        let mut b1 = 0usize;
+        let more1 = tbl.drain_sync_budget(8, |_tbl, action| {
+            b1 += 1;
+            let sched = if action.handle == 0x401 {
+                SchedSyncOutcome::UnchangedFailed
+            } else {
+                SchedSyncOutcome::Applied
+            };
+            TsgSyncApplyOutcome {
+                sched,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert_eq!(b1, 8);
+        assert!(more1 && tbl.is_drain_continuing());
+
+        // Mid-pass periodic PID refresh changes Linux nice on already-visited slot 0 (PID 9500).
+        assert_eq!(tbl.update_linux_nice(9500, 9500, 19, None), 1);
+
+        // Batch 2 (budget 8): finishes slot 8, detects freshly dirtied slot 0 behind cursor,
+        // and returns more_pending == true so slot 0 is serviced in batch 3 instead of waiting
+        // another 250 ms poll.
+        let mut b2_handles = [0u32; 8];
+        let mut b2 = 0usize;
+        let more2 = tbl.drain_sync_budget(8, |_tbl, action| {
+            b2_handles[b2] = action.handle;
+            b2 += 1;
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert_eq!(&b2_handles[..b2], &[0x408]);
+        assert!(more2 && tbl.is_drain_continuing());
+
+        // Batch 3 (fresh Pass 2, budget 8): drains freshly dirtied slot 0 and retries slot 1
+        // once (still failing UnchangedFailed), then ends Pass 2 cleanly without looping.
+        let mut b3_handles = [0u32; 8];
+        let mut b3 = 0usize;
+        let more3 = tbl.drain_sync_budget(8, |_tbl, action| {
+            b3_handles[b3] = action.handle;
+            b3 += 1;
+            let sched = if action.handle == 0x401 {
+                SchedSyncOutcome::UnchangedFailed
+            } else {
+                SchedSyncOutcome::Applied
+            };
+            TsgSyncApplyOutcome {
+                sched,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert_eq!(&b3_handles[..b3], &[0x400, 0x401]);
+        assert!(!more3 && !tbl.is_drain_continuing());
+        // Failed slot 1 remains dirty for the next periodic pass.
+        assert!(tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+    }
+
+    #[test]
+    fn intervening_unlimited_drain_retries_unchanged_failed_slot_from_budgeted_batch() {
+        let mut tbl = GpuNiceTable::new();
+        for i in 0..5u32 {
+            let _ = tbl
+                .register_tsg(
+                    9510 + i,
+                    9510 + u64::from(i),
+                    1000,
+                    b"blender",
+                    false,
+                    0,
+                    1,
+                    0xc1d0_9510 + i,
+                    0x420 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        // Budgeted batch 1 (budget 3): slot 0 fails UnchangedFailed -> requeued_failed_in_pass = true.
+        let more1 = tbl.drain_sync_budget(3, |_tbl, action| TsgSyncApplyOutcome {
+            sched: if action.handle == 0x420 {
+                SchedSyncOutcome::UnchangedFailed
+            } else {
+                SchedSyncOutcome::Applied
+            },
+            preempt: PreemptSyncOutcome::Applied,
+            channels_ok: true,
+            timed_out: false,
+        });
+        assert!(more1 && tbl.is_drain_continuing());
+
+        // Intervening unlimited synchronous drain (max_actions == 0) must NOT skip slot 0.
+        let mut seen_slot0 = false;
+        let mut count = 0usize;
+        assert!(!tbl.drain_sync_budget(0, |_tbl, action| {
+            count += 1;
+            if action.handle == 0x420 {
+                seen_slot0 = true;
+            }
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        }));
+        assert!(
+            seen_slot0,
+            "unlimited drain must retry UnchangedFailed slot 0"
+        );
+        assert_eq!(count, 3); // slots 3, 4, and requeued slot 0
+        assert!(!tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+    }
+
+    #[test]
+    fn deferred_free_pending_only_table_does_not_loop_continuations() {
+        let mut tbl = GpuNiceTable::new();
+        let _ = tbl
+            .register_tsg(
+                9520,
+                9520,
+                1000,
+                b"blender",
+                false,
+                0,
+                1,
+                0xc1d0_9520,
+                0x430,
+                0x20,
+                1,
+            )
+            .unwrap();
+        assert!(
+            !tbl.drain_sync_budget(0, |_tbl, _action| TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            })
+        );
+        // Mark the only TSG free_pending (deferred until firmware confirms liveness).
+        tbl.mark_object_free_pending(0xc1d0_9520, 0x430);
+
+        // Budgeted drain probes it once; firmware leaves free_pending set -> finish_tsg_sync_result
+        // keeps needs_sync = true, yet drain_sync_budget must return false (no short-interval loop).
+        let mut probed = 0usize;
+        let more = tbl.drain_sync_budget(8, |_tbl, action| {
+            assert!(action.free_pending);
+            probed += 1;
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert_eq!(probed, 1);
+        assert!(!more && !tbl.is_drain_continuing());
+    }
+
+    #[test]
+    fn multi_gpu_mid_pass_refresh_starts_fresh_pass_and_retries_timed_out_gpu() {
+        let mut tbl = GpuNiceTable::new();
+        // 6 TSGs: even slots on GPU 1, odd slots on GPU 2.
+        for i in 0..6u32 {
+            let gpu_id = if i % 2 == 0 { 1 } else { 2 };
+            let _ = tbl
+                .register_tsg(
+                    9530 + i,
+                    9530 + u64::from(i),
+                    1000,
+                    b"blender",
+                    false,
+                    0,
+                    gpu_id,
+                    0xc1d0_9530 + i,
+                    0x440 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        // Batch 1 (budget 2): slot 0 (GPU 1) times out -> GPU 1 excluded for Pass 1; slot 1 (GPU 2) drains.
+        let more1 = tbl.drain_sync_budget(2, |_tbl, action| {
+            let timed_out = action.handle == 0x440;
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: if timed_out {
+                    PreemptSyncOutcome::AmbiguousTimeout
+                } else {
+                    PreemptSyncOutcome::Applied
+                },
+                channels_ok: true,
+                timed_out,
+            }
+        });
+        assert!(more1 && tbl.drain_timeouts() == (Some(1), &[1u32][..]));
+
+        // Mid-pass refresh dirties already-visited GPU 2 slot 1 (PID 9531).
+        assert_eq!(tbl.update_linux_nice(9531, 9531, 19, None), 1);
+
+        // Batch 2 (budget 4): finishes remaining GPU 2 slots (3, 5) of Pass 1, detects fresh slot 1
+        // behind cursor, ends Pass 1 (CLEARING GPU 1 timeout exclusion!), and starts fresh Pass 2
+        // at restart slot 1.
+        let more2 = tbl.drain_sync_budget(4, |_tbl, action| {
+            assert_eq!(action.gpu_id, 2);
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert!(more2 && tbl.is_drain_continuing());
+        assert_eq!(tbl.drain_cursor(), 1);
+        assert_eq!(tbl.drain_timeouts(), (None, &[][..]));
+
+        // Batch 3 (Pass 2, budget 4): visits refreshed GPU 2 slot 1 AND retries GPU 1 slots (2, 4)!
+        let mut retried_gpu1 = 0usize;
+        let more3 = tbl.drain_sync_budget(4, |_tbl, action| {
+            if action.gpu_id == 1 {
+                retried_gpu1 += 1;
+            }
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::Applied,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert!(!more3 && !tbl.is_drain_continuing());
+        assert_eq!(
+            retried_gpu1, 2,
+            "timed-out GPU 1 must be retried in fresh Pass 2"
+        );
+    }
+
+    #[test]
+    fn exact_budget_exhausted_by_failing_slots_still_reconciles_later_bookkeeping_slot() {
+        let build_scenario = || {
+            let mut tbl = GpuNiceTable::new();
+            // Register 9 TSGs: slots 0..8 will repeatedly fail; slot 8 (9th) will hold a
+            // dirty bookkeeping-only update (same HW scheduling, policy_changed, preempt_backoff > 0).
+            for i in 0..9u32 {
+                let _ = tbl
+                    .register_tsg(
+                        9600 + i,
+                        9600 + u64::from(i),
+                        1000,
+                        b"blender",
+                        false,
+                        0,
+                        1,
+                        0xc1d0_9600 + i,
+                        0x450 + i,
+                        0x20,
+                        1,
+                    )
+                    .unwrap();
+            }
+            // Apply initial normal policy to all 9 slots.
+            assert!(
+                !tbl.drain_sync_budget(0, |_tbl, _action| TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::Applied,
+                    preempt: PreemptSyncOutcome::Applied,
+                    channels_ok: true,
+                    timed_out: false,
+                })
+            );
+            // Demote slot 8 (PID 9608) to nice 19 with AmbiguousTimeout -> sets preempt_needed,
+            // preempt_owner_policy, and preempt_backoff > 0.
+            assert_eq!(tbl.update_linux_nice(9608, 9608, 19, None), 1);
+            assert!(
+                !tbl.drain_sync_budget(0, |_tbl, _action| TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::Applied,
+                    preempt: PreemptSyncOutcome::AmbiguousTimeout,
+                    channels_ok: true,
+                    timed_out: false,
+                })
+            );
+            assert!(tbl.tsgs[8].preempt_needed && tbl.tsgs[8].preempt_backoff > 0);
+            // Toggle preempt_on_demote off: slot 8 keeps identical HW scheduling (same_hw_scheduling),
+            // has preempt_backoff > 0 (preempt_now == false), yet applied_policy != Some(new_policy)
+            // -> dirty slot requiring pure software bookkeeping (zero hardware actions).
+            let mut cfg = tbl.config;
+            cfg.preempt_policy = false;
+            tbl.set_config(cfg);
+            assert!(tbl.tsgs[8].needs_sync);
+            let (action8, _, _, actionable8) = tbl.inspect_sync_slot(8).unwrap();
+            assert!(!actionable8, "slot 8 must be bookkeeping-only");
+            assert_ne!(tbl.tsgs[8].applied_policy, Some(action8.policy));
+
+            // Dirty slots 0..8 with actionable HW updates so they exhaust the budget of 8 and fail.
+            for i in 0..8u32 {
+                assert_eq!(
+                    tbl.update_linux_nice(9600 + i, 9600 + u64::from(i), 10, None),
+                    1
+                );
+            }
+            tbl
+        };
+
+        let mut budgeted = build_scenario();
+        let mut unlimited = build_scenario();
+        let old_policy8 = budgeted.tsgs[8].applied_policy;
+
+        let fail_first_8 = |_tbl: &mut GpuNiceTable, action: &mut TsgSyncAction| {
+            assert!(
+                action.handle < 0x458,
+                "bookkeeping-only slot 8 must not trigger HW action"
+            );
+            TsgSyncApplyOutcome {
+                sched: SchedSyncOutcome::UnchangedFailed,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        };
+
+        let more_budgeted = budgeted.drain_sync_budget(8, fail_first_8);
+        let more_unlimited = unlimited.drain_sync_budget(0, fail_first_8);
+
+        assert!(!more_budgeted && !budgeted.is_drain_continuing());
+        assert!(!more_unlimited);
+        // Slot 8 must actually update applied_policy and match unlimited drain field-for-field!
+        assert!(!budgeted.tsgs[8].needs_sync);
+        assert_ne!(budgeted.tsgs[8].applied_policy, old_policy8);
+        assert_eq!(budgeted.tsgs[8].needs_sync, unlimited.tsgs[8].needs_sync);
+        assert_eq!(
+            budgeted.tsgs[8].applied_policy,
+            unlimited.tsgs[8].applied_policy
+        );
+        assert_eq!(
+            budgeted.tsgs[8].baseline_policy,
+            unlimited.tsgs[8].baseline_policy
+        );
+        assert_eq!(
+            budgeted.tsgs[8].preempt_needed,
+            unlimited.tsgs[8].preempt_needed
+        );
+        assert_eq!(
+            budgeted.tsgs[8].preempt_owner_policy,
+            unlimited.tsgs[8].preempt_owner_policy
+        );
+    }
+
+    #[test]
+    fn repeated_unlimited_interruptions_preserve_timeout_rotation_across_gpu_tsgs() {
+        let mut tbl = GpuNiceTable::new();
+        // GPU 1 (A) at slots 0, 1, 9; GPU 2 (B) at slots 2..=8 and 10.
+        for slot in 0..11u32 {
+            let gpu_id = if matches!(slot, 0 | 1 | 9) { 1 } else { 2 };
+            let _ = tbl
+                .register_tsg(
+                    9700 + slot,
+                    9700 + u64::from(slot),
+                    1000,
+                    b"blender",
+                    false,
+                    0,
+                    gpu_id,
+                    0xc1d0_9700 + slot,
+                    0x500 + slot,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        // Start rotation at slot 10 (B10).
+        tbl.set_drain_cursor(10);
+
+        let mut a_attempted = [false; 11];
+        for _round in 0..3 {
+            // Budget-8 pass starts at 10 (B10), hits A0 timeout -> saves restart=1, skips A1,
+            // drains B2..=B7 (UnchangedFailed so B stays dirty) and stops at cursor 8.
+            let more = tbl.drain_sync_budget(8, |_tbl, action| {
+                if action.gpu_id == 1 {
+                    a_attempted[(action.handle - 0x500) as usize] = true;
+                    return TsgSyncApplyOutcome {
+                        sched: SchedSyncOutcome::UnchangedFailed,
+                        preempt: PreemptSyncOutcome::Applied,
+                        channels_ok: true,
+                        timed_out: true,
+                    };
+                }
+                TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::UnchangedFailed,
+                    preempt: PreemptSyncOutcome::Applied,
+                    channels_ok: true,
+                    timed_out: false,
+                }
+            });
+            assert!(more);
+
+            // Intervening unlimited drain must honor the saved first-timeout restart cursor
+            // instead of starting at cursor 8 (which would hit A9 and skip A0/A1 repeatedly).
+            let more_unlim = tbl.drain_sync_budget(0, |_tbl, action| {
+                if action.gpu_id == 1 {
+                    a_attempted[(action.handle - 0x500) as usize] = true;
+                    return TsgSyncApplyOutcome {
+                        sched: SchedSyncOutcome::UnchangedFailed,
+                        preempt: PreemptSyncOutcome::Applied,
+                        channels_ok: true,
+                        timed_out: true,
+                    };
+                }
+                TsgSyncApplyOutcome {
+                    sched: SchedSyncOutcome::UnchangedFailed,
+                    preempt: PreemptSyncOutcome::Applied,
+                    channels_ok: true,
+                    timed_out: false,
+                }
+            });
+            assert!(!more_unlim);
+        }
+        // Every GPU A TSG (0, 1, and 9) must be attempted despite repeated interruptions.
+        assert!(a_attempted[0], "A0 must be attempted");
+        assert!(
+            a_attempted[1],
+            "A1 must not be starved across repeated interruptions"
+        );
+        assert!(a_attempted[9], "A9 must be attempted");
+    }
+
+    #[test]
+    fn drain_sync_budget_exact_boundary_and_wraparound_window() {
+        let mut tbl = GpuNiceTable::new();
+        for i in 0..8u32 {
+            let _ = tbl
+                .register_tsg(
+                    9300,
+                    9300,
+                    1000,
+                    b"cuda_worker",
+                    false,
+                    5,
+                    1 + (i % 2),
+                    0xc1d0_9300 + i,
+                    0x200 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        // Exactly 8 dirty TSGs at slots 0..8, budget 8, with slot 0 failing UnchangedFailed:
+        // must finish in one batch with more_pending == false.
+        let mut drained = 0usize;
+        let more = tbl.drain_sync_budget(8, |_tbl, action| {
+            drained += 1;
+            let sched = if action.handle == 0x200 {
+                SchedSyncOutcome::UnchangedFailed
+            } else {
+                SchedSyncOutcome::Applied
+            };
+            TsgSyncApplyOutcome {
+                sched,
+                preempt: PreemptSyncOutcome::Applied,
+                channels_ok: true,
+                timed_out: false,
+            }
+        });
+        assert_eq!(drained, 8);
+        assert!(!more);
+        assert_eq!(tbl.drain_cursor(), 0);
+        assert_eq!(tbl.drain_remaining(), MAX_TRACKED_TSGS);
+        // Unvisited window [8..256) has no dirty TSGs, even though slot 0 was requeued.
+        assert!(!tbl.has_pending_sync_in_window(8, MAX_TRACKED_TSGS - 8, |_| true));
+        // A wrapped window starting at MAX_TRACKED_TSGS - 2 with length 4 DOES reach slot 0.
+        assert!(tbl.has_pending_sync_in_window(MAX_TRACKED_TSGS - 2, 4, |_| true));
+        assert!(!tbl.has_pending_sync_in_window(MAX_TRACKED_TSGS - 2, 4, |gid| gid != 1));
     }
 
     #[test]

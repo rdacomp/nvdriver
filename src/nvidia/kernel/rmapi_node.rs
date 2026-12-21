@@ -2337,22 +2337,13 @@ fn sync_gpu_nice_interleave_fallbacks(node: &mut Node) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
-    use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
-    let mut cursor = node.gpu_nice.drain_cursor();
-    let mut remaining = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
-    let mut timed_out_gpus = [0u32; nv_rs_core::rmapi::client::MAX_GPUS];
-    let mut timed_out_count = 0usize;
-    let mut next_cursor: Option<usize> = None;
-    while let Some((slot, mut action)) =
-        node.gpu_nice
-            .pop_next_sync_circular(&mut cursor, &mut remaining, |gid| {
-                !timed_out_gpus[..timed_out_count].contains(&gid)
-            })
-    {
+pub(crate) fn drain_gpu_nice_sync_node_budget(node: &mut Node, max_actions: usize) -> bool {
+    use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome, TsgSyncApplyOutcome};
+    let gpu_nice = &mut node.gpu_nice;
+    let classes = &mut node.classes;
+    let more_pending = gpu_nice.drain_sync_budget(max_actions, |gpu_nice, action| {
         let subdev_live = action.subdevice_handle != 0
-            && (node
-                .classes
+            && (classes
                 .find(action.client, action.subdevice_handle)
                 .is_some_and(|e| {
                     e.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice && e.gpu_id == action.gpu_id
@@ -2368,27 +2359,25 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
                     action.subdevice_handle,
                 ));
         if !subdev_live {
-            let resolved = node
-                .classes
+            let resolved = classes
                 .first_subdevice_for_gpu(action.client, Some(action.gpu_id))
                 .or_else(|| crate::gsp_route::subdevice_of_for_gpu(action.client, action.gpu_id))
                 .or_else(|| crate::gsp_bringup::subdevice_of_for_gpu(action.client, action.gpu_id))
                 .filter(|&s| s != 0)
                 .unwrap_or(0);
             action.subdevice_handle = resolved;
-            node.gpu_nice
-                .set_tsg_subdevice(action.client, action.handle, resolved);
+            gpu_nice.set_tsg_subdevice(action.client, action.handle, resolved);
         }
-        let (sched_outcome, preempt_outcome, channels_ok, timed_out) =
+        let (sched, preempt, channels_ok, timed_out) =
             if crate::ga10x::is_ga10x(action.gpu_id) {
-                crate::gsp_route::apply_gpu_nice_sync(&action)
+                crate::gsp_route::apply_gpu_nice_sync(action)
             } else if crate::gsp_bringup::has_session_for(action.gpu_id) {
-                crate::gsp_bringup::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
+                crate::gsp_bringup::apply_gpu_nice_sync(gpu_nice, action)
             } else {
                 let mut local_timed_out = false;
                 let sched_outcome = if action.sched_now {
-                    let classes = &mut node.classes;
                     let mut os = KernelOs;
+                    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`.
                     let (st_sched, il_mode) = unsafe {
                         classes.channels.set_scheduling_report_with_memory(
                             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -2434,8 +2423,9 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
                             pr[6] = t[2];
                             pr[7] = t[3];
                         }
+                        // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`.
                         let st_pre = unsafe {
-                            node.classes.channels.preempt(
+                            classes.channels.preempt(
                                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                                 action.client,
                                 action.handle,
@@ -2456,22 +2446,21 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
                 };
                 (sched_outcome, preempt_outcome, true, local_timed_out)
             };
-        node.gpu_nice
-            .finish_tsg_sync_result(&action, sched_outcome, preempt_outcome, channels_ok);
-        if timed_out {
-            if next_cursor.is_none() {
-                next_cursor = Some((slot + 1) % nv_rs_core::gpu_nice::MAX_TRACKED_TSGS);
-            }
-            if timed_out_count < timed_out_gpus.len()
-                && !timed_out_gpus[..timed_out_count].contains(&action.gpu_id)
-            {
-                timed_out_gpus[timed_out_count] = action.gpu_id;
-                timed_out_count += 1;
-            }
+        gpu_nice.set_clock_ns(crate::clock::LinuxClock.monotonic_ns());
+        TsgSyncApplyOutcome {
+            sched,
+            preempt,
+            channels_ok,
+            timed_out,
         }
-    }
-    node.gpu_nice.set_drain_cursor(next_cursor.unwrap_or(0));
+    });
     sync_gpu_nice_interleave_fallbacks(node);
+    more_pending
+}
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
+    let _ = drain_gpu_nice_sync_node_budget(node, 0);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -10260,23 +10249,59 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_sync_pid(
     }
 }
 
-/// Drains all pending `gpu_nice` TSG scheduling updates once with a shared per-GPU timeout filter,
-/// advancing ambiguous-preempt backoff counters only when called from the periodic worker
-/// (`tick_backoff == true`).
+/// Drains up to `max_actions` (`0` = unlimited) pending `gpu_nice` TSG scheduling updates with a
+/// shared per-GPU timeout filter, advancing ambiguous-preempt backoff counters only when called
+/// from the periodic worker (`tick_backoff == true`).
+///
+/// Returns `true` when `max_actions` was reached and additional unvisited TSGs remain dirty so the
+/// caller can release `nv_rs_rmapi_lock` and continue in a follow-up batch.
 ///
 /// # Safety
 /// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_nice_drain(node: *mut Node, tick_backoff: bool) {
+pub unsafe extern "C" fn nv_rs_gpu_nice_drain(
+    node: *mut Node,
+    tick_backoff: bool,
+    max_actions: u32,
+) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` and guarantees `node` is null or points to the
+    // initialized RMAPI `Node`; `valid(node)` checks validity before dereferencing `node`.
     unsafe {
         if !valid(node) {
-            return;
+            return false;
         }
         if tick_backoff {
+            #[cfg(not(nv_rs_edu_guest))]
+            (&mut *node)
+                .gpu_nice
+                .set_clock_ns(crate::clock::LinuxClock.monotonic_ns());
             (&mut *node).gpu_nice.tick_preempt_backoffs();
         }
         #[cfg(not(nv_rs_edu_guest))]
-        drain_gpu_nice_sync(node);
+        {
+            drain_gpu_nice_sync_node_budget(&mut *node, max_actions as usize)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = max_actions;
+            false
+        }
+    }
+}
+
+/// Returns `true` when `node`'s `gpu_nice` table has a budgeted circular drain pass in progress.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_is_continuing(node: *mut Node) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` and guarantees `node` is null or points to the
+    // initialized RMAPI `Node`; `valid(node)` rejects null/uninitialized pointers before deref.
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        (&*node).gpu_nice.is_drain_continuing()
     }
 }
 
