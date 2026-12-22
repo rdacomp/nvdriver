@@ -2689,11 +2689,11 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {detach_head_window(source)}
 {retain_block}
 {retain_masks_fn}
+{log_dropped_fn}
 {retain_fn}
 {close_dependencies(source)}
 {close_fn}
 {adopt_fn}
-{log_dropped_fn}
 {settle_fn}
 
 /* What nv_rs_ms_cb_remove does with them. */
@@ -2942,7 +2942,10 @@ int main(void) {{
         kms_close_device(d7); /* a full close since #2020: the removal waits for it */
         /* the close retires the GPU's retained sessions (rs included) */
         assert(list_empty(&nv_rs_retained_session_list) && dma_free_calls >= 1U);
-        /* what the close publishes for d7 is out of scope here: start the handoff clean */
+        /* the removed GPU's close publishes nothing a re-probe at its gpu_id would adopt */
+        for (u32 ri = 0U; ri < NV_RS_KMS_MAX_RETAINED_DSC; ri++)
+            assert(!nv_rs_retained_dsc_cleanups[ri].active ||
+                   nv_rs_retained_dsc_cleanups[ri].gpu_id != 0x10U);
         memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
 
         list_add_tail(&next->link, &nv_rs_kms_devices); /* the replacement GPU */
@@ -3586,6 +3589,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 
 {retain_block}
 {retain_masks_fn}
+static void kms_dp_log_dropped_cleanup(u32 g, u32 s, u32 f, u32 r, u32 p) {{ (void)g; (void)s; (void)f; (void)r; (void)p; }}
 {retain_fn}
 {close_dependencies(source)}
 {has_retiring_locked_fn}

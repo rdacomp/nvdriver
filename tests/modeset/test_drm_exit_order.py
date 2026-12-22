@@ -604,21 +604,21 @@ static struct nv_rs_kms_semsurf *semsurf(void) {
 int main(void) {
     struct nv_rs_kms_device dev = { .gpu_id = 1, .h_client = 4, .num_heads = 1, .gpu_removed = true };
     struct nv_rs_kms_mode_timings mode = { 0 };
-    /* Removed: CPU-side state goes, RM handles, VRAM and BAR1 cookies are leaked with the instance. */
+    /* Removed: the removal closes every session while the GPU and RM are still present,
+     * so teardown releases RM handles, VRAM and BAR1 cookies as for a live one. */
     kms_free_memory_entry(&dev, vid_entry());
     kms_free_memory_entry(&dev, sys_entry());
     kms_semsurf_destroy(&dev, semsurf());
-    assert(rm_frees == 0 && vram_frees == 0 && unmaps == 0 && slots_freed == 0);
+    assert(rm_frees == 2 + 2 + 3 && vram_frees == 1 && unmaps == 1 && slots_freed == 2);
     assert(zaps == 1 && iounmaps == 1 && puts == 1 && pin_releases == 1 && syncs == 2);
+    /* New work is still refused. */
     assert(kms_validate_mode(&dev, 1, 0, 0, &mode, 0) == -ENODEV && validated == 0 && locked == 0);
     assert(kms_enable_vblank(&dev, 0) == -ENODEV && queued == 0 && dev.heads[0].vblank_enabled.v == 0);
-    /* Memory the GPU could reach by DMA stays mapped: a removed GPU cannot confirm the free. */
+    rm_frees = vram_frees = unmaps = slots_freed = 0;
+    /* Memory the GPU could reach by DMA, removed or not: refused, parked on the session;
+     * confirmed, unmapped and then released. */
     struct nv_rs_kms_mem_entry *dma = sys_entry();
     dma->sysmem_dma_sgt = calloc(1, sizeof(struct sg_table));
-    kms_free_memory_entry(&dev, dma);
-    assert(rm_frees == 0 && dma_unmaps == 0 && puts == 1 && pin_releases == 1 && syncs == 2 && parked == 0);
-    /* Live and refused: parked on the session.  Live and confirmed: unmapped, then released. */
-    dev.gpu_removed = false;
     rm_refuses = true;
     kms_free_memory_entry(&dev, dma);
     assert(rm_frees == 2 && dma_unmaps == 0 && puts == 1 && parked == 1 && slots_freed == 0);
@@ -626,6 +626,8 @@ int main(void) {
     kms_free_memory_entry(&dev, dma);
     assert(rm_frees == 4 && dma_unmaps == 1 && puts == 2 && pin_releases == 2 && parked == 1 && slots_freed == 1);
     rm_frees = slots_freed = 0;
+    vram_frees = unmaps = 0;
+    dev.gpu_removed = false;
     /* Live: the same calls release everything. */
     kms_free_memory_entry(&dev, vid_entry());
     kms_free_memory_entry(&dev, sys_entry());
@@ -757,7 +759,7 @@ class GpuRemovalLeak(unittest.TestCase):
         self.assertIn("if (!kms_dev->gpu_removed && kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&",
                       self.src)
 
-    def test_removed_session_ioctl_and_rm_helpers_run_without_hardware(self):
+    def test_removed_session_teardown_frees_and_new_work_is_refused(self):
         import subprocess
         import tempfile
 
