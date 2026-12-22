@@ -131,11 +131,10 @@ static int asleep(pid_t pid)
 static void on_alarm(int number) { (void)number; }
 /* The entry gate (entry_gate.h): while it is closed an open, an ioctl and a close sleep, a signal ends an ioctl with
  * EINTR, and all of them go through once it opens. Not counted in `checks`: the recorded results keep their number. */
-static int gate_check(void)
+static int gate_checks(void)
 {
     struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
-    const struct timespec settle = { 0, 200000000 };
-    const unsigned counted = checks;
+    const struct timespec tick = { 0, 5000000 };
     struct version v;
     int fd = open(NODE, O_RDWR | O_CLOEXEC), status;
 
@@ -146,21 +145,28 @@ static int gate_check(void)
     alarm(1);
     CHECK(ioctl(fd, ESC(0xd2, sizeof v), &v) == -1 && errno == EINTR);
     for (int what = 0; what < 3; what++) {
+        int ready[2];
+        char byte;
+        CHECK(pipe(ready) == 0);
         pid_t pid = fork();
         CHECK(pid >= 0);
         if (!pid) {
-            if (what == 0)
+            if (what == 0 && write(ready[1], "", 1) == 1)
                 _exit(open(NODE, O_RDWR | O_CLOEXEC) >= 0 ? 0 : 1);
-            if (what == 1)
+            if (what == 1 && write(ready[1], "", 1) == 1)
                 _exit(ioctl(fd, ESC(0xd2, sizeof v), &v) == 0 ? 0 : 1);
             int own = -1;
             if (gate(0) == 0)
                 own = open(NODE, O_RDWR | O_CLOEXEC);
-            if (own < 0 || gate(1) != 0)
+            if (own < 0 || gate(1) != 0 || write(ready[1], "", 1) != 1)
                 _exit(1);
             _exit(close(own) == 0 ? 0 : 1);
         }
-        nanosleep(&settle, NULL);
+        /* the child is about to make its call; it must go to sleep there, and stay */
+        CHECK(close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1 && close(ready[0]) == 0);
+        for (int n = 0; n < 1000 && asleep(pid) != 1; n++)
+            nanosleep(&tick, NULL);
+        nanosleep(&tick, NULL);
         CHECK(waitpid(pid, &status, WNOHANG) == 0 && asleep(pid) == 1);
         CHECK(gate(0) == 0);
         CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -183,8 +189,18 @@ static int gate_check(void)
     for (int i = 0; i < 8; i++)
         CHECK(waitpid(busy[i], &status, 0) == busy[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(close(fd) == 0);
-    checks = counted;
     return 0;
+}
+static int gate_check(void)
+{
+    const unsigned counted = checks;
+    int failed = gate_checks();
+
+    /* a check that failed with the gate closed must not leave this process asleep in its own close() */
+    if (gate(0) != 0)
+        failed = 1;
+    checks = counted;
+    return failed;
 }
 static uint8_t pattern(unsigned page) { return (uint8_t)(page * 7 + 1); }
 /* Compare the same native mapping context and pages within the same guest.

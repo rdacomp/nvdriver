@@ -25,7 +25,8 @@ void nv_rs_gate_exit(void);
 
 /*
  * Closes the gate for `closer` (any pointer that names it, a device) and waits up to `timeout_ms` until nobody is
- * inside. -EBUSY: somebody still is; the gate is as before the call. Several closers may hold it closed; closing twice
+ * inside. -EBUSY: somebody still is; the gate is as before the call (undoing the close can take an RCU grace period on
+ * top of the timeout). Several closers may hold it closed; closing twice
  * for one closer counts once.
  */
 int nv_rs_gate_close(const void *closer, unsigned int timeout_ms);

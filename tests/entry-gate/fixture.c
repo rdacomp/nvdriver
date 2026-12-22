@@ -47,26 +47,30 @@ static void wake_up_all(wait_queue_head_t *q)
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&world);
 }
-static void nap(void) /* bounded, so a missed wake-up shows as a slow test and not as a hang */
+static long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+/* Sleeps until a wake-up; false after `ms`. The caller holds `world` since it checked its condition, and a wake-up
+ * takes `world` after the change, so none is lost. */
+static bool sleep_until_woken(long ms)
 {
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
-    t.tv_nsec += 2000000;
+    t.tv_sec += ms / 1000;
+    t.tv_nsec += ms % 1000 * 1000000;
     if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
-    pthread_mutex_lock(&world);
-    pthread_cond_timedwait(&changed, &world, &t);
-    pthread_mutex_unlock(&world);
+    return pthread_cond_timedwait(&changed, &world, &t) == 0;
 }
-static long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
-#define wait_event(q, cond) do { (void)(q); asleep++; while (!(cond)) nap(); asleep--; } while (0)
+#define WOKEN() CHECK(sleep_until_woken(10000)) /* no polling: a wake-up the gate forgets fails the test */
+#define wait_event(q, cond) do { (void)(q); pthread_mutex_lock(&world); asleep++; \
+    while (!(cond)) WOKEN(); \
+    asleep--; pthread_mutex_unlock(&world); } while (0)
 #define wait_event_interruptible(q, cond) ({ \
-    int r_ = 0; (void)(q); asleep++; \
-    while (!(cond)) { if (my_signal && *my_signal) { r_ = -ERESTARTSYS; break; } nap(); } \
-    asleep--; r_; })
+    int r_ = 0; (void)(q); pthread_mutex_lock(&world); asleep++; \
+    while (!(cond)) { if (my_signal && *my_signal) { r_ = -ERESTARTSYS; break; } WOKEN(); } \
+    asleep--; pthread_mutex_unlock(&world); r_; })
 #define wait_event_timeout(q, cond, ms) ({ \
-    long end_ = now_ms() + (ms); bool c_; (void)(q); \
-    while (!(c_ = (cond)) && now_ms() < end_) nap(); \
-    c_ ? 1L : 0L; })
+    long end_ = now_ms() + (ms), left_; bool c_; (void)(q); pthread_mutex_lock(&world); \
+    while (!(c_ = (cond)) && (left_ = end_ - now_ms()) > 0) sleep_until_woken(left_); \
+    pthread_mutex_unlock(&world); c_ ? 1L : 0L; })
 
 struct percpu_ref { pthread_mutex_t m; long count; bool dead, live; void (*release)(struct percpu_ref *); };
 static int init_result;
@@ -158,6 +162,7 @@ static void test_sleepers(void)
     start(&call, false); start(&killed, false); start(&release, true);
     until_asleep(3);
     killed.signal = release.signal = true;
+    wake_up_all(NULL); /* a signal wakes its task */
     pthread_join(killed.t, NULL);
     CHECK(killed.result == -ERESTARTSYS);
     usleep(20000);

@@ -8,6 +8,7 @@
 #include <linux/mutex.h>
 #include <linux/percpu-refcount.h>
 #include <linux/rcupdate.h>
+#include <linux/sched/signal.h>
 #include <linux/wait.h>
 #endif
 #include "entry_gate.h"

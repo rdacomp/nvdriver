@@ -751,6 +751,7 @@ static int entry_gate_set(const char *value,const struct kernel_param *kp)
 {
  bool closed;int e=kstrtobool(value,&closed);
  if(e)return e;
+ if(kp->mod->state!=MODULE_STATE_LIVE)return -ENODEV; /* given at load: start() has not made the gate yet */
  if(closed)return nv_rs_gate_close(kp,1000);
  nv_rs_gate_open(kp);
  return 0;
