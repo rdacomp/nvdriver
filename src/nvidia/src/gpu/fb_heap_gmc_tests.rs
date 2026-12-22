@@ -139,6 +139,25 @@ fn rtx2080_total_is_stocks() {
     );
 }
 
+/// The same card without a console reservation: the CPU-RM asks for one only while the firmware framebuffer is at the
+/// start of BAR1 (`nv_get_screen_info`, `NV_IS_CONSOLE_MAPPED`). After a PCI remove and rescan moved BAR1 it is not, so
+/// GSP-RM's usable region starts 3 MiB lower than in [`rtx2080_total_is_stocks`].
+#[test]
+fn rtx2080_total_without_a_console_is_stocks() {
+    let regions = [region(0x1fa_0000, 0x1_f4c3_ffff, 0, 8)];
+    let p = PmaRegions::of(&regions).unwrap();
+    let reserved = cpu_rm_reserved(true, false);
+    // stock 620.73.04 in this state: `cpu.reserved_heap`, and its heap region 0x1fa0000-0x1e977ffff [O]
+    assert_eq!(
+        reserved_heap(p.usable - 0x3_0000, ACCESS_MAP, TURING_CONTEXT_RESERVE),
+        189_333_504
+    );
+    assert_eq!(
+        p.total(ACCESS_MAP, reserved, TURING_CONTEXT_RESERVE),
+        0x1_e978_0000 - 0x1fa_0000
+    );
+}
+
 #[test]
 fn r580_rtx5070_ti_pma_total_matches_stock() {
     use crate::gpu::ga10x_gsp::{
