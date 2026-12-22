@@ -112,6 +112,9 @@ pub const MESSAGE_BYTES_LIMIT: u8 = 0x30;
 pub const REQUEST_OFFSET: u32 = 0x14;
 pub const REQUEST_BYTES_LIMIT: usize = 0x7f0;
 pub const SEQUENCES: u8 = 64;
+/// Half of the cancelled-sequence table, so each array field initialises
+/// directly instead of through a 128-byte memcpy.
+const CANCELLED_HALF: usize = SEQUENCES as usize / 2;
 pub const REPLY_CHECK_LINE: u32 = 0x3d7;
 /// The post's wait for a free command element (_nv052441rm -> _nv055424rm).
 pub const QUEUE_CHECK_LINE: u32 = 0x4ea;
@@ -692,7 +695,7 @@ pub struct Transport {
     /// id like stock's 64 slots: every id that can be cancelled has a place
     /// for its offset, so a late reply always returns the memory. An entry
     /// means something only while its bit in `cancelled_mask` is set.
-    cancelled_off: [u16; SEQUENCES as usize],
+    cancelled_off: [[u16; CANCELLED_HALF]; 2],
     /// The queue element of the same sequence (`Slot::element_byte`). Not a
     /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
     cancelled_element: [u8; SEQUENCES as usize],
@@ -792,7 +795,7 @@ impl Transport {
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
-            cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
+            cancelled_off: [[core::hint::black_box(0); CANCELLED_HALF]; 2],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             fixed_surface_owners: u64::MAX,
             voltage_authority_lost: false,
@@ -1025,6 +1028,13 @@ impl Transport {
         self.async_retired
     }
 
+    fn cancelled_off_slot(&self, sequence: usize) -> Option<u16> {
+        self.cancelled_off
+            .get(sequence / CANCELLED_HALF)?
+            .get(sequence % CANCELLED_HALF)
+            .copied()
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {
@@ -1042,7 +1052,7 @@ impl Transport {
         if self.cancelled_mask & bit == 0 {
             return None;
         }
-        self.cancelled_off.get(usize::from(sequence)).copied()
+        self.cancelled_off_slot(usize::from(sequence))
     }
 
     pub(super) fn handle_halt<S: Io>(&mut self, io: &mut S) -> Result<(), NvStatus> {
@@ -1939,7 +1949,7 @@ impl Transport {
         if self.cancelled_mask & bit == 0 {
             return None;
         }
-        let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
+        let offset = self.cancelled_off_slot(usize::from(sequence))?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
         self.clear_fixed_surface_owner(sequence, &FixedSurface::RELEASE_BEFORE_RETIRE);
@@ -1959,16 +1969,18 @@ impl Transport {
     /// memory and queue element. The mask bit and the two entries are stored
     /// together or not at all.
     fn cancel_published(&mut self, pending: Pending) {
-        let (Some(bit), Some(offset), Some(element)) = (
-            Self::cancelled_bit(pending.sequence),
-            self.cancelled_off.get_mut(usize::from(pending.sequence)),
-            self.cancelled_element
-                .get_mut(usize::from(pending.sequence)),
-        ) else {
+        let sequence = usize::from(pending.sequence);
+        let Some(bit) = Self::cancelled_bit(pending.sequence) else {
             return;
         };
-        *offset = pending.slot.heap_offset;
-        *element = pending.slot.element_byte();
+        if self.cancelled_off_slot(sequence).is_none()
+            || self.cancelled_element.get(sequence).is_none()
+        {
+            return;
+        }
+        self.cancelled_off[sequence / CANCELLED_HALF][sequence % CANCELLED_HALF] =
+            pending.slot.heap_offset;
+        self.cancelled_element[sequence] = pending.slot.element_byte();
         self.cancelled_mask |= bit;
         if pending.live_voltage_set {
             self.cancelled_volt_set_mask |= bit;
