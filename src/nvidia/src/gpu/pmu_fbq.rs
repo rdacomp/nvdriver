@@ -759,6 +759,13 @@ pub struct Transport {
     last_async_status: u8,
     /// Number of asynchronous replies retired since the transport started.
     async_retired: u32,
+    /// Firmware status byte of each sequence's asynchronous reply, valid
+    /// while its bit in `async_status_valid` is set.
+    async_status: [u8; SEQUENCES as usize],
+    /// Bit i is set once sequence i's asynchronous reply retired with its
+    /// status recorded in `async_status`; cleared when the sequence is posted
+    /// again so a reused id cannot answer for an earlier request.
+    async_status_valid: u64,
 }
 
 impl Default for Transport {
@@ -816,6 +823,10 @@ impl Transport {
             in_poll: false,
             last_async_status: 0xff,
             async_retired: 0,
+            // The same opaque zero as `cancelled_element`: an in-place fill
+            // this long would become a memset call.
+            async_status: [core::hint::black_box(0); SEQUENCES as usize],
+            async_status_valid: 0,
         }
     }
 
@@ -904,7 +915,7 @@ impl Transport {
     /// voltage command (`FixedSurface::VoltRailSet` or live `0x0e/0x02`
     /// `VOLT_SET_VOLTAGE`).
     fn is_cancelled_mutating_voltage_owner(&self, sequence: u8) -> bool {
-        Self::cancelled_bit(sequence).is_some_and(|bit| self.cancelled_volt_set_mask & bit != 0)
+        Self::sequence_bit(sequence).is_some_and(|bit| self.cancelled_volt_set_mask & bit != 0)
             || self.fixed_surface_owner(FixedSurface::VoltRailSet) == Some(sequence)
     }
 
@@ -1028,6 +1039,28 @@ impl Transport {
         self.async_retired
     }
 
+    /// Sequence id of the request published by the most recent `execute*`
+    /// call, or `None` when that call returned before the doorbell store.
+    pub fn last_published_sequence(&self) -> Option<u8> {
+        if self.last_execute_published {
+            Some(self.last_sequence)
+        } else {
+            None
+        }
+    }
+
+    /// Firmware status byte of the asynchronous reply for `sequence`, or
+    /// `None` while that exact request is still outstanding or only other
+    /// sequences retired. Posting the sequence again clears its earlier
+    /// completion, so a reply from another command cannot answer for it.
+    pub fn retired_async_status(&self, sequence: u8) -> Option<u8> {
+        let bit = Self::sequence_bit(sequence)?;
+        if self.async_status_valid & bit == 0 {
+            return None;
+        }
+        self.async_status.get(usize::from(sequence)).copied()
+    }
+
     fn cancelled_off_slot(&self, sequence: usize) -> Option<u16> {
         self.cancelled_off
             .get(sequence / CANCELLED_HALF)?
@@ -1037,7 +1070,7 @@ impl Transport {
 
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
-    fn cancelled_bit(sequence: u8) -> Option<u64> {
+    fn sequence_bit(sequence: u8) -> Option<u64> {
         if sequence < SEQUENCES {
             1u64.checked_shl(u32::from(sequence))
         } else {
@@ -1048,7 +1081,7 @@ impl Transport {
     /// Command-heap offset still held for a sequence cancelled by a 0x65 wait.
     #[cfg(test)]
     fn cancelled_offset(&self, sequence: u8) -> Option<u16> {
-        let bit = Self::cancelled_bit(sequence)?;
+        let bit = Self::sequence_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
             return None;
         }
@@ -1086,6 +1119,7 @@ impl Transport {
         self.cancelled_mask = 0;
         self.cancelled_volt_set_mask = 0;
         self.fixed_surface_owners = u64::MAX;
+        self.async_status_valid = 0;
         for slot in self.async_slots.iter_mut() {
             *slot = core::hint::black_box(0);
         }
@@ -1838,7 +1872,7 @@ impl Transport {
     fn sequence_in_use(&self, sequence: u8) -> bool {
         self.pending
             .is_some_and(|pending| pending.sequence == sequence)
-            || Self::cancelled_bit(sequence)
+            || Self::sequence_bit(sequence)
                 .is_some_and(|bit| (self.cancelled_mask | self.cancelled_volt_set_mask) & bit != 0)
             || FixedSurface::RELEASE_AFTER_RETIRE
                 .iter()
@@ -1850,8 +1884,12 @@ impl Transport {
         self.async_slots.contains(&0)
     }
 
-    /// Records an asynchronous request's slot until its reply arrives.
+    /// Records an asynchronous request's slot until its reply arrives and
+    /// clears any earlier completion of the same sequence id.
     fn reserve_async(&mut self, sequence: u8, record: Slot) {
+        if let Some(bit) = Self::sequence_bit(sequence) {
+            self.async_status_valid &= !bit;
+        }
         let queue_bit = match record.queue {
             Queue::High => 0,
             Queue::Low => ASYNC_LOW_QUEUE,
@@ -1906,6 +1944,12 @@ impl Transport {
         if read.is_ok() {
             self.last_async_status = status[1];
             self.async_retired = self.async_retired.wrapping_add(1);
+            if let Some(bit) = Self::sequence_bit(sequence) {
+                if let Some(recorded) = self.async_status.get_mut(usize::from(sequence)) {
+                    *recorded = status[1];
+                }
+                self.async_status_valid |= bit;
+            }
         }
         let tag = u32::from(sequence) + 1;
         for slot in self.async_slots.iter_mut() {
@@ -1945,7 +1989,7 @@ impl Transport {
     /// double-release the slot. Fan and THERM surfaces release here, while
     /// voltage and VF surfaces and live-voltage tracking wait for `retire` to succeed.
     fn take_cancelled(&mut self, sequence: u8) -> Option<Slot> {
-        let bit = Self::cancelled_bit(sequence)?;
+        let bit = Self::sequence_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
             return None;
         }
@@ -1959,7 +2003,7 @@ impl Transport {
     /// Releases the remaining fixed surfaces and live-voltage ownership for `sequence`
     /// once its matching late reply has cleanly retired.
     fn release_cancelled_after_retire(&mut self, sequence: u8) {
-        if let Some(bit) = Self::cancelled_bit(sequence) {
+        if let Some(bit) = Self::sequence_bit(sequence) {
             self.cancelled_volt_set_mask &= !bit;
         }
         self.clear_fixed_surface_owner(sequence, &FixedSurface::RELEASE_AFTER_RETIRE);
@@ -1970,7 +2014,7 @@ impl Transport {
     /// together or not at all.
     fn cancel_published(&mut self, pending: Pending) {
         let sequence = usize::from(pending.sequence);
-        let Some(bit) = Self::cancelled_bit(pending.sequence) else {
+        let Some(bit) = Self::sequence_bit(pending.sequence) else {
             return;
         };
         if self.cancelled_off_slot(sequence).is_none()

@@ -351,6 +351,7 @@ declare -A native_bdfs=()
 declare -A saved_drm_cards=()
 declare -A saved_minors=()
 declare -A saved_bindings=()
+declare -A saved_pci_identities=()
 declare -A saved_vf_counts=()
 declare -A stock_images=()
 declare -A replacement_images=()
@@ -400,6 +401,36 @@ binding_matches_snapshot() {
   local dev=$1 current_binding
   current_binding=$(binding_identity "$dev") || return 1
   [ "$current_binding" = "${saved_bindings[$dev]:-}" ]
+}
+# The PCI attributes identify the device behind the driver link. Unlike the
+# link inode they stay readable after an unbind, so rollback can tell the
+# snapshotted device from a replacement at the same address.
+pci_device_identity() {
+  local dir=/sys/bus/pci/devices/$1
+  local vendor device subsystem_vendor subsystem_device
+  [ -r "$dir/vendor" ] && [ -r "$dir/device" ] &&
+    [ -r "$dir/subsystem_vendor" ] && [ -r "$dir/subsystem_device" ] || return 1
+  vendor=$(<"$dir/vendor") || return 1
+  device=$(<"$dir/device") || return 1
+  subsystem_vendor=$(<"$dir/subsystem_vendor") || return 1
+  subsystem_device=$(<"$dir/subsystem_device") || return 1
+  printf '%s:%s:%s:%s\n' "$vendor" "$device" "$subsystem_vendor" "$subsystem_device"
+}
+pci_device_matches_snapshot() {
+  local identity
+  identity=$(pci_device_identity "$1") || return 1
+  [ "$identity" = "${saved_pci_identities[$1]:-}" ]
+}
+# The driver link, the PCI device behind it and the registered minor must all
+# still match the snapshot before an address-based operation consumes the
+# binding.
+binding_layout_matches_snapshot() {
+  local dev=$1 bdf=${1##*/} minor
+  binding_matches_snapshot "$dev" || return 1
+  pci_device_matches_snapshot "$bdf" || return 1
+  minor=$(registered_minor "$bdf" 2>/dev/null) || return 1
+  [ "$minor" = "${saved_minors[$dev]:-}" ] || return 1
+  binding_matches_snapshot "$dev"
 }
 has_drm_card() {
   local card
@@ -572,10 +603,12 @@ driver_reports_reboot_required() {
   return 1
 }
 restore_prepared_devices() {
-  local i dev bdf alias name loaded minor mounted_alias expected_vfs actual_vfs
+  local i dev bdf alias alias_dev name loaded minor mounted_alias expected_vfs actual_vfs
+  local snap_dev snap_bdf
   local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
+  local layout_conflict=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
-  local -A restore_by_minor=() draining_prepared=()
+  local -A restore_by_minor=() draining_prepared=() layout_changed=()
   if ! loaded=$(lsmod); then
     echo "Could not check which modules remain loaded. Verify driver state before restarting workloads." >&2
     return
@@ -599,6 +632,27 @@ restore_prepared_devices() {
     fi
     nodes_ok=0
   fi
+  # The saved minor, alias and VF layout belongs to the snapshotted binding
+  # and PCI device. If a different binding or device is now present at a
+  # snapshotted address, fail closed instead of rebinding or restoring that
+  # layout over it.
+  for snap_dev in "${!saved_bindings[@]}"; do
+    snap_bdf=${snap_dev##*/}
+    if [ -e "$snap_dev" ]; then
+      if ! binding_matches_snapshot "$snap_dev" ||
+         ! pci_device_matches_snapshot "$snap_bdf"; then
+        layout_changed[$snap_dev]=1
+        layout_conflict=1
+        echo "PCI binding at $snap_bdf changed since the rollback snapshot. Not restoring its saved minor or alias layout." >&2
+        nodes_ok=0
+      fi
+    elif ! pci_device_matches_snapshot "$snap_bdf"; then
+      layout_changed[$snap_dev]=1
+      layout_conflict=1
+      echo "PCI device at $snap_bdf changed since the rollback snapshot. Not rebinding it with its saved minor or alias layout." >&2
+      nodes_ok=0
+    fi
+  done
   # The previous core driver is still registered. Reload removed companion
   # modules in dependency order before restoring the prepared devices.
   for ((i=${#module_unload_attempts[@]}-1; i>=0; i--)); do
@@ -617,6 +671,9 @@ restore_prepared_devices() {
     fi
   done
   for dev in "${devices_to_restore[@]}"; do
+    if [ -n "${layout_changed[$dev]:-}" ]; then
+      continue
+    fi
     minor=${saved_minors[$dev]:-}
     if [ -z "$minor" ]; then
       echo "Could not restore ${dev##*/}: its original GPU minor is unknown." >&2
@@ -663,6 +720,7 @@ restore_prepared_devices() {
   done
   # Report changes to a PF's VF count without altering surviving VFs.
   for dev in "${!saved_vf_counts[@]}"; do
+    [ -z "${layout_changed[$dev]:-}" ] || continue
     expected_vfs=${saved_vf_counts[$dev]}
     if ! actual_vfs=$(cat "$dev/sriov_numvfs" 2>/dev/null) || [ "$actual_vfs" != "$expected_vfs" ]; then
       echo "Incomplete rollback for ${dev##*/}: expected $expected_vfs enabled VFs. Verify its binding and VF configuration." >&2
@@ -674,13 +732,14 @@ restore_prepared_devices() {
   if [ "$restore_drm" = "1" ]; then
     for dev in "${bound[@]}"; do
       [ -e "$dev" ] || continue
+      [ -z "${layout_changed[$dev]:-}" ] || continue
       minor=$(registered_minor "$dev" 2>/dev/null) || continue
       if [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
         have_registered_gpu=1
         break
       fi
     done
-    if [ "$unverified_binding" = 1 ] ||
+    if [ "$unverified_binding" = 1 ] || [ "$layout_conflict" = 1 ] ||
        { [ "${#saved_minors[@]}" -gt 0 ] && [ "$have_registered_gpu" = "0" ]; }; then
       echo "Leaving nvidia_rs_drm unloaded until a GPU binding is restored." >&2
       nodes_ok=0
@@ -701,6 +760,12 @@ restore_prepared_devices() {
   done
   for alias in "${alias_unmount_attempts[@]}"; do
     bdf=${alias_bdfs[$alias]:-}
+    alias_dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+    if [ -n "$bdf" ] && [ -n "${layout_changed[$alias_dev]:-}" ]; then
+      echo "Leaving /dev/$alias unmounted: the PCI binding at $bdf changed since the rollback snapshot." >&2
+      nodes_ok=0
+      continue
+    fi
     if [ -n "$bdf" ] && [ "$(registered_minor "$bdf" 2>/dev/null)" != "${alias#nvidia}" ]; then
       echo "Could not restore /dev/$alias: $bdf no longer has its original GPU minor." >&2
       nodes_ok=0
@@ -723,12 +788,17 @@ restore_prepared_devices() {
   fi
   for name in "${!native_bdfs[@]}"; do
     bdf=${native_bdfs[$name]}
+    if [ -n "${layout_changed[/sys/bus/pci/drivers/nvidia_rs/$bdf]:-}" ]; then
+      nodes_ok=0
+      continue
+    fi
     if ! is_native_gpu_node "$name" || [ "$(registered_minor "$bdf" 2>/dev/null)" != "${name#nvidia}" ]; then
       echo "Could not verify /dev/$name: $bdf no longer has its original GPU minor or device node." >&2
       nodes_ok=0
     fi
   done
   for dev in "${!saved_drm_cards[@]}"; do
+    [ -z "${layout_changed[$dev]:-}" ] || continue
     if ! has_drm_card "$dev"; then
       echo "Could not restore the DRM device for ${dev##*/}. Check the driver's registration log." >&2
       nodes_ok=0
@@ -762,6 +832,11 @@ for dev in "${bound[@]}"; do
     exit 1
   fi
   saved_bindings[$dev]=$binding
+  if ! pci_identity=$(pci_device_identity "${dev##*/}"); then
+    echo "ABORT: could not identify the PCI device for ${dev##*/}." >&2
+    exit 1
+  fi
+  saved_pci_identities[${dev##*/}]=$pci_identity
   if ! minor=$(registered_minor "$dev" 2>/dev/null) || ! [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "ABORT: could not save the original GPU minor for ${dev##*/}." >&2
     exit 1
@@ -807,7 +882,7 @@ done
 # that same binding.
 for dev in "${bound[@]}"; do
   [ -n "${saved_bindings[$dev]:-}" ] || continue
-  if ! binding_matches_snapshot "$dev"; then
+  if ! binding_matches_snapshot "$dev" || ! pci_device_matches_snapshot "${dev##*/}"; then
     echo "ABORT: PCI binding changed while saving the rollback snapshot for ${dev##*/}. Retry installation." >&2
     exit 1
   fi
@@ -898,7 +973,7 @@ trap 'set +e; ( set -e; restore_prepared_devices; clear_rollback_images ); relea
 # minor and alias layout recorded for these bindings.
 for dev in "${bound[@]}"; do
   [ -n "${saved_bindings[$dev]:-}" ] || continue
-  if ! binding_matches_snapshot "$dev"; then
+  if ! binding_matches_snapshot "$dev" || ! pci_device_matches_snapshot "${dev##*/}"; then
     echo "ABORT: PCI binding changed since the rollback snapshot for ${dev##*/}. Retry installation." >&2
     exit 1
   fi
@@ -917,7 +992,7 @@ for dev in "${bound[@]}"; do
   # was read from; never prepare a different binding after concurrent PCI
   # management.
   [ -n "${saved_bindings[$dev]:-}" ] || continue
-  if ! binding_matches_snapshot "$dev"; then
+  if ! binding_layout_matches_snapshot "$dev"; then
     echo "PCI binding changed since the rollback snapshot for ${dev##*/}. Retry installation." >&2
     exit 1
   fi
@@ -931,7 +1006,10 @@ for dev in "${bound[@]}"; do
   # after a failed probe, so later prepared GPUs must already be detached.
   bdf=${dev##*/}
   driver=${dev%/*}
-  if ! binding_matches_snapshot "$dev"; then
+  # The PCI core only receives the address: revalidate the snapshotted
+  # binding, device and minor immediately before the unbind so a replacement
+  # cannot be detached in its place.
+  if ! binding_layout_matches_snapshot "$dev"; then
     echo "PCI binding changed after removal preparation for $bdf. Retry installation." >&2
     exit 1
   fi
@@ -939,18 +1017,36 @@ for dev in "${bound[@]}"; do
     echo "Could not unbind prepared device $bdf. Rolling back removal preparation." >&2
     exit 1
   fi
+  if ! pci_device_matches_snapshot "$bdf"; then
+    echo "ABORT: PCI device at $bdf changed while unbinding it. Retry installation." >&2
+    exit 1
+  fi
 done
 for dev in "${bound[@]}"; do
   [ -e "$dev" ] || continue
+  [ ! -e "$dev/prepare_remove" ] || continue
+  bdf=${dev##*/}
   # Rollback restores the saved minor and alias layout; never detach a
-  # binding that replaced the snapshotted one.
-  if ! binding_matches_snapshot "$dev"; then
-    echo "ABORT: PCI binding changed since the rollback snapshot for ${dev##*/}. Retry installation." >&2
+  # binding that replaced the snapshotted one. The PCI core only receives
+  # the address, so revalidate the snapshotted binding, device and minor
+  # immediately before this detach.
+  if ! binding_layout_matches_snapshot "$dev"; then
+    echo "ABORT: PCI binding changed since the rollback snapshot for $bdf. Retry installation." >&2
     exit 1
   fi
-  [ ! -e "$dev/prepare_remove" ] || continue
+  if ! printf '%s\n' "$bdf" | sudo tee "${dev%/*}/unbind" >/dev/null 2>&1; then
+    echo "Could not detach $bdf. Retry installation." >&2
+    exit 1
+  fi
+  if [ -e "$dev" ]; then
+    echo "Could not detach $bdf: the device is still bound. Retry installation." >&2
+    exit 1
+  fi
+  if ! pci_device_matches_snapshot "$bdf"; then
+    echo "ABORT: PCI device at $bdf changed while detaching it. Retry installation." >&2
+    exit 1
+  fi
   legacy_unbind_attempts+=("$dev")
-  printf '%s\n' "${dev##*/}" | sudo tee "${dev%/*}/unbind" >/dev/null 2>&1 || true
 done
 for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
   [ -e "$dev" ] || continue

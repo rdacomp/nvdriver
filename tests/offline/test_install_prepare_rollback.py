@@ -21,6 +21,15 @@ replace_gpu_binding() {
   rm -rf "$driver/$bdf"
   mkdir -p "$driver/$bdf"
 }
+# A different PCI device instance at the same address: the attributes
+# install.sh snapshots no longer match.
+replace_pci_device() {
+  local device=/sys/bus/pci/devices/$1
+  printf '0x10de\n' > "$device/vendor"
+  printf '0x1b80\n' > "$device/device"
+  printf '0x10de\n' > "$device/subsystem_vendor"
+  printf '0x1041\n' > "$device/subsystem_device"
+}
 rebind_gpu() {
   local driver=/sys/bus/pci/drivers/nvidia_rs bdf=0000:01:00.0
   replace_gpu_binding "$bdf"
@@ -61,6 +70,22 @@ timeout() {
     *"/tools/nvdriver_gpu_minor.py "*)
       if [ "${REBIND_DURING_SNAPSHOT:-}" = 1 ]; then rebind_gpu; fi
       local bdf=${*: -1}
+      # Revalidate the binding just before an address-based unbind: replace
+      # it during that read, after the loop's earlier identity check.
+      if [ "${REPLACE_PREPARED_ON_UNBIND_CHECK:-}" = "$bdf" ] &&
+         [ ! -e /work/prepared-replaced ] &&
+         grep -q "^prepare:$bdf$" /work/events; then
+        replace_gpu_binding "$bdf"
+        printf '2\n' > "/work/minors/$bdf"
+        touch /work/prepared-replaced
+      fi
+      if [ "${REPLACE_LEGACY_ON_DETACH_CHECK:-}" = "$bdf" ] &&
+         [ ! -e /work/detach-replaced ] &&
+         grep -q '^unbind:' /work/events; then
+        replace_gpu_binding "$bdf"
+        printf '2\n' > "/work/minors/$bdf"
+        touch /work/detach-replaced
+      fi
       if [ -f "/work/minors/$bdf" ]; then cat "/work/minors/$bdf"; else echo 0; fi ;;
     *) printf 'unexpected:timeout %s\n' "$*" >> /work/events; return 98 ;;
   esac
@@ -125,6 +150,21 @@ sudo() {
               return 1
             fi
           fi
+          # Replace the binding after the installer's final identity check:
+          # the address-based unbind then removes the successor, and the PCI
+          # device identity at the address no longer matches the snapshot.
+          if [ "${REPLACE_PREPARED_ON_UNBIND:-}" = "$data" ] &&
+             [ ! -e /work/unbind-replaced ]; then
+            replace_gpu_binding "$data"
+            replace_pci_device "$data"
+            touch /work/unbind-replaced
+          fi
+          if [ "${REPLACE_LEGACY_ON_UNBIND:-}" = "$data" ] &&
+             [ ! -e /work/legacy-unbind-replaced ]; then
+            replace_gpu_binding "$data"
+            replace_pci_device "$data"
+            touch /work/legacy-unbind-replaced
+          fi
           if [ "${STICKY_BIND:-}" != 1 ]; then
             rm -rf "/sys/bus/pci/drivers/nvidia_rs/$data"
           fi
@@ -158,7 +198,9 @@ class InstallPrepareRollback(unittest.TestCase):
                  reboot_bdf='', sticky_bind='0', persistenced_active='0',
                  aliases='0', rebind_during_snapshot='0',
                  rebind_after_snapshot='0', rebind_on_alias_unmount='0',
-                 replace_legacy_on_prepare=''):
+                 replace_legacy_on_prepare='', replace_prepared_on_unbind_check='',
+                 replace_legacy_on_detach_check='', replace_prepared_on_unbind='',
+                 replace_legacy_on_unbind=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -169,6 +211,12 @@ class InstallPrepareRollback(unittest.TestCase):
                 (driver / bdf).mkdir(parents=True)
                 if bdf not in legacy:
                     (driver / bdf / 'prepare_remove').touch()
+                pci_device = work / 'sys/bus/pci/devices' / bdf
+                pci_device.mkdir(parents=True)
+                (pci_device / 'vendor').write_text('0x10de\n')
+                (pci_device / 'device').write_text('0x1b06\n')
+                (pci_device / 'subsystem_vendor').write_text('0x10de\n')
+                (pci_device / 'subsystem_device').write_text('0x1040\n')
             (work / 'modules').write_text('nvidia_rs 4096 1\n')
             (work / 'events').touch()
             (work / 'hooks.sh').write_text(HOOKS)
@@ -193,6 +241,12 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'REBIND_AFTER_SNAPSHOT', rebind_after_snapshot,
                        '--setenv', 'REBIND_ON_ALIAS_UNMOUNT', rebind_on_alias_unmount,
                        '--setenv', 'REPLACE_LEGACY_ON_PREPARE', replace_legacy_on_prepare,
+                       '--setenv', 'REPLACE_PREPARED_ON_UNBIND_CHECK',
+                       replace_prepared_on_unbind_check,
+                       '--setenv', 'REPLACE_LEGACY_ON_DETACH_CHECK',
+                       replace_legacy_on_detach_check,
+                       '--setenv', 'REPLACE_PREPARED_ON_UNBIND', replace_prepared_on_unbind,
+                       '--setenv', 'REPLACE_LEGACY_ON_UNBIND', replace_legacy_on_unbind,
                        '--setenv', 'BUILD_BRIDGES', '0',
                        '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                        '--setenv', 'EXTRACT_FIRMWARE', '0',
@@ -235,7 +289,18 @@ class InstallPrepareRollback(unittest.TestCase):
             proc.stderr,
         )
         self.assertIn('umount:/dev/nvidia0', events)
-        self.assertTrue(any(e.startswith('alias-bind:') for e in events))
+        # Rollback does not restore an alias over the replacement binding.
+        self.assertIn(
+            'PCI binding at 0000:01:00.0 changed since the rollback snapshot. '
+            'Not restoring its saved minor or alias layout.',
+            proc.stderr,
+        )
+        self.assertIn(
+            'Leaving /dev/nvidia0 unmounted: the PCI binding at 0000:01:00.0 '
+            'changed since the rollback snapshot.',
+            proc.stderr,
+        )
+        self.assertFalse(any(e.startswith('alias-bind:') for e in events))
         self.assertFalse([e for e in events if e.startswith(('prepare:', 'unbind:', 'bind:'))])
 
     def test_legacy_binding_change_before_detach_aborts_and_keeps_replacement(self):
@@ -255,6 +320,117 @@ class InstallPrepareRollback(unittest.TestCase):
         self.assertIn('unbind:0000:02:00.0', events)
         self.assertNotIn('unbind:0000:01:00.0', events)
         self.assertNotIn('bind:0000:01:00.0', events)
+
+    def test_prepared_binding_change_before_unbind_aborts_and_keeps_replacement(self):
+        proc, events = self.exercise(
+            devices=('0000:02:00.0',),
+            persistenced_active='1',
+            replace_prepared_on_unbind_check='0000:02:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'PCI binding changed after removal preparation for 0000:02:00.0. Retry installation.',
+            proc.stderr,
+        )
+        self.assertIn('prepare:0000:02:00.0', events)
+        self.assertNotIn('unbind:0000:02:00.0', events)
+        self.assertIn(
+            'PCI binding at 0000:02:00.0 changed since the rollback snapshot. '
+            'Not restoring its saved minor or alias layout.',
+            proc.stderr,
+        )
+        self.assertNotIn('bind:0000:02:00.0', events)
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_prepared_device_change_during_unbind_does_not_restore_stale_layout(self):
+        proc, events = self.exercise(
+            devices=('0000:02:00.0',),
+            persistenced_active='1',
+            replace_prepared_on_unbind='0000:02:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: PCI device at 0000:02:00.0 changed while unbinding it. '
+            'Retry installation.',
+            proc.stderr,
+        )
+        self.assertIn('unbind:0000:02:00.0', events)
+        self.assertIn(
+            'PCI device at 0000:02:00.0 changed since the rollback snapshot. '
+            'Not rebinding it with its saved minor or alias layout.',
+            proc.stderr,
+        )
+        self.assertNotIn('bind:0000:02:00.0', events)
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_legacy_binding_change_before_detach_check_aborts_and_keeps_replacement(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0', '0000:02:00.0'),
+            legacy=('0000:01:00.0',),
+            minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+            persistenced_active='1',
+            replace_legacy_on_detach_check='0000:01:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: PCI binding changed since the rollback snapshot for '
+            '0000:01:00.0. Retry installation.',
+            proc.stderr,
+        )
+        self.assertIn('unbind:0000:02:00.0', events)
+        self.assertNotIn('unbind:0000:01:00.0', events)
+        self.assertNotIn('bind:0000:01:00.0', events)
+        self.assertIn(
+            'PCI binding at 0000:01:00.0 changed since the rollback snapshot. '
+            'Not restoring its saved minor or alias layout.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_legacy_device_change_during_unbind_does_not_restore_stale_layout(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0', '0000:02:00.0'),
+            legacy=('0000:01:00.0',),
+            minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+            persistenced_active='1',
+            replace_legacy_on_unbind='0000:01:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: PCI device at 0000:01:00.0 changed while detaching it. '
+            'Retry installation.',
+            proc.stderr,
+        )
+        self.assertIn('unbind:0000:01:00.0', events)
+        self.assertIn(
+            'PCI device at 0000:01:00.0 changed since the rollback snapshot. '
+            'Not rebinding it with its saved minor or alias layout.',
+            proc.stderr,
+        )
+        self.assertNotIn('bind:0000:01:00.0', events)
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_does_not_restore_layout_over_a_replaced_binding(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0', '0000:02:00.0'),
+            legacy=('0000:01:00.0',),
+            minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+            persistenced_active='1',
+            replace_legacy_on_prepare='0000:02:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: PCI binding changed since the rollback snapshot for '
+            '0000:01:00.0. Retry installation.',
+            proc.stderr,
+        )
+        self.assertIn(
+            'PCI binding at 0000:01:00.0 changed since the rollback snapshot. '
+            'Not restoring its saved minor or alias layout.',
+            proc.stderr,
+        )
+        self.assertNotIn('bind:0000:01:00.0', events)
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
 
     def test_prepare_failure_says_reboot_when_the_driver_reported_it(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0')
