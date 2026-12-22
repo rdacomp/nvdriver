@@ -5121,10 +5121,12 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 let mut all_unmapped = true;
                 let mut record_incomplete = false;
                 for tree in trees.iter_mut() {
-                    if tree.active
-                        && ranges.as_slice()[idx].matches_tree(tree)
-                        && !tree.unmap_range_in(base, total_len, split_tlb)
-                    {
+                    if tree.active && ranges.as_slice()[idx].matches_tree(tree) {
+                        let failed = tree.hold == TreeHold::Kept
+                            || !tree.unmap_range_in(base, total_len, split_tlb);
+                        if !failed {
+                            continue;
+                        }
                         all_unmapped = false;
                         let tree_id = tree.tree_id;
                         if pending
@@ -5157,17 +5159,16 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 }
             }
         }
-        // Try each recorded per-tree unmap once; drop records that succeeded.
+        // Try each recorded per-tree unmap once; drop records that succeeded or whose
+        // tree is gone. A Kept tree still keeps every mapping for the GPU to walk, so
+        // its record stays pending until the tree retires.
         {
-            let ranges_ro = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+            let ranges_ro = &*ranges;
             let pending = unsafe { &mut *ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS) };
             pending.retain_unordered(|rec| {
                 let Some(range) = ranges_ro.as_slice().get(rec.slot) else {
                     return false;
                 };
-                // A closed owner does not discard the removal obligation: the tree is
-                // kept precisely because the GPU may still walk it, so retry until the
-                // exact tree unmaps the range or retires (leaving no active match).
                 if !range.pending_free || !range.unmap_pending {
                     return false;
                 }
@@ -5177,7 +5178,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 let mut failed = false;
                 for tree in trees.iter_mut() {
                     if tree.active && tree.tree_id == tree_id {
-                        failed = !tree.unmap_range_in(base, total_len, split_tlb);
+                        failed = tree.hold == TreeHold::Kept
+                            || !tree.unmap_range_in(base, total_len, split_tlb);
                         break;
                     }
                 }
@@ -8102,6 +8104,7 @@ mod tests {
         kept.owner = KEPT_OWNER;
         kept.closed_owner = 7;
         kept.tree_id = 207;
+        kept.hold = TreeHold::Kept;
         assert_eq!(trees.push(kept), Some(0));
         let cpu_pages = unsafe {
             nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>() * 512)
@@ -8129,9 +8132,9 @@ mod tests {
                 .unwrap();
         }
         TLB_FLUSH_OK.with(|ok| ok.set(true));
-        // The flush confirms but the page-table write fails: the retry must keep the
-        // record and the pending flags, not free the backing the kept tree still maps.
-        fake_vid_mem::with(|fake| fake.fail_writes = true);
+        // A Kept tree keeps its mappings while the GPU may still walk it, so the drain
+        // must not unmap it: the record and both pending flags stay until it retires.
+        fake_vid_mem::with(|fake| fake.fail_writes = false);
         unsafe { nv_rs_uvm_drain_deferred_frees() };
         assert!(ranges.as_slice()[slot].pending_free);
         assert!(ranges.as_slice()[slot].unmap_pending);
@@ -8140,8 +8143,8 @@ mod tests {
                 .iter()
                 .any(|rec| rec.slot == slot && rec.tree_id == 207)
         });
-        // With writes working again, the next drain completes the unmap and frees.
-        fake_vid_mem::with(|fake| fake.fail_writes = false);
+        // Once the kept tree retires, the next drain drops the record and frees backing.
+        unsafe { with_rmapi_lock(|| trees.as_mut_slice()[0].destroy(&mut pools)) };
         unsafe { nv_rs_uvm_drain_deferred_frees() };
         assert!(!ranges.as_slice()[slot].pending_free);
         assert!(unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).is_empty() });
