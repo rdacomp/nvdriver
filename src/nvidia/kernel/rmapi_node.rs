@@ -5755,7 +5755,7 @@ unsafe fn rc_recover_fault_inner(
                         if irq_quiesced {
                             eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                         } else {
-                            eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
+                            eng.arm_pgraph_irq_capturing(&mut follow_up_faults);
                         }
                     }
                     (res, diag)
