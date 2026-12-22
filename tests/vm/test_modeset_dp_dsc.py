@@ -3246,8 +3246,14 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 }}
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
-/* The GPU stays present in this fixture. */
-static int kms_commit_lock(struct nv_rs_kms_device *d) {{ mutex_lock(&d->commit_lock); return 0; }}
+/* Nonzero: the GPU is gone, so kms_commit_lock refuses without taking the lock. */
+static int mock_commit_lock_rc;
+static int kms_commit_lock(struct nv_rs_kms_device *d) {{
+    if (mock_commit_lock_rc)
+        return mock_commit_lock_rc;
+    mutex_lock(&d->commit_lock);
+    return 0;
+}}
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ (void)dev; return 0U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
@@ -3261,14 +3267,17 @@ static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
  * SET_MANUAL_DISPLAYPORT. This fixture keeps the parameter off and stubs both
  * helpers so the disconnect-generation assertions do not depend on AUX. */
 static bool dp_manual_at_init;
+static u32 manual_calls, refresh_calls;
 static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)
 {{
     (void)dev;
+    manual_calls++;
     return true;
 }}
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 					 bool connected, u32 gen)
 {{
+    refresh_calls++;
     (void)dev;
     (void)dpy_id;
     (void)connected;
@@ -3380,6 +3389,19 @@ int main(void) {{
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_ready_mask == 0U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U && dev.dsc_disconnected_mask == 0x2000U);
+
+    /* 3b. dp_manual_at_init with the GPU gone since rm_disp_ready was read: no RM call at all. */
+    dp_manual_at_init = true;
+    mock_commit_lock_rc = -19;
+    manual_calls = refresh_calls = 0U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0);
+    assert(manual_calls == 0U && refresh_calls == 0U);
+    mock_commit_lock_rc = 0;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0);
+    assert(manual_calls == 1U && refresh_calls == 1U);
+    assert(pthread_mutex_trylock(&dev.commit_lock) == 0);
+    pthread_mutex_unlock(&dev.commit_lock);
+    dp_manual_at_init = false;
 
     /* 4. Minor C3Z5C + C4INL (reversed completion attempt with deterministic contention proof):
      * Thread A holds conn_probe_lock and pauses inside GET_CONNECT_STATE (disconnected=0x0000);
@@ -4738,8 +4760,12 @@ int main(void) {{
         import re
         source = MODESET_SOURCE.read_text()
         heads = [(m.start(), m.group(1)) for m in re.finditer(r"^static [^;{\n]*?\b(\w+)\(", source, re.M)]
+        # Any primitive taking &<any device name>->commit_lock (mutex_lock*, mutex_trylock, guard(mutex),
+        # scoped_guard(mutex, ...)) counts as a lock; only these never take it.
+        not_locks = {"mutex_unlock", "mutex_init", "mutex_destroy", "mutex_is_locked", "lockdep_assert_held"}
+        uses = re.finditer(r"(\w+)\s*(?:\(\s*mutex\s*\))?\s*\(\s*(?:mutex\s*,\s*)?&\s*\w+\s*->\s*commit_lock\b", source)
         owners = {max(h for h in heads if h[0] < m.start())[1]
-                  for m in re.finditer(r"mutex_lock\(&dev->commit_lock\)", source)}
+                  for m in uses if m.group(1) not in not_locks}
         self.assertEqual(owners, {"kms_commit_lock", "kms_mark_gpu_gone"})
     def test_rebind_preserves_old_head_cleanup_until_handoff(self):
         source = MODESET_SOURCE.read_text()
