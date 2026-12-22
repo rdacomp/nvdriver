@@ -124,7 +124,10 @@ sudo() {
     bash)
       # The alias snapshot: no /dev/nvidia aliases are bound unless ALIASES=1.
       if [ "$#" = 3 ] && [ "$2 $3" = "tools/bind_dev_nodes.sh --list-bound" ]; then
-        if [ "${ALIASES:-}" = 1 ]; then printf 'nvidia0\n'; fi
+        case "${ALIASES:-}" in
+          1) printf 'nvidia0\n' ;;
+          2) printf 'nvidia0\nnvidia1\n' ;;
+        esac
         return 0
       fi
       case "$2 $3" in
@@ -179,6 +182,10 @@ sudo() {
           if [ "${STICKY_BIND:-}" != 1 ]; then
             rm -rf "/sys/bus/pci/drivers/nvidia_rs/$data"
           fi
+          # The kernel can complete the unbind before the write reports failure.
+          if [ "${FAIL_UNBIND_AFTER_EFFECT:-}" = "$data" ]; then
+            return 1
+          fi
           ;;
         */bind)
           printf 'bind:%s\n' "$data" >> /work/events
@@ -229,7 +236,8 @@ class InstallPrepareRollback(unittest.TestCase):
                  replace_legacy_on_detach_check='', replace_prepared_on_unbind='',
                  replace_legacy_on_unbind='', replace_on_first_bind='',
                  replace_after_bind='', replace_on_post_bind_minor='',
-                 fail_alias_bind='0', record_bind_binding='0'):
+                 fail_alias_bind='0', record_bind_binding='0',
+                 fail_unbind_after_effect=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -282,6 +290,8 @@ class InstallPrepareRollback(unittest.TestCase):
                        replace_on_post_bind_minor,
                        '--setenv', 'FAIL_ALIAS_BIND', fail_alias_bind,
                        '--setenv', 'RECORD_BIND_BINDING', record_bind_binding,
+                       '--setenv', 'FAIL_UNBIND_AFTER_EFFECT',
+                       fail_unbind_after_effect,
                        '--setenv', 'BUILD_BRIDGES', '0',
                        '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                        '--setenv', 'EXTRACT_FIRMWARE', '0',
@@ -523,6 +533,21 @@ class InstallPrepareRollback(unittest.TestCase):
         )
         self.assertFalse(any(e.startswith('alias-bind:') for e in events))
 
+    def test_legacy_unbind_failure_after_effect_rebinds_the_original_device(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0', '0000:02:00.0'),
+            legacy=('0000:01:00.0',),
+            minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('Could not detach 0000:01:00.0. Retry installation.', proc.stderr)
+        self.assertIn('unbind:0000:01:00.0', events)
+        self.assertIn('bind:0000:02:00.0', events)
+        self.assertIn('bind:0000:01:00.0', events)
+        self.assertIn('Rebound device 0000:01:00.0.', proc.stderr)
+
     def test_rollback_pins_each_restored_gpu_alias_to_its_snapshotted_instance(self):
         proc, events = self.exercise(
             fail_prepare='1', persistenced_active='1', aliases='1',
@@ -535,6 +560,24 @@ class InstallPrepareRollback(unittest.TestCase):
             binds[0],
             r'--pin nvidia0=0000:01:00\.0,[0-9]+:[0-9]+,'
             r'0x10de:0x1b06:0x10de:0x1040,0$',
+        )
+
+    def test_rollback_restores_two_saved_gpu_aliases_with_one_pin_flag_each(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0', '0000:02:00.0'),
+            minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+            fail_prepare='1', persistenced_active='1', aliases='2',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        binds = [e for e in events if e.startswith('alias-bind:')]
+        self.assertEqual(len(binds), 1, events)
+        self.assertIn('--only nvidia0 nvidia1', binds[0])
+        self.assertRegex(
+            binds[0],
+            r'--pin nvidia0=0000:02:00\.0,[0-9]+:[0-9]+,'
+            r'0x10de:0x1b06:0x10de:0x1040,0 '
+            r'--pin nvidia1=0000:01:00\.0,[0-9]+:[0-9]+,'
+            r'0x10de:0x1b06:0x10de:0x1040,1$',
         )
 
     def test_rollback_alias_pin_uses_the_verified_rebound_binding(self):

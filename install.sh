@@ -630,7 +630,7 @@ restore_prepared_devices() {
   local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
   local layout_conflict=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
-  local alias_pins=() alias_bind_args=()
+  local alias_pins=() alias_bind_args=() pin
   local expected_binding current_binding
   local -A restore_by_minor=() draining_prepared=() layout_changed=() verified_bindings=()
   if ! loaded=$(lsmod); then
@@ -836,9 +836,9 @@ restore_prepared_devices() {
   done
   if [ "${#aliases_to_restore[@]}" -ne 0 ]; then
     alias_bind_args=(--bind --only "${aliases_to_restore[@]}")
-    if [ "${#alias_pins[@]}" -ne 0 ]; then
-      alias_bind_args+=(--pin "${alias_pins[@]}")
-    fi
+    for pin in "${alias_pins[@]}"; do
+      alias_bind_args+=(--pin "$pin")
+    done
     if [ "$unverified_binding" = 1 ]; then
       echo "Leaving device aliases unmounted until the PCI binding is verified." >&2
     elif ! sudo bash tools/bind_dev_nodes.sh "${alias_bind_args[@]}"; then
@@ -1098,6 +1098,11 @@ for dev in "${bound[@]}"; do
     echo "ABORT: PCI binding changed since the rollback snapshot for $bdf. Retry installation." >&2
     exit 1
   fi
+  # Record the detach intent before the address-based unbind: the kernel can
+  # complete the detach before the write reports success, so a failed or
+  # interrupted command must still queue the snapshotted device for a rollback
+  # rebind (which verifies the PCI identity before binding).
+  legacy_unbind_attempts+=("$dev")
   if ! printf '%s\n' "$bdf" | sudo tee "${dev%/*}/unbind" >/dev/null 2>&1; then
     echo "Could not detach $bdf. Retry installation." >&2
     exit 1
@@ -1110,7 +1115,6 @@ for dev in "${bound[@]}"; do
     echo "ABORT: PCI device at $bdf changed while detaching it. Retry installation." >&2
     exit 1
   fi
-  legacy_unbind_attempts+=("$dev")
 done
 for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
   [ -e "$dev" ] || continue
