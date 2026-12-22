@@ -4,6 +4,7 @@ Only shell ordering is tested. The fake sysfs operations do not show that a
 GPU can be unbound or that a runtime worker restarts.
 """
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -129,7 +130,9 @@ sudo() {
       case "$2 $3" in
         "tools/bind_dev_nodes.sh --list-bound"|"tools/bind_dev_nodes.sh --check-bind") return 0 ;;
         "tools/bind_dev_nodes.sh --bind")
-          printf 'alias-bind:%s\n' "$*" >> /work/events; return 0 ;;
+          printf 'alias-bind:%s\n' "$*" >> /work/events
+          [ "${FAIL_ALIAS_BIND:-}" != 1 ] || return 1
+          return 0 ;;
       esac
       printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
     tee)
@@ -187,6 +190,10 @@ sudo() {
             return 1
           fi
           mkdir -p "/sys/bus/pci/drivers/nvidia_rs/$data"
+          if [ "${RECORD_BIND_BINDING:-}" = 1 ]; then
+            printf 'bound-binding:%s:%s\n' "$data" \
+              "$(stat -c '%d:%i' "/sys/bus/pci/drivers/nvidia_rs/$data")" >> /work/events
+          fi
           # Replace the device right after a successful address-based bind.
           if [ "${REPLACE_AFTER_BIND:-}" = "$data" ] && [ ! -e /work/bind-replaced ]; then
             replace_pci_device "$data"
@@ -221,7 +228,8 @@ class InstallPrepareRollback(unittest.TestCase):
                  replace_legacy_on_prepare='', replace_prepared_on_unbind_check='',
                  replace_legacy_on_detach_check='', replace_prepared_on_unbind='',
                  replace_legacy_on_unbind='', replace_on_first_bind='',
-                 replace_after_bind='', replace_on_post_bind_minor=''):
+                 replace_after_bind='', replace_on_post_bind_minor='',
+                 fail_alias_bind='0', record_bind_binding='0'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -272,6 +280,8 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'REPLACE_AFTER_BIND', replace_after_bind,
                        '--setenv', 'REPLACE_ON_POST_BIND_MINOR',
                        replace_on_post_bind_minor,
+                       '--setenv', 'FAIL_ALIAS_BIND', fail_alias_bind,
+                       '--setenv', 'RECORD_BIND_BINDING', record_bind_binding,
                        '--setenv', 'BUILD_BRIDGES', '0',
                        '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                        '--setenv', 'EXTRACT_FIRMWARE', '0',
@@ -512,6 +522,64 @@ class InstallPrepareRollback(unittest.TestCase):
             proc.stderr,
         )
         self.assertFalse(any(e.startswith('alias-bind:') for e in events))
+
+    def test_rollback_pins_each_restored_gpu_alias_to_its_snapshotted_instance(self):
+        proc, events = self.exercise(
+            fail_prepare='1', persistenced_active='1', aliases='1',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        binds = [e for e in events if e.startswith('alias-bind:')]
+        self.assertEqual(len(binds), 1, events)
+        self.assertIn('--only nvidia0', binds[0])
+        self.assertRegex(
+            binds[0],
+            r'--pin nvidia0=0000:01:00\.0,[0-9]+:[0-9]+,'
+            r'0x10de:0x1b06:0x10de:0x1040,0$',
+        )
+
+    def test_rollback_alias_pin_uses_the_verified_rebound_binding(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0', '0000:02:00.0'),
+            legacy=('0000:01:00.0',),
+            minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+            fail_unbind_once='0000:01:00.0',
+            persistenced_active='1',
+            aliases='1',
+            record_bind_binding='1',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        rebound = {}
+        for event in events:
+            match = re.fullmatch(
+                r'bound-binding:([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):([0-9]+:[0-9]+)',
+                event,
+            )
+            if match:
+                rebound[match.group(1)] = match.group(2)
+        self.assertIn('0000:02:00.0', rebound, events)
+        binds = [e for e in events if e.startswith('alias-bind:')]
+        self.assertEqual(len(binds), 1, events)
+        expected_pin = (
+            f"--pin nvidia0=0000:02:00.0,{rebound['0000:02:00.0']},"
+            '0x10de:0x1b06:0x10de:0x1040,0'
+        )
+        self.assertIn(expected_pin, binds[0])
+
+    def test_rollback_leaves_persistenced_stopped_when_pinned_alias_bind_fails(self):
+        proc, events = self.exercise(
+            fail_prepare='1', persistenced_active='1', aliases='1',
+            fail_alias_bind='1',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not restore the previous /dev/nvidia device aliases.',
+            proc.stderr,
+        )
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
 
     def test_prepare_failure_says_reboot_when_the_driver_reported_it(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0')

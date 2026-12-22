@@ -9,6 +9,7 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only [ALIAS...]"
+    echo "       $0 --bind --only ALIAS [ALIAS...] --pin ALIAS=BDF,BINDING,PCI,MINOR"
     echo "       $0 --list-bound [--only ALIAS...] | -h | --help"
     echo "       $0 --check-bind --only ALIAS [ALIAS...]"
     echo "Default: --bind. --only binds caps only when control or UVM is selected."
@@ -39,19 +40,62 @@ case "$MODE" in
 esac
 SELECTIVE=0
 declare -A SELECTED=()
-if [ "$#" -ne 0 ]; then
-    [ "$1" = --only ] || { usage >&2; exit 2; }
-    SELECTIVE=1
-    shift
-    if [ "$MODE" = --list-bound ] && [ "$#" -eq 0 ]; then
-        usage >&2
-        exit 2
-    fi
-    for alias in "$@"; do
-        alias_source "$alias" >/dev/null &&
-            [ -z "${SELECTED[$alias]:-}" ] || { usage >&2; exit 2; }
-        SELECTED["$alias"]=1
+declare -A PINNED=()
+declare -A PIN_BDF=()
+declare -A PIN_BINDING=()
+declare -A PIN_PCI=()
+declare -A PIN_MINOR=()
+add_pin() {
+    local spec=$1 alias rest bdf binding pci minor extra digits
+    case "$spec" in *=*) ;; *) return 1 ;; esac
+    alias=${spec%%=*}
+    rest=${spec#*=}
+    [[ "$alias" =~ ^nvidia(0|[1-9][0-9]*)$ ]] || return 1
+    IFS=, read -r bdf binding pci minor extra <<<"$rest"
+    [ -n "${bdf:-}" ] && [ -n "${binding:-}" ] && [ -n "${pci:-}" ] &&
+        [ -n "${minor:-}" ] && [ -z "${extra:-}" ] || return 1
+    [[ "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
+    [[ "$binding" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    [[ "$pci" =~ ^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$ ]] || return 1
+    [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+    digits=${alias#nvidia}
+    [ "$digits" = "$minor" ] || return 1
+    [ -z "${PINNED[$alias]:-}" ] || return 1
+    PINNED[$alias]=1
+    PIN_BDF[$alias]=$bdf
+    PIN_BINDING[$alias]=$binding
+    PIN_PCI[$alias]=$pci
+    PIN_MINOR[$alias]=$minor
+}
+while [ "$#" -ne 0 ]; do
+    case "$1" in
+        --only)
+            [ "$SELECTIVE" -eq 0 ] || { usage >&2; exit 2; }
+            SELECTIVE=1
+            shift
+            while [ "$#" -ne 0 ]; do
+                case "$1" in --*) break ;; esac
+                alias_source "$1" >/dev/null &&
+                    [ -z "${SELECTED[$1]:-}" ] || { usage >&2; exit 2; }
+                SELECTED["$1"]=1
+                shift
+            done ;;
+        --pin)
+            [ "$MODE" = --bind ] || { usage >&2; exit 2; }
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            add_pin "$2" || { usage >&2; exit 2; }
+            shift 2 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+if [ "$SELECTIVE" -eq 1 ]; then
+    for alias in "${!PINNED[@]}"; do
+        [ -n "${SELECTED[$alias]:-}" ] || { usage >&2; exit 2; }
     done
+fi
+if [ "$MODE" = --list-bound ] && [ "$SELECTIVE" -eq 1 ] && [ "${#SELECTED[@]}" -eq 0 ]; then
+    usage >&2
+    exit 2
 fi
 if [ "$MODE" = --check-bind ] && [ "${#SELECTED[@]}" -eq 0 ]; then
     usage >&2
@@ -75,6 +119,69 @@ stale_alias_mount() {
         $5 == dir { dev = $3 }
         $5 == dst { mnt = $3 " " $4; n++ }
         END { exit !(n == 1 && dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
+}
+
+# Refuses to publish a GPU alias whose pinned PCI binding, PCI device identity,
+# registered minor or character device no longer belongs to the snapshotted GPU
+# instance. install.sh rollback supplies a pin for every GPU alias it republishes.
+gpu_alias_pin_matches() {
+    local alias=$1
+    [ -n "${PINNED[$alias]:-}" ] || return 0
+    local bdf=${PIN_BDF[$alias]} minor=${PIN_MINOR[$alias]}
+    local link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir info node misc_dev
+    local binding pci vendor device subsystem_vendor subsystem_device minor_read
+    local major minor_num expected actual
+    if [ ! -e "$link" ]; then
+        echo "refusing $alias: no PCI binding at $bdf" >&2
+        return 1
+    fi
+    binding=$(stat -c '%d:%i' -- "$link" 2>/dev/null) || binding=
+    if [ "$binding" != "${PIN_BINDING[$alias]}" ]; then
+        echo "refusing $alias: PCI binding at $bdf changed since the rollback snapshot" >&2
+        return 1
+    fi
+    dir=/sys/bus/pci/devices/$bdf
+    if [ ! -r "$dir/vendor" ] || [ ! -r "$dir/device" ] ||
+       [ ! -r "$dir/subsystem_vendor" ] || [ ! -r "$dir/subsystem_device" ]; then
+        echo "refusing $alias: cannot read the PCI device at $bdf" >&2
+        return 1
+    fi
+    vendor=$(<"$dir/vendor")
+    device=$(<"$dir/device")
+    subsystem_vendor=$(<"$dir/subsystem_vendor")
+    subsystem_device=$(<"$dir/subsystem_device")
+    pci="$vendor:$device:$subsystem_vendor:$subsystem_device"
+    if [ "$pci" != "${PIN_PCI[$alias]}" ]; then
+        echo "refusing $alias: PCI device at $bdf changed since the rollback snapshot" >&2
+        return 1
+    fi
+    info=/proc/driver/nvidia/gpus/$bdf/information
+    minor_read=
+    if [ -r "$info" ]; then
+        minor_read=$(awk '/^Device Minor:[[:space:]]/ { print $3 }' "$info" 2>/dev/null || true)
+    fi
+    if [ "$minor_read" != "$minor" ]; then
+        echo "refusing $alias: PCI device at $bdf no longer owns GPU minor $minor" >&2
+        return 1
+    fi
+    node=/dev/nvidia-rs-rmapi-gpu$minor
+    misc_dev=/sys/class/misc/nvidia-rs-rmapi-gpu$minor/dev
+    if [ ! -c "$node" ] || [ ! -r "$misc_dev" ]; then
+        echo "refusing $alias: cannot verify /dev/nvidia-rs-rmapi-gpu$minor" >&2
+        return 1
+    fi
+    IFS=: read -r major minor_num < "$misc_dev" || major= minor_num=
+    if ! [[ "${major:-}" =~ ^[0-9]+$ && "${minor_num:-}" =~ ^[0-9]+$ ]]; then
+        echo "refusing $alias: cannot parse $misc_dev" >&2
+        return 1
+    fi
+    expected=$(printf '%x:%x' "$((10#$major))" "$((10#$minor_num))")
+    actual=$(stat -Lc '%t:%T' -- "$node" 2>/dev/null) || actual=
+    if [ "$actual" != "$expected" ]; then
+        echo "refusing $alias: /dev/nvidia-rs-rmapi-gpu$minor does not match its device node" >&2
+        return 1
+    fi
+    return 0
 }
 
 bind_one() {
@@ -327,6 +434,10 @@ case "$MODE" in
                 fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
+                if ! gpu_alias_pin_matches "nvidia${idx}"; then
+                    record_alias_failure
+                    continue
+                fi
                 ensure_major195_node "/dev/nvidia${idx}" "$idx" || record_alias_failure
             done
         else
@@ -337,6 +448,10 @@ case "$MODE" in
                 fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
+                if ! gpu_alias_pin_matches "nvidia${idx}"; then
+                    record_alias_failure
+                    continue
+                fi
                 bind_one "$src" "/dev/nvidia${idx}" || record_alias_failure
             done
         fi
