@@ -32,6 +32,8 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 const PROM_BASE: u64 = 0x30_0000;
 pub(crate) const PROM_BYTES: u32 = 0x10_0000;
+/// Power Policy entry type for the Total GPU (TGP) envelope.
+const POWER_POLICY_TYPE_TOTAL_GPU: u8 = 0x21;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
 ///
@@ -547,7 +549,6 @@ const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_00
 pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
     const TOKEN_PERF: u8 = 0x50;
     const BIT_P_POWER_POLICY_PTR: u32 = 0x2c;
-    const POWER_POLICY_TYPE_TOTAL_GPU: u8 = 0x21;
 
     let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
@@ -5317,7 +5318,9 @@ impl PerfGroupTable {
 /// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
 /// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`) or 2.x (`_nv000255rm` 0x20 arm:
 /// header `+0x09` = `tgpPolicyIdx`, same entry fields; a class 0 or 7 entry builds no
-/// policy and a class above 9 rejects the table).
+/// policy and a class above 9 rejects the table). A single-entry table with an
+/// out-of-range selector falls back to entry 0 only when its type is `0x21` and
+/// channel is `0`.
 #[inline(never)]
 pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
     const PWR_POLICY_SLOT: u32 = 0x2c;
@@ -5350,10 +5353,12 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         return None;
     }
     let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + idx_off));
+    let single_entry_fallback = tgp_idx >= ent_cnt && ent_cnt == 1;
     let idx = if tgp_idx < ent_cnt {
         tgp_idx
-    } else if ent_cnt == 1 {
-        // Match the single-entry fallback used by the other Power Policy readers.
+    } else if single_entry_fallback {
+        // Match the single-entry fallback used by the other Power Policy readers,
+        // but only when the sole entry is the Total GPU policy.
         0
     } else {
         return None;
@@ -5371,6 +5376,12 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         if class == 0 || class == 7 || class > 9 {
             return None;
         }
+    }
+    if single_entry_fallback
+        && (prom_u8(&mut rd32, entry) != POWER_POLICY_TYPE_TOTAL_GPU
+            || prom_u8(&mut rd32, entry + 1) != 0)
+    {
+        return None;
     }
     let limits = PwrLimits {
         min_mw: prom_u32(&mut rd32, entry + 2),
@@ -6013,6 +6024,44 @@ mod tests {
         let mut short = prom;
         short[0x10e] = 0x2c;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short)), None);
+    }
+
+    #[test]
+    fn read_prom_vbios_pwr_limits_single_entry_fallback_requires_tgp_entry() {
+        fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+            buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+        prom[0x10c..0x112].copy_from_slice(&[0x50, 2, 0x9c, 0x00, 0x00, 0x02]);
+        put_u32(&mut prom, 0x200 + 0x2c, 0x300);
+        // Single policy entry with the selector left at 0xff.
+        prom[0x300..0x30b].copy_from_slice(&[
+            0x30, 0x27, 0x36, 1, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0xff,
+        ]);
+        let entry = 0x300 + 0x27;
+        prom[entry] = 0x21;
+        prom[entry + 1] = 0;
+        put_u32(&mut prom, entry + 2, 60_000);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom)),
+            Some(PwrLimits {
+                min_mw: 60_000,
+                default_mw: 75_000,
+                max_mw: 75_000,
+            })
+        );
+
+        // A single entry of another policy type (0x03) must not be accepted as TGP.
+        prom[entry] = 0x03;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
+
+        // The TGP type on another channel is also refused.
+        prom[entry] = 0x21;
+        prom[entry + 1] = 1;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
     }
 
     #[test]

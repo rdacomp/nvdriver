@@ -293,6 +293,11 @@ impl PcieBifState {
             let mut observed = self.read_link_status(io)?.speed;
             let mut budget = PEX_TRAIN_POLL_BUDGET;
             for _ in 0..11 {
+                // A final idle poll that consumes the last budget slot must not
+                // be followed by another trigger that gets no completion poll.
+                if budget == 0 {
+                    break;
+                }
                 io.write32(NV_XVE_PEX_LINK_CONTROL, trigger)?;
                 let mut expired = false;
                 loop {
@@ -1151,6 +1156,24 @@ mod tests {
             }
             self.inner.write32(offset, value)
         }
+    }
+
+    #[test]
+    fn pex_training_stops_when_the_last_poll_uses_the_remaining_budget() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
+        // 199 busy polls leave one read: it reports idle and exhausts the shared
+        // budget, so retries must stop instead of starting an unobserved trigger.
+        regs.trigger_busy_reads = PEX_TRAIN_POLL_BUDGET - 1;
+        regs.train_speed = false;
+        let mut delays = 0u32;
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| delays += 1),
+            Ok(PcieSpeed::Gen1)
+        );
+        assert_eq!(delays, PEX_TRAIN_POLL_BUDGET - 1);
+        assert_eq!(regs.trigger_writes, 1, "exhausted budget stops the retries");
+        assert_eq!(regs.link_control, 0x0064_0003);
     }
 
     #[test]
