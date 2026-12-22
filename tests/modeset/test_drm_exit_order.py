@@ -452,7 +452,8 @@ typedef uint8_t u8;
 #define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
 struct nv_rs_modeset_file { int unused; };
 struct nv_rs_kms_ioctl_params { uint64_t address; u32 size; };
-struct nv_rs_kms_device { bool gpu_removed, hw_channels_ready; char *disp_bar0; u32 h_client; };
+struct nv_rs_kms_device { bool gpu_removed, hw_channels_ready; char *disp_bar0; u32 h_client, dp_dpy_mask; };
+#define pr_warn(...) ((void)0)
 static struct nv_rs_kms_device dev;
 static int locked, closes, reads, rm_calls, nv_rs_kms_lock;
 static char bar0[16];
@@ -575,10 +576,14 @@ static void put_device(struct device *d) { (void)d; }
 static void kms_semsurf_waiter_put(struct nv_rs_kms_semsurf_waiter *w) { (void)w; }
 static int slots_freed;
 #define ida_free(i, n) ((void)(i), (void)(n), slots_freed++)
-static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c,
-                                    const struct nv_rs_kms_mode_timings *m, u32 f) {
-    (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; assert(locked == 1); validated++; return validate_rc;
+static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c,
+                                          const struct nv_rs_kms_mode_timings *m, u32 f, bool *out_10bpc) {
+    (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; assert(locked == 1); validated++;
+    if (validate_rc == 0 && out_10bpc)
+        *out_10bpc = false;
+    return validate_rc;
 }
+static bool ca_use_rgb8(struct nv_rs_kms_device *d, u32 dpy_id, u32 type) { (void)d; (void)dpy_id; (void)type; return false; }
 %s
 static struct nv_rs_kms_mem_entry *vid_entry(void) {
     struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
@@ -1318,8 +1323,9 @@ static int moves, move_rc;
 static s32 hw_x, hw_y; /* where the hardware cursor is */
 #define hw (kms.heads[1])
 #define dark (!hw.hw_active || hw.hw_detach_pending)
-static int kms_validate_mode_locked(struct nv_rs_kms_device *k, u32 dpy_id, u32 type, u32 sor,
-                                    const struct nv_rs_kms_mode_timings *m, u32 format)
+static bool ca_use_rgb8(struct nv_rs_kms_device *k, u32 dpy_id, u32 type) { (void)k; (void)dpy_id; (void)type; return false; }
+static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *k, u32 dpy_id, u32 type, u32 sor,
+                                          const struct nv_rs_kms_mode_timings *m, u32 format, bool *out_10bpc)
 {
     void (*event)(void) = in_kms;
 
@@ -1328,11 +1334,13 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *k, u32 dpy_id, u32 
     in_kms = NULL;
     if (event)
         event();
+    if (validate_rc == 0 && out_10bpc)
+        *out_10bpc = false;
     return validate_rc;
 }
 %ACCEPTED%
 static int validate_commit(void *k, const struct nv_rs_kms_head_commit *c)
-{ assert(k == &kms && c->head == 1); return kms_validate_commit_locked(k, c); }
+{ assert(k == &kms && c->head == 1); return kms_validate_commit_locked(k, c, NULL); }
 static bool c_cursor_locked(void);
 /* As KMS does it: an unconfirmed detach leaves the head pending, lighting a dark head validates. */
 static int commit_head(void *k, const struct nv_rs_kms_head_commit *c)
