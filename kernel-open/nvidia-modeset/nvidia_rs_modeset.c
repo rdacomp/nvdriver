@@ -972,6 +972,7 @@ struct nv_rs_kms_head_state {
 	u32  hw_fb_format;
 	struct nv_rs_kms_mode_timings hw_mode;
 	struct nv_rs_kms_accepted_mode accepted; /* last one that passed; all zero = none */
+	bool accepted_10bpc;	/* the depth validation settled on for it (after the 10->8 fallback) */
 	bool accepted_warned;	/* its later validation failure was logged */
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -8122,15 +8123,19 @@ static int kms_validate_commit_locked(struct nv_rs_kms_device *dev,
 		.is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format),
 		.mode = commit->mode,
 	};
+	bool is_10bpc = false;
 	int rc;
 
 	BUILD_BUG_ON(sizeof(want) != 4U * sizeof(u32) + sizeof(u64) + sizeof(want.mode));
 	rc = kms_validate_output_bpc_locked(dev, commit->dpy_id, commit->connector_type,
 					    commit->sor_index, &commit->mode, commit->fb_format,
-					    out_10bpc);
+					    &is_10bpc);
 	if (rc == 0) {
 		hs->accepted = want;
+		hs->accepted_10bpc = is_10bpc;
 		hs->accepted_warned = false;
+		if (out_10bpc)
+			*out_10bpc = is_10bpc;
 		return 0;
 	}
 	if ((hs->hw_active && !hs->hw_detach_pending) ||
@@ -8140,10 +8145,9 @@ static int kms_validate_commit_locked(struct nv_rs_kms_device *dev,
 		pr_warn("nvidia_rs_modeset: head %u is not confirmed lit: ignoring a failed validation (%d) of its last accepted mode dpy=0x%x\n",
 			commit->head, rc, commit->dpy_id);
 	hs->accepted_warned = true;
-	/* No depth was validated: relight at the framebuffer's depth, as before the 10->8 fallback. */
+	/* Relight at the depth validation accepted for this configuration, not the framebuffer's. */
 	if (out_10bpc)
-		*out_10bpc = want.is_10bpc &&
-			     !ca_use_rgb8(dev, commit->dpy_id, commit->connector_type);
+		*out_10bpc = hs->accepted_10bpc;
 	return 0;
 }
 
