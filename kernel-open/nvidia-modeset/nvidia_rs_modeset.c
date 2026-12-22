@@ -3733,6 +3733,12 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 						dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
 					ret->unquiesced_power_off_mask =
 						dev->dsc_pending_power_off_mask & unquiesced_mask;
+					if (ret->gpu_removed)
+						kms_dp_log_dropped_cleanup(ret->gpu_id,
+									   ret->unquiesced_sink_mask,
+									   ret->unquiesced_fec_mask,
+									   ret->unquiesced_fec_ready_mask,
+									   ret->unquiesced_power_off_mask);
 					ret->core_pb = dev->core_pb;
 					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
 					ret->lut_vram_token = dev->identity_lut_vram_token;
