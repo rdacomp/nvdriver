@@ -8953,8 +8953,17 @@ mod tests {
     /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
     #[test]
     fn a_booted_gpu_holds_runtime_pm_while_runtime_suspend_forgets_heap_zero() {
-        const CALLS: [&str; 13] = [
+        // Matched at an identifier boundary, so `__pm_runtime_idle(` is not counted as `pm_runtime_idle(`.
+        const CALLS: [&str; 21] = [
             "__pm_runtime_suspend(",
+            "__pm_runtime_idle(",
+            "__pm_runtime_put_autosuspend(",
+            "pm_runtime_suspend(",
+            "pm_runtime_put_sync_suspend(",
+            "pm_runtime_autosuspend(",
+            "pm_schedule_suspend(",
+            "pm_request_idle(",
+            "pm_runtime_force_suspend(",
             "pm_runtime_allow(",
             "pm_runtime_put(",
             "pm_runtime_put_sync(",
@@ -9089,7 +9098,15 @@ mod tests {
             let bytes = std::fs::read(path).unwrap();
             let text = std::string::String::from_utf8_lossy(&bytes);
             for call in CALLS {
-                let n = text.matches(call).count();
+                let n = text
+                    .match_indices(call)
+                    .filter(|(i, _)| {
+                        !text[..*i]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c == '_' || c.is_ascii_alphanumeric())
+                    })
+                    .count();
                 let allowed = ALLOWED
                     .iter()
                     .find(|(f, c, _)| *f == rel && *c == call)
