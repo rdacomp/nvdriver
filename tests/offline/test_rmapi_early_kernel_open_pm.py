@@ -167,6 +167,9 @@ static void nv_rs_rmapi_revoke_gpu_plat_io(int m, u32 g) { (void)m; (void)g; }
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int m, u32 g, u32 i) { (void)m; (void)g; (void)i; }
 static bool nv_rs_rmapi_node_start_idle(int m) { return nv_rs_rmapi_gpu_nodes[m].runtime_start_users == 0; }
 static void nv_rs_pgraph_rc_drain_gpu(u32 g, bool f) { (void)g; (void)f; }
+/* master's high-order WB pool accounting (#2114): the fixture's nodes are never tracked */
+static bool nv_rs_wb_ho_take_gpu_node_locked(struct nv_rs_rmapi_gpu_node *n, bool *g) { (void)n; (void)g; return false; }
+static void nv_rs_wb_ho_note_gpu_change(bool g, int d) { (void)g; (void)d; }
 /* a file closed between the removal's critical section and its puts drops no reference twice */
 static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o)
 {
