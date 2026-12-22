@@ -265,7 +265,15 @@ A retry that stops before teardown keeps an inherited snapshot, and it stages
 ACL files in a new generation so an interrupted retry leaves the committed
 snapshot intact. Each guarded policy records the PCI device identity it was
 captured from and is replayed only while that device is still at the recorded
-address. A node whose recorded policy cannot be verified leaves rollback
+address; a retained policy whose current guard no longer matches the recorded
+PCI device aborts before the snapshot is published. A saved alias and its live
+source that would be bound to one inode must carry the same ownership, mode
+and ACL, and a mismatch aborts before teardown instead of letting the alias
+replay overwrite the source restriction. The snapshot also records each alias
+publication obligation (source, PCI device, identity and minor), validates it
+on retry, and requires rollback to republish and verify every saved alias
+before treating recovery as complete. A node whose recorded policy cannot be
+verified leaves rollback
 incomplete with `nvidia-persistenced` stopped instead of accepting the driver's
 default creation mode.
 

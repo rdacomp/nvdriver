@@ -510,6 +510,7 @@ class InstallPrepareRollback(unittest.TestCase):
                  replace_drm_after_lock='', replace_drm_before_mode='',
                  pci_attributes=None, fail_persistenced_show='0',
                  fail_snapshot_acl_write='0', fail_snapshot_commit='0',
+                 bind_alias_to_source='',
                  work_dir=None):
         if work_dir is None:
             ctx = tempfile.TemporaryDirectory()
@@ -582,6 +583,47 @@ class InstallPrepareRollback(unittest.TestCase):
                 source = sandboxed_bind_script(Path('/work'))
                 source = source.replace('[ ! -c ', '[ ! -f ').replace('[ -c ', '[ -f ')
                 (work / 'tools/bind_dev_nodes.sh').write_text(source)
+            alias_bind = set()
+            if aliases == '1':
+                alias_bind.add('nvidia0')
+            elif aliases == '2':
+                alias_bind.update(('nvidia0', 'nvidia1'))
+            alias_bind.update(bind_alias_to_source.split())
+            for alias in sorted(alias_bind):
+                if alias == 'nvidia0' and native_nodes:
+                    continue
+                minor = alias[len('nvidia'):]
+                source_rel = f'nvidia-rs-rmapi-gpu{minor}'
+                (work / 'dev').mkdir(exist_ok=True)
+                source_path = work / 'dev' / source_rel
+                if not source_path.exists():
+                    source_path.write_text('node')
+                (work / 'nodepolicy').mkdir(exist_ok=True)
+                source_key = ('/dev/' + source_rel).replace('/', '_')
+                alias_key = ('/dev/' + alias).replace('/', '_')
+                source_policy = work / 'nodepolicy' / source_key
+                alias_policy = work / 'nodepolicy' / alias_key
+                if not source_policy.exists() and alias_policy.exists():
+                    source_policy.write_text(alias_policy.read_text())
+                elif not alias_policy.exists():
+                    if source_policy.exists():
+                        alias_policy.write_text(source_policy.read_text())
+                    else:
+                        source_policy.write_text('0:0:666\n')
+                        alias_policy.write_text('0:0:666\n')
+                if (work / 'nodeacl').is_dir():
+                    source_acl = work / 'nodeacl' / source_key
+                    alias_acl = work / 'nodeacl' / alias_key
+                    if not source_acl.exists() and alias_acl.exists():
+                        source_acl.write_text(alias_acl.read_text())
+                    elif not alias_acl.exists() and source_acl.exists():
+                        alias_acl.write_text(source_acl.read_text())
+                dev_binds = [
+                    (src, dst) for (src, dst) in dev_binds
+                    if dst not in (f'/dev/{alias}', f'/dev/{source_rel}')
+                ]
+                dev_binds.append((str(source_path), f'/dev/{source_rel}'))
+                dev_binds.append((str(source_path), f'/dev/{alias}'))
             (work / 'hooks.sh').write_text(HOOKS)
             shutil.copyfile(ROOT / 'install.sh', work / 'install.sh')
             command = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent',
@@ -1853,6 +1895,298 @@ class InstallPrepareRollback(unittest.TestCase):
             proc.stderr,
         )
         self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_rejects_conflicting_stale_alias_and_source_policy(self):
+        acl_a = (
+            'user::rw-\nuser:1000:r--\ngroup::r--\n'
+            'mask::r--\nother::---\n'
+        )
+        acl_b = (
+            'user::rw-\nuser:1001:r--\ngroup::r--\n'
+            'mask::r--\nother::---\n'
+        )
+        cases = (
+            ({'nvidia0': ('1000', '1001', '600'),
+              'nvidia-rs-rmapi-gpu0': ('0', '0', '666')}, None),
+            ({'nvidia0': ('0', '0', '600'),
+              'nvidia-rs-rmapi-gpu0': ('0', '0', '600')},
+             {'nvidia0': acl_a, 'nvidia-rs-rmapi-gpu0': acl_b}),
+        )
+        for policy_nodes, policy_acls in cases:
+            with self.subTest(policy_nodes=policy_nodes, policy_acls=policy_acls):
+                proc, events = self.exercise(
+                    devices=('0000:01:00.0',),
+                    aliases='1',
+                    policy_nodes=policy_nodes,
+                    policy_acls=policy_acls,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(
+                    'ABORT: the saved alias /dev/nvidia0 and its source '
+                    '/dev/nvidia-rs-rmapi-gpu0 have conflicting access policies.',
+                    proc.stderr,
+                )
+                self.assertFalse(
+                    [e for e in events
+                     if e.startswith(('umount:', 'prepare:', 'unbind:', 'bind:'))]
+                )
+
+    def test_retry_queues_missing_alias_publication_from_retained_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                fail_alias_bind='1',
+                persistenced_active='1',
+                aliases='1',
+                policy_nodes={
+                    'nvidia0': ('1000', '1001', '600'),
+                    'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+                },
+                recreate_policy_nodes='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            snapshot = work / 'device-node-policy' / 'snapshot'
+            self.assertIn(
+                'alias|nvidia0|/dev/nvidia-rs-rmapi-gpu0|0000:01:00.0|0|',
+                snapshot.read_text(),
+            )
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                aliases='0',
+                bind_alias_to_source='nvidia0',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '0000')},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            binds = [e for e in events if e.startswith('alias-bind:')]
+            self.assertEqual(len(binds), 1, events)
+            self.assertIn('--only nvidia0', binds[0])
+            self.assertIn('--pin nvidia0=0000:01:00.0,', binds[0])
+            self.assertEqual(states['_dev_nvidia0'], '1000:1001:600')
+            self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'device-node-policy').exists())
+
+    def test_retry_rejects_unpublished_alias_stub_after_failed_publication(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                fail_alias_bind='1',
+                persistenced_active='1',
+                aliases='1',
+                policy_nodes={
+                    'nvidia0': ('1000', '1001', '600'),
+                    'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+                },
+                recreate_policy_nodes='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                aliases='0',
+                policy_nodes={
+                    'nvidia0': ('1000', '1001', '600'),
+                    'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+                },
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            binds = [e for e in events if e.startswith('alias-bind:')]
+            self.assertEqual(len(binds), 1, events)
+            self.assertIn(
+                'Could not verify /dev/nvidia0: the saved alias was not '
+                'republished from /dev/nvidia-rs-rmapi-gpu0.',
+                proc.stderr,
+            )
+            self.assertEqual(states['_dev_nvidia0'], '1000:1001:600')
+            self.assertNotIn('systemctl:start nvidia-persistenced', events)
+            self.assertTrue((work / 'device-node-policy' / 'snapshot').is_file())
+
+    def test_retry_rejects_retained_native_guard_mismatch_before_publication(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                native_nodes=True,
+                policy_nodes={
+                    'nvidia0': ('1000', '1001', '600'),
+                    'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+                },
+                recreate_policy_nodes='1',
+                fail_chmod='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            snapshot = work / 'device-node-policy' / 'snapshot'
+            committed = snapshot.read_text()
+            self.assertIn('/dev/nvidia0|1000:1001:600|', committed)
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0', '0000:02:00.0'),
+                minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+                legacy=('0000:01:00.0', '0000:02:00.0'),
+                persistenced_active='1',
+                native_nodes=True,
+                policy_nodes={
+                    'nvidia0': ('0', '0', '666'),
+                    'nvidia-rs-rmapi-gpu0': ('0', '0', '666'),
+                    'nvidia-rs-rmapi-gpu1': ('0', '0', '666'),
+                },
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: the retained device-node policy for /dev/nvidia0 no '
+                'longer matches the PCI device at 0000:02:00.0.',
+                proc.stderr,
+            )
+            self.assertEqual(snapshot.read_text(), committed)
+            self.assertFalse(
+                [e for e in events
+                 if e.startswith(('prepare:', 'unbind:', 'bind:'))]
+            )
+
+    def test_retry_rejects_retained_alias_minor_swap_before_teardown(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                aliases='1',
+                policy_nodes={
+                    'nvidia0': ('1000', '1001', '600'),
+                    'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+                },
+                recreate_policy_nodes='1',
+                fail_chmod='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            snapshot = work / 'device-node-policy' / 'snapshot'
+            committed = snapshot.read_text()
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0', '0000:02:00.0'),
+                minors={'0000:01:00.0': 1, '0000:02:00.0': 0},
+                legacy=('0000:01:00.0', '0000:02:00.0'),
+                persistenced_active='1',
+                aliases='1',
+                policy_nodes={
+                    'nvidia0': ('1000', '1001', '600'),
+                    'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+                },
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: the retained device alias /dev/nvidia0 no longer '
+                'matches its snapshotted PCI device.',
+                proc.stderr,
+            )
+            self.assertEqual(snapshot.read_text(), committed)
+            self.assertFalse(
+                [e for e in events
+                 if e.startswith(('prepare:', 'unbind:', 'bind:'))]
+            )
+
+    def test_retry_rejects_retained_drm_guard_mismatch_before_publication(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                policy_nodes={'dri/card0': ('0', '44', '660')},
+                recreate_policy_nodes='1',
+                fail_chmod='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            snapshot = work / 'device-node-policy' / 'snapshot'
+            committed = snapshot.read_text()
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:02:00.0',),
+                legacy=('0000:02:00.0',),
+                persistenced_active='1',
+                policy_nodes={'dri/card0': ('0', '44', '660')},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: the retained device-node policy for /dev/dri/card0 no '
+                'longer matches the PCI device at 0000:02:00.0.',
+                proc.stderr,
+            )
+            self.assertEqual(snapshot.read_text(), committed)
+            self.assertFalse(
+                [e for e in events
+                 if e.startswith(('prepare:', 'unbind:', 'bind:'))]
+            )
+
+    def test_retry_rejects_unguarded_retained_policy_gaining_a_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            retained = (
+                'version|1\n'
+                '/dev/nvidia-rs-0000:01:00.0|0:0:666|none|-||||\n'
+            )
+            snapshot.write_text(retained)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                persistenced_active='1',
+                policy_nodes={'nvidia-rs-0000:01:00.0': ('0', '0', '666')},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: the retained device-node policy for '
+                '/dev/nvidia-rs-0000:01:00.0 no longer matches the PCI '
+                'device at 0000:01:00.0.',
+                proc.stderr,
+            )
+            self.assertEqual(snapshot.read_text(), retained)
+            self.assertFalse(
+                [e for e in events
+                 if e.startswith(('prepare:', 'unbind:', 'bind:'))]
+            )
 
     def test_prepare_failure_says_reboot_when_the_driver_reported_it(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0')
