@@ -862,7 +862,9 @@ class TestBindDevNodesArguments(unittest.TestCase):
                         info_minor="0", info_page=True, rmapi_minor="0",
                         sysfs_dev_override=None,
                         binding_present=True, node_present=True,
-                        check_bind=False):
+                        check_bind=False, helper_present=True,
+                        installed_layout=False,
+                        replace_binding_during_lookup=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -890,13 +892,25 @@ class TestBindDevNodesArguments(unittest.TestCase):
                     f"Bus Location: \t {bdf}\nDevice Minor: \t {info_minor}\n"
                 )
             (root / "dev/nvidia-rs-rmapi-ctl").write_text("")
-            (root / "nvdriver_gpu_minor.py").write_text(
-                "import os\n"
-                "minor = os.environ.get('FIXTURE_RMAPI_MINOR', '')\n"
-                "if not minor.isdigit():\n"
-                "    raise SystemExit(1)\n"
-                "print(minor)\n"
-            )
+            helper_dir = root
+            script_name = "bind_dev_nodes.sh"
+            if installed_layout:
+                helper_dir = root / "sbin"
+                helper_dir.mkdir()
+                script_name = "nvdriver-bind-dev-nodes"
+            if helper_present:
+                (helper_dir / "nvdriver_gpu_minor.py").write_text(
+                    "import os\n"
+                    "import pathlib\n"
+                    "minor = os.environ.get('FIXTURE_RMAPI_MINOR', '')\n"
+                    "if not minor.isdigit():\n"
+                    "    raise SystemExit(1)\n"
+                    "if os.environ.get('FIXTURE_REPLACE_BINDING') == '1':\n"
+                    "    link = pathlib.Path(os.environ['FIXTURE_BINDING_LINK'])\n"
+                    "    link.rename(link.with_name(link.name + '.old'))\n"
+                    "    link.mkdir()\n"
+                    "print(minor)\n"
+                )
             node = root / "dev/nvidia-rs-rmapi-gpu0"
             if node_present:
                 node.touch()
@@ -908,7 +922,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             # Regular files stand in for char devices so preflight and pin checks run.
             source = sandboxed_bind_script(root)
             source = source.replace("[ ! -c ", "[ ! -f ").replace("[ -c ", "[ -f ")
-            script = root / "bind_dev_nodes.sh"
+            script = helper_dir / script_name
             script.write_text(source)
             log = root / "commands.log"
             for name in ("mountpoint", "mount", "umount"):
@@ -929,7 +943,9 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.pop("NV_RS_BIND_ALLOW_NONHOST_NS", None)
             env.update(PATH=f"{root / 'bin'}:/usr/bin:/bin",
                        NODE_COMMAND_LOG=str(log),
-                       FIXTURE_RMAPI_MINOR=str(rmapi_minor))
+                       FIXTURE_RMAPI_MINOR=str(rmapi_minor),
+                       FIXTURE_REPLACE_BINDING=str(int(replace_binding_during_lookup)),
+                       FIXTURE_BINDING_LINK=str(link))
             mode = "--check-bind" if check_bind else "--bind"
             proc = subprocess.run(
                 [bash, str(script), mode, "--only", "nvidia0",
@@ -967,6 +983,63 @@ class TestBindDevNodesArguments(unittest.TestCase):
                     proc.stderr,
                 )
                 self.assertNotIn("mount --bind", calls)
+
+    def test_pinned_alias_installed_layout_resolves_sibling_helper(self):
+        for check_bind in (False, True):
+            with self.subTest(check_bind=check_bind):
+                proc, calls = self.run_pinned_bind(
+                    info_page=False, check_bind=check_bind,
+                    installed_layout=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                if check_bind:
+                    self.assertNotIn("mount --bind", calls)
+                else:
+                    self.assertIn("mount --bind", calls)
+
+    def test_pinned_alias_installed_layout_fails_closed_without_helper(self):
+        for check_bind in (False, True):
+            with self.subTest(check_bind=check_bind):
+                proc, calls = self.run_pinned_bind(
+                    info_page=False, check_bind=check_bind,
+                    installed_layout=True, helper_present=False)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(
+                    "refusing nvidia0: cannot verify the GPU minor of 0000:01:00.0",
+                    proc.stderr,
+                )
+                self.assertNotIn("mount --bind", calls)
+
+    def test_pinned_alias_rechecks_binding_after_rmapi_fallback_lookup(self):
+        for check_bind in (False, True):
+            with self.subTest(check_bind=check_bind):
+                proc, calls = self.run_pinned_bind(
+                    info_page=False, check_bind=check_bind,
+                    replace_binding_during_lookup=True)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(
+                    "refusing nvidia0: PCI binding at 0000:01:00.0 changed since the rollback snapshot",
+                    proc.stderr,
+                )
+                self.assertNotIn("mount --bind", calls)
+
+    def test_bind_dev_nodes_installs_minor_helper_beside_installed_binder(self):
+        install = (REPO / "install.sh").read_text()
+        self.assertIn(
+            "sudo install -m 0755 tools/bind_dev_nodes.sh /usr/local/sbin/nvdriver-bind-dev-nodes",
+            install,
+        )
+        self.assertIn(
+            "sudo install -m 0755 tools/nvdriver_gpu_minor.py /usr/local/sbin/nvdriver_gpu_minor.py",
+            install,
+        )
+        self.assertIn(
+            "/usr/local/sbin/nvdriver_gpu_minor.py",
+            (REPO / "uninstall.sh").read_text(),
+        )
+        self.assertIn(
+            "/usr/local/sbin/nvdriver_gpu_minor.py",
+            (REPO / "docs/INSTALL.md").read_text(),
+        )
 
     def test_pinned_alias_preflight_refuses_changed_identity_without_procfs_page(self):
         for kwargs, message in (
