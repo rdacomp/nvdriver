@@ -357,6 +357,12 @@ declare -A saved_vf_counts=()
 declare -A stock_images=()
 declare -A replacement_images=()
 declare -A saved_module_args=()
+declare -A saved_node_policies=()
+declare -A saved_node_acl_states=()
+declare -A saved_node_acl_files=()
+declare -A saved_node_guards=()
+declare -A saved_node_drm_bdfs=()
+node_policy_paths=()
 preparing=
 core_removal_pending=0
 registered_minor() {
@@ -468,6 +474,282 @@ has_drm_card() {
     fi
   done
   return 1
+}
+# The driver recreates its character devices on rebind with its creation
+# policy (DeviceFile* and udev rules), not an administrator's later mode,
+# ownership or ACL. Snapshot the effective policy of every GPU device node the
+# rollback path can recreate or republish, and reproduce and verify it before
+# rollback reports the nodes ready or restarts nvidia-persistenced.
+node_policy_has_extended_acl() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      ''|'#'*) continue ;;
+      user::*|group::*|other::*) continue ;;
+      *) return 0 ;;
+    esac
+  done <<<"$1"
+  return 1
+}
+node_policy_ls_has_acl() {
+  local listing mode
+  listing=$(LC_ALL=C ls -ld -- "$1" 2>/dev/null) || return 2
+  read -r mode _ <<<"$listing"
+  [[ "$mode" == *+ ]]
+}
+snapshot_node_policy() {
+  local path=$1 policy acl_text acl_file acl_status=0
+  if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+    return 0
+  fi
+  if ! policy=$(stat -Lc '%u:%g:%a' -- "$path" 2>/dev/null) ||
+     ! [[ "$policy" =~ ^[0-9]+:[0-9]+:[0-7]{3,4}$ ]]; then
+    echo "ABORT: could not snapshot the device-node policy for $path." >&2
+    return 1
+  fi
+  saved_node_policies[$path]=$policy
+  if command -v getfacl >/dev/null 2>&1; then
+    if ! acl_text=$(getfacl -cpn -- "$path" 2>/dev/null); then
+      echo "ABORT: could not snapshot the device-node ACL for $path." >&2
+      return 1
+    fi
+    if node_policy_has_extended_acl "$acl_text"; then
+      acl_file="$rollback_dir/node-acl.${#saved_node_policies[@]}"
+      if ! printf '%s\n' "$acl_text" > "$acl_file"; then
+        echo "ABORT: could not record the device-node ACL for $path." >&2
+        return 1
+      fi
+      saved_node_acl_states[$path]=saved
+      saved_node_acl_files[$path]=$acl_file
+    else
+      saved_node_acl_states[$path]=none
+    fi
+  else
+    node_policy_ls_has_acl "$path" || acl_status=$?
+    case "$acl_status" in
+      0) saved_node_acl_states[$path]=unavailable ;;
+      1) saved_node_acl_states[$path]=none ;;
+      *)
+        echo "ABORT: could not inspect the device-node ACL for $path." >&2
+        return 1 ;;
+    esac
+  fi
+}
+add_node_policy_path() {
+  local path=$1 guard=${2:-}
+  node_policy_paths+=("$path")
+  if [ -n "$guard" ]; then
+    saved_node_guards[$path]=$guard
+  fi
+}
+collect_drm_node_policy_paths() {
+  local entry name path device_dir bdf guard drm_dev major minor expected
+  for entry in /sys/class/drm/card[0-9]* /sys/class/drm/renderD[0-9]*; do
+    [ -e "$entry" ] || continue
+    name=${entry##*/}
+    path=/dev/dri/$name
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    device_dir=$(readlink -f "$entry/device" 2>/dev/null) || continue
+    bdf=${device_dir##*/}
+    guard=/sys/bus/pci/drivers/nvidia_rs/$bdf
+    [ -n "${saved_bindings[$guard]:-}" ] || continue
+    [ -L "$device_dir/driver" ] || continue
+    [ "$(readlink -f "$device_dir/driver" 2>/dev/null)" = "/sys/bus/pci/drivers/nvidia_rs" ] || continue
+    drm_dev=$(cat "$entry/dev" 2>/dev/null) || continue
+    IFS=: read -r major minor <<<"$drm_dev"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || continue
+    expected=$(printf '%x:%x' "$((10#$major))" "$((10#$minor))")
+    [ "$(stat -Lc '%t:%T' "$path" 2>/dev/null || true)" = "$expected" ] || continue
+    add_node_policy_path "$path" "$guard"
+    saved_node_drm_bdfs[$path]=$bdf
+  done
+}
+snapshot_node_policies() {
+  local name path dev minor guard bdf
+  node_policy_paths=()
+  for name in "${!native_bdfs[@]}"; do
+    add_node_policy_path "/dev/$name" "${native_bdfs[$name]}"
+  done
+  if [ -c /dev/nvidiactl ] &&
+     [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" = "c3:ff" ]; then
+    add_node_policy_path /dev/nvidiactl
+  fi
+  for path in /dev/nvidia-rsctl /dev/nvidia-rs-*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    guard=
+    case "${path##*/}" in
+      nvidia-rs-rmapi-gpu[0-9]*)
+        minor=${path##*nvidia-rs-rmapi-gpu}
+        if [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
+          for dev in "${!saved_minors[@]}"; do
+            if [ "${saved_minors[$dev]}" = "$minor" ]; then
+              guard=$dev
+              break
+            fi
+          done
+        fi ;;
+      nvidia-rs-*)
+        bdf=${path##*/nvidia-rs-}
+        dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+        if [ -n "${saved_bindings[$dev]:-}" ]; then
+          guard=$dev
+        fi ;;
+    esac
+    add_node_policy_path "$path" "$guard"
+  done
+  for name in "${aliases[@]}"; do
+    guard=
+    if [ -n "${alias_bdfs[$name]:-}" ]; then
+      guard=/sys/bus/pci/drivers/nvidia_rs/${alias_bdfs[$name]}
+    fi
+    add_node_policy_path "/dev/$name" "$guard"
+  done
+  for path in /dev/nvidia-caps/nvidia-cap*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    add_node_policy_path "$path"
+  done
+  collect_drm_node_policy_paths
+  for path in "${node_policy_paths[@]}"; do
+    snapshot_node_policy "$path" || return 1
+  done
+}
+node_policy_drm_matches() {
+  local path=$1 bdf=$2 name=${1##*/} device_dir drm_dev major minor expected
+  device_dir=$(readlink -f "/sys/class/drm/$name/device" 2>/dev/null) || return 1
+  [ "${device_dir##*/}" = "$bdf" ] || return 1
+  pci_device_matches_snapshot "$bdf" || return 1
+  drm_dev=$(cat "/sys/class/drm/$name/dev" 2>/dev/null) || return 1
+  IFS=: read -r major minor <<<"$drm_dev"
+  [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+  expected=$(printf '%x:%x' "$((10#$major))" "$((10#$minor))")
+  [ "$(stat -Lc '%t:%T' "$path" 2>/dev/null || true)" = "$expected" ]
+}
+verify_node_policy() {
+  local path=$1 policy=${saved_node_policies[$1]} current
+  local acl_state=${saved_node_acl_states[$1]:-none} acl_text saved_acl
+  local drm_bdf=${saved_node_drm_bdfs[$1]:-} acl_status=0
+  if [ -n "$drm_bdf" ] && ! node_policy_drm_matches "$path" "$drm_bdf"; then
+    echo "Could not verify the device-node policy for $path: the DRM device changed." >&2
+    return 1
+  fi
+  if ! current=$(stat -Lc '%u:%g:%a' -- "$path" 2>/dev/null); then
+    echo "Could not verify the device-node policy for $path." >&2
+    return 1
+  fi
+  if [ "$current" != "$policy" ]; then
+    echo "Could not verify the device-node policy for $path: expected $policy, found $current." >&2
+    return 1
+  fi
+  case "$acl_state" in
+    none)
+      if command -v getfacl >/dev/null 2>&1; then
+        if ! acl_text=$(getfacl -cpn -- "$path" 2>/dev/null); then
+          echo "Could not verify the device-node ACL for $path." >&2
+          return 1
+        fi
+        if node_policy_has_extended_acl "$acl_text"; then
+          echo "Could not verify the device-node policy for $path: unexpected extended ACL." >&2
+          return 1
+        fi
+      else
+        node_policy_ls_has_acl "$path" || acl_status=$?
+        if [ "$acl_status" -eq 0 ]; then
+          echo "Could not verify the device-node policy for $path: unexpected extended ACL." >&2
+          return 1
+        elif [ "$acl_status" -eq 2 ]; then
+          echo "Could not verify the device-node ACL for $path." >&2
+          return 1
+        fi
+      fi ;;
+    saved)
+      if ! command -v getfacl >/dev/null 2>&1; then
+        echo "Could not verify the device-node ACL for $path: getfacl is unavailable." >&2
+        return 1
+      fi
+      if ! acl_text=$(getfacl -cpn -- "$path" 2>/dev/null); then
+        echo "Could not verify the device-node ACL for $path." >&2
+        return 1
+      fi
+      if ! saved_acl=$(cat "${saved_node_acl_files[$path]}"); then
+        echo "Could not verify the device-node ACL for $path." >&2
+        return 1
+      fi
+      if [ "$acl_text" != "$saved_acl" ]; then
+        echo "Could not verify the device-node ACL for $path." >&2
+        return 1
+      fi ;;
+    unavailable)
+      echo "Could not verify the device-node ACL for $path: no ACL tooling was available before teardown." >&2
+      return 1 ;;
+  esac
+}
+restore_node_policy() {
+  local path=$1 policy=${saved_node_policies[$1]} uid gid mode
+  local acl_state=${saved_node_acl_states[$1]:-none} acl_file=${saved_node_acl_files[$1]:-}
+  local drm_bdf=${saved_node_drm_bdfs[$1]:-}
+  if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+    echo "Could not restore the device-node policy for $path: the device node is missing." >&2
+    return 1
+  fi
+  if [ -n "$drm_bdf" ] && ! node_policy_drm_matches "$path" "$drm_bdf"; then
+    echo "Could not restore the device-node policy for $path: the DRM device changed." >&2
+    return 1
+  fi
+  case "$acl_state" in
+    unavailable)
+      echo "Could not restore the device-node ACL for $path: no ACL tooling was available before teardown." >&2
+      return 1 ;;
+    saved)
+      if ! command -v setfacl >/dev/null 2>&1; then
+        echo "Could not restore the device-node ACL for $path: setfacl is unavailable." >&2
+        return 1
+      fi ;;
+  esac
+  if verify_node_policy "$path" 2>/dev/null; then
+    return 0
+  fi
+  IFS=: read -r uid gid mode <<<"$policy"
+  if ! sudo chown --no-dereference "${uid}:${gid}" -- "$path"; then
+    echo "Could not restore the device-node ownership for $path." >&2
+    return 1
+  fi
+  if [ "$acl_state" = saved ]; then
+    if ! sudo setfacl --set-file="$acl_file" -- "$path"; then
+      echo "Could not restore the device-node ACL for $path." >&2
+      return 1
+    fi
+  fi
+  if ! sudo chmod "$mode" -- "$path"; then
+    echo "Could not restore the device-node mode for $path." >&2
+    return 1
+  fi
+  verify_node_policy "$path"
+}
+restore_node_policies() {
+  local ok=1 path guard
+  for path in "${!saved_node_policies[@]}"; do
+    guard=${saved_node_guards[$path]:-}
+    if [ -n "$guard" ] && [ -n "${layout_changed[$guard]:-}" ]; then
+      continue
+    fi
+    if ! restore_node_policy "$path"; then
+      ok=0
+    fi
+  done
+  [ "$ok" = 1 ]
+}
+verify_node_policies() {
+  local ok=1 path guard
+  for path in "${!saved_node_policies[@]}"; do
+    guard=${saved_node_guards[$path]:-}
+    if [ -n "$guard" ] && [ -n "${layout_changed[$guard]:-}" ]; then
+      continue
+    fi
+    if ! verify_node_policy "$path"; then
+      ok=0
+    fi
+  done
+  [ "$ok" = 1 ]
 }
 snapshot_module_args() {
   local module=$1 param value
@@ -926,8 +1208,18 @@ restore_prepared_devices() {
   if ! restored_nodes_verified; then
     nodes_ok=0
   fi
+  # Reproduce the recorded effective node policy on the recreated nodes and
+  # verify it before treating rollback as ready to restart nvidia-persistenced.
+  if [ "$nodes_ok" = "1" ] && ! restore_node_policies; then
+    nodes_ok=0
+  fi
   if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ] && [ "$nodes_ok" = "1" ]; then
     if ! restored_nodes_verified; then
+      nodes_ok=0
+    fi
+  fi
+  if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ] && [ "$nodes_ok" = "1" ]; then
+    if ! verify_node_policies; then
       nodes_ok=0
     fi
   fi
@@ -1067,6 +1359,7 @@ if [ -n "${replacement_images[nvidia_rs_drm]:-}" ]; then
     fi
   done
 fi
+snapshot_node_policies || exit 1
 restore_persistence_before_teardown() {
   [ "$PERSISTENCED_WAS_ACTIVE" = 1 ] || return 0
   local state

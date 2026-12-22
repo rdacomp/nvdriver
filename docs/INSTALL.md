@@ -235,6 +235,16 @@ well. If the installer reports incomplete recovery or a concurrent change,
 verify the live PCI bindings, device nodes and aliases before restarting GPU
 workloads.
 
+Before teardown the installer records the effective ownership, mode and POSIX
+ACL of the GPU device nodes it manages: native `/dev/nvidia*` nodes, mounted
+aliases, driver-created `/dev/nvidia-rs*` nodes, `/dev/nvidia-caps/*`
+capability nodes and DRM nodes. If rollback recreates or republishes those
+nodes, it reapplies and verifies the recorded policy before restarting
+`nvidia-persistenced`. A recorded ACL cannot be restored when the ACL tools
+are missing, and a node whose recorded policy cannot be verified leaves
+rollback incomplete with `nvidia-persistenced` stopped instead of accepting
+the driver's default creation mode.
+
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo
 operation, and a quarantined runtime requires a reboot. If another privileged
