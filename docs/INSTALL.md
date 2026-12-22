@@ -252,10 +252,18 @@ briefly carries the driver's creation mode (0666 by default) until that
 replay, and correcting the mode later does not close file descriptors that
 were opened during the window, so keep untrusted local processes out of the
 maintenance window. Nodes whose policy differs from the snapshot are locked to
-mode 0000 while the recorded policy is applied, so a failed or interrupted
-replay leaves them restricted. A node whose recorded policy cannot be verified
-leaves rollback incomplete with `nvidia-persistenced` stopped instead of
-accepting the driver's default creation mode.
+mode 0000 while the recorded policy is applied. A failed or interrupted replay
+can still leave a node with a different mode: restricting a node can fail, and
+applying a saved ACL can change mode bits before the recorded mode is restored.
+Verify the permissions of the managed device nodes after incomplete recovery,
+while keeping untrusted local processes out of the maintenance window. A failed
+replay keeps the recorded policy snapshot under
+`/run/nvdriver/device-node-policy` (root-only) so a retry replays the original
+policy instead of adopting the restricted node state as its baseline; the
+snapshot is removed once rollback is verified or the old modules are unloaded.
+A node whose recorded policy cannot be verified leaves rollback incomplete with
+`nvidia-persistenced` stopped instead of accepting the driver's default
+creation mode.
 
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo
