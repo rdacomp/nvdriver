@@ -261,9 +261,13 @@ replay keeps the recorded policy snapshot under
 `/run/nvdriver/device-node-policy` (root-only) so a retry replays the original
 policy instead of adopting the restricted node state as its baseline; the
 snapshot is removed once rollback is verified or the old modules are unloaded.
-A node whose recorded policy cannot be verified leaves rollback incomplete with
-`nvidia-persistenced` stopped instead of accepting the driver's default
-creation mode.
+A retry that stops before teardown keeps an inherited snapshot, and it stages
+ACL files in a new generation so an interrupted retry leaves the committed
+snapshot intact. Each guarded policy records the PCI device identity it was
+captured from and is replayed only while that device is still at the recorded
+address. A node whose recorded policy cannot be verified leaves rollback
+incomplete with `nvidia-persistenced` stopped instead of accepting the driver's
+default creation mode.
 
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo
