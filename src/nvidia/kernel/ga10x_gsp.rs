@@ -1508,11 +1508,14 @@ impl Ga10xGsp {
         log_ring_name(self.gmc, self.tu_falcons(), i)
     }
 
-    /// Moves this GPU's host mirrors into the retained store. A previous capture of the same GPU is freed.
+    /// Moves this GPU's host mirrors into the retained store, after a last drain of the rings that are still mapped
+    /// (GSP-RM may have logged why it failed after the last RPC wait). A previous capture of the same GPU is freed.
+    /// Without mirrors, as on a second call, it does nothing.
     fn retain_logs(&mut self) {
         if self.log_mirror.iter().all(|m| m.is_null()) {
             return;
         }
+        self.drain_logs();
         // SAFETY: `pci` is this GPU's live lease for the life of `Ga10xGsp`.
         let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
         drop_retained_logs(gpu_id);
@@ -5989,6 +5992,8 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn free_all(&mut self) {
+        // the last drain reads the log rings freed below
+        self.retain_logs();
         self.shm_cpu = ptr::null_mut();
         self.shm_bytes = 0;
         let dma = &mut self.dma;
@@ -6041,6 +6046,7 @@ impl Ga10xGsp {
             self.elem = ptr::null_mut();
         }
         // Mirrors outlive GSP-RM: debugfs keeps serving them until the GPU is removed or the next boot.
+        // `free_all` has already handed them over; a teardown that keeps its system memory does it here.
         self.retain_logs();
     }
 
@@ -8016,6 +8022,50 @@ fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     gsp.sysmem_flush_programmed = true;
     assert!(!gsp.fini().dma_closed);
     assert!(gsp.sysmem_flush.live);
+}
+
+#[cfg(test)]
+#[test]
+fn teardown_keeps_records_logged_after_the_last_drain() {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+    }
+    // `fini` frees the rings; a skipped teardown (`release_os` alone) leaves them mapped
+    for freed in [true, false] {
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        gsp.suspend_gen = 1;
+        gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.ok().unwrap();
+        gsp.dma_open = true;
+        gsp.logs[0].alloc_into(&mut gsp.dma, fw::LIBOS_LOG_BYTES).unwrap();
+        gsp.log_mirror[0] = alloc_zeroed(LOG_MIRROR_BYTES);
+        let log = |gsp: &mut Ga10xGsp, put: u64, word: u64| {
+            gsp.logs[0].write(&mut gsp.dma, 8 * put, &word.to_le_bytes()).unwrap();
+            gsp.logs[0].write(&mut gsp.dma, 0, &put.to_le_bytes()).unwrap();
+        };
+        log(gsp, 1, 0x11);
+        gsp.drain_logs();
+        log(gsp, 2, 0x22);
+        if freed {
+            assert!(gsp.fini().dma_closed);
+        } else {
+            gsp.release_os();
+            gsp.logs[0].free(&mut gsp.dma);
+            assert!(gsp.dma.close_in_place().is_ok());
+        }
+        // the 24-byte stream header, `put`, then the two qwords
+        let mut out = [0u8; 48];
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+        assert_eq!(retained_log_read(gpu_id, 0, &mut out), Some(48));
+        let qword = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+        assert_eq!([qword(16), qword(24), qword(32), qword(40)], [0, 2, 0x11, 0x22]);
+        drop_retained_logs(gpu_id);
+        drop(state);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
 }
 
 pub(crate) struct BootFailure {

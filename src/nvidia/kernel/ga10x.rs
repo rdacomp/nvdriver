@@ -6957,6 +6957,8 @@ fn end_with_restore(
         }
     }
     if removing {
+        // No later boot can retain another capture: `nv_rs_remove` refuses new opens and joins the runtime worker
+        // (`nv_rs_gpu_owner_runtime_stop`), so a boot that lost its GPU has retired before this last `end`.
         ga10x_gsp::drop_retained_logs(gpu_id);
     }
     result

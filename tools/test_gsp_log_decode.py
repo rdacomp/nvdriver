@@ -42,6 +42,16 @@ class LibOS3Walk(unittest.TestCase):
         self.assertEqual([r[0] for r in g.records(bytes(data))], [20, 30, 40])
 
 
+class RefilledBelowPoison(unittest.TestCase):
+    def test_a_refilled_record_below_a_poison_gap_ends_the_walk(self):
+        poison = g.LOG_LOST_POISON
+        for meta, want in ((SITE, [40]), (3 << 56 | 2 << 48 | 0x1000, [30, 40])):
+            with self.subTest(meta=hex(meta)):
+                # the record at qwords 2-3 was refilled with one newer than those above the gap
+                recs = g.records(ring(16, [meta, 10, meta, 99, poison, poison, meta, 30, meta, 40]), lost=2)
+                self.assertEqual([r[0] for r in recs], want)
+
+
 class StreamLayout(unittest.TestCase):
     def test_truncated_ring_is_rejected(self):
         payload = ring(8, [v for ts in (10, 20, 30, 40, 50) for v in (SITE, ts)])

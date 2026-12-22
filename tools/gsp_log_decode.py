@@ -83,10 +83,12 @@ def records(ring, lost=0):
             packed = 2 <= (q(cur - 2) >> 48) & 0xFF <= 22
         while cur >= floor + 2:
             ts, meta = q(cur - 1), q(cur - 2)
+            # a timestamp newer than the record after it: slots refilled since `put` was read
+            if out and ts > out[-1][0]:
+                break
             if packed:
                 n = (meta >> 48) & 0xFF
-                # a timestamp newer than the record after it: slots refilled since `put` was read
-                if not 2 <= n <= 22 or cur < floor + n or out and ts > out[-1][0]:
+                if not 2 <= n <= 22 or cur < floor + n:
                     break
                 task, site = meta >> 56, meta & 0xFFFF_FFFF_FFFF
             else:
