@@ -667,6 +667,7 @@ class InstallPrepareRollback(unittest.TestCase):
         binds = [e for e in events if e.startswith('alias-bind:')]
         self.assertEqual(len(binds), 1, events)
         self.assertIn('--only nvidia0', binds[0])
+        self.assertIn('--recover', binds[0])
         self.assertRegex(
             binds[0],
             r'--pin nvidia0=0000:01:00\.0,[0-9]+:[0-9]+,'

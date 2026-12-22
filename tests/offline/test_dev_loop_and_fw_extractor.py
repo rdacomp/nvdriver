@@ -851,6 +851,8 @@ class TestBindDevNodesArguments(unittest.TestCase):
             ["--bind", "--only", "nvidia0", "--pin", "nvidia1=0000:01:00.0,0:1,0x10de:0x1b06:0x10de:0x1040,1"],
             ["--bind", "--only", "nvidia0", "--pin", valid_pin, "--pin", valid_pin],
             ["--unbind", "--only", "nvidia0", "--pin", valid_pin],
+            ["--unbind", "--recover"], ["--check-bind", "--only", "nvidia0", "--recover"],
+            ["--bind", "--recover", "--recover"],
         ):
             with self.subTest(args=args):
                 proc, calls = self.run_script(args)
@@ -864,7 +866,8 @@ class TestBindDevNodesArguments(unittest.TestCase):
                         binding_present=True, node_present=True,
                         check_bind=False, helper_present=True,
                         installed_layout=False,
-                        replace_binding_during_lookup=False):
+                        replace_binding_during_lookup=False,
+                        replace_binding_on_mount=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -925,14 +928,34 @@ class TestBindDevNodesArguments(unittest.TestCase):
             script = helper_dir / script_name
             script.write_text(source)
             log = root / "commands.log"
-            for name in ("mountpoint", "mount", "umount"):
-                status = 1 if name == "mountpoint" else 0
-                command = root / "bin" / name
-                command.write_text(
-                    '#!/bin/sh\n'
-                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
-                    f'exit {status}\n'
-                )
+            marker = root / "mounted.marker"
+            mountpoint = root / "bin" / "mountpoint"
+            mountpoint.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                '[ -e "$FIXTURE_MOUNTED_MARKER" ] && exit 0\n'
+                'exit 1\n'
+            )
+            mount = root / "bin" / "mount"
+            mount.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                'touch "$FIXTURE_MOUNTED_MARKER"\n'
+                'if [ "$FIXTURE_REPLACE_BINDING_ON_MOUNT" = 1 ]; then\n'
+                '  link="$FIXTURE_BINDING_LINK"\n'
+                '  mv "$link" "$link.old"\n'
+                '  mkdir "$link"\n'
+                'fi\n'
+                'exit 0\n'
+            )
+            umount = root / "bin" / "umount"
+            umount.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                'rm -f "$FIXTURE_MOUNTED_MARKER"\n'
+                'exit 0\n'
+            )
+            for command in (mountpoint, mount, umount):
                 command.chmod(0o755)
             binding = (binding_override if binding_override is not None else
                        f"{link_stat.st_dev}:{link_stat.st_ino}")
@@ -945,7 +968,9 @@ class TestBindDevNodesArguments(unittest.TestCase):
                        NODE_COMMAND_LOG=str(log),
                        FIXTURE_RMAPI_MINOR=str(rmapi_minor),
                        FIXTURE_REPLACE_BINDING=str(int(replace_binding_during_lookup)),
-                       FIXTURE_BINDING_LINK=str(link))
+                       FIXTURE_BINDING_LINK=str(link),
+                       FIXTURE_MOUNTED_MARKER=str(marker),
+                       FIXTURE_REPLACE_BINDING_ON_MOUNT=str(int(replace_binding_on_mount)))
             mode = "--check-bind" if check_bind else "--bind"
             proc = subprocess.run(
                 [bash, str(script), mode, "--only", "nvidia0",
@@ -1008,6 +1033,25 @@ class TestBindDevNodesArguments(unittest.TestCase):
                     proc.stderr,
                 )
                 self.assertNotIn("mount --bind", calls)
+
+    def test_pinned_alias_unmounts_when_binding_changes_after_publication(self):
+        proc, calls = self.run_pinned_bind(replace_binding_on_mount=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(
+            "refusing nvidia0: PCI binding at 0000:01:00.0 changed since the rollback snapshot",
+            proc.stderr,
+        )
+        lines = calls.splitlines()
+        mount_index = next(i for i, line in enumerate(lines) if line.startswith("mount --bind "))
+        umount_index = next(i for i, line in enumerate(lines)
+                            if line.startswith("umount ") and line.endswith("/dev/nvidia0"))
+        self.assertLess(mount_index, umount_index)
+
+    def test_pinned_alias_publication_recheck_keeps_an_unchanged_binding(self):
+        proc, calls = self.run_pinned_bind()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("mount --bind", calls)
+        self.assertNotIn("umount", calls)
 
     def test_pinned_alias_rechecks_binding_after_rmapi_fallback_lookup(self):
         for check_bind in (False, True):
@@ -1334,6 +1378,39 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], mounted=("nvidia-uvm",), stale=stale)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(all(line.startswith("mountpoint ") for line in calls), calls)
+
+    def test_recovery_refuses_to_replace_another_managers_mount(self):
+        # The target was listed before alias replay; a mount that appeared
+        # afterwards belongs to another manager and must not be unmounted.
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm", "--recover"],
+                                    mounted=("nvidia-uvm",), foreign=("nvidia-uvm",),
+                                    rdev={"nvidia-uvm": "c3:1"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("cannot replace a mount that does not belong to this alias", proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls), calls)
+
+    def test_recovery_still_replaces_own_stale_alias_mount(self):
+        stale = {"nvidia-uvm": "/nvidia-rs-uvm//deleted"}
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm", "--recover"],
+                                    mounted=("nvidia-uvm",), stale=stale,
+                                    rdev={"nvidia-uvm": "c3:1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        mutations = [line for line in calls if not line.startswith("mountpoint ")]
+        self.assertEqual(len(mutations), 2, calls)
+        self.assertTrue(mutations[0].startswith("umount ") and mutations[0].endswith("/dev/nvidia-uvm"),
+                        calls)
+        self.assertTrue(mutations[1].startswith("mount --bind "), calls)
+
+    def test_bind_without_recovery_keeps_replacing_a_mismatched_alias_mount(self):
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"],
+                                    mounted=("nvidia-uvm",), foreign=("nvidia-uvm",),
+                                    rdev={"nvidia-uvm": "c3:1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        mutations = [line for line in calls if not line.startswith("mountpoint ")]
+        self.assertEqual(len(mutations), 2, calls)
+        self.assertTrue(mutations[0].startswith("umount ") and mutations[0].endswith("/dev/nvidia-uvm"),
+                        calls)
+        self.assertTrue(mutations[1].startswith("mount --bind "), calls)
 
     def test_stale_alias_is_replaced_on_bind_and_dropped_on_unbind(self):
         stale = {"nvidia-uvm": "/nvidia-rs-uvm//deleted"}
