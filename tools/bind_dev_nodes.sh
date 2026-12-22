@@ -9,7 +9,7 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only [ALIAS...]"
-    echo "       $0 --bind --only ALIAS [ALIAS...] --pin ALIAS=BDF,BINDING,PCI,MINOR"
+    echo "       $0 --bind --only ALIAS [ALIAS...] --recover [--pin ALIAS=BDF,BINDING,PCI,MINOR]"
     echo "       $0 --list-bound [--only ALIAS...] | -h | --help"
     echo "       $0 --check-bind --only ALIAS [ALIAS...] [--pin ALIAS=BDF,BINDING,PCI,MINOR]"
     echo "Default: --bind. --only binds caps only when control or UVM is selected."
@@ -39,6 +39,7 @@ case "$MODE" in
     *) usage >&2; exit 2 ;;
 esac
 SELECTIVE=0
+RECOVER=0
 declare -A SELECTED=()
 declare -A PINNED=()
 declare -A PIN_BDF=()
@@ -80,6 +81,10 @@ while [ "$#" -ne 0 ]; do
                 SELECTED["$1"]=1
                 shift
             done ;;
+        --recover)
+            [ "$MODE" = --bind ] && [ "$RECOVER" -eq 0 ] || { usage >&2; exit 2; }
+            RECOVER=1
+            shift ;;
         --pin)
             [ "$MODE" = --bind ] || [ "$MODE" = --check-bind ] || { usage >&2; exit 2; }
             [ "$#" -ge 2 ] || { usage >&2; exit 2; }
@@ -121,6 +126,20 @@ stale_alias_mount() {
         END { exit !(n == 1 && dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
 }
 
+# Recovery republishes aliases after the installer listed their targets. Only
+# this alias's own stale bind of its deleted source node may be replaced; a
+# mount installed by another manager after that listing fails closed instead
+# of being unmounted.
+recovery_owns_mount() {
+    local src=$1 dst=$2
+    [ "$RECOVER" -eq 0 ] && return 0
+    if stale_alias_mount "$dst" "$src"; then
+        return 0
+    fi
+    echo "refusing $dst: cannot replace a mount that does not belong to this alias" >&2
+    return 1
+}
+
 # Resolve the registered GPU minor for a pinned alias. install.sh's
 # registered_minor() uses the same procfs page first and falls back to RMAPI
 # CARD_INFO; the copy stays local because this helper is installed standalone as
@@ -150,7 +169,8 @@ gpu_registered_minor() {
 # Checks a GPU alias's pinned driver-link identity and PCI attributes.
 gpu_alias_identity_matches() {
     local alias=$1
-    local bdf=${PIN_BDF[$alias]} link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir
+    local bdf=${PIN_BDF[$alias]}
+    local link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir
     local binding pci vendor device subsystem_vendor subsystem_device
     if [ ! -e "$link" ]; then
         echo "refusing $alias: no PCI binding at $bdf" >&2
@@ -239,6 +259,7 @@ bind_one() {
         if [ "$dst_dev" = "$src_dev" ]; then
             return 0
         fi
+        recovery_owns_mount "$src" "$dst" || return 1
         umount "$dst" || return 1
     fi
     local created_stub=0
@@ -350,13 +371,15 @@ apply_devnode_policy_new() {
 ensure_major195_node() {
     local dst="$1"
     local minor="$2"
-    local hex_minor
+    local hex_minor src
     hex_minor=$(printf '%x' "$minor")
     if [ ! -L "$dst" ] && [ -c "$dst" ] && [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" = "c3:${hex_minor}" ]; then
         return 0
     fi
     ensure_devnode_policy_loaded || return 1
     if mountpoint -q "$dst" 2>/dev/null; then
+        src=$(alias_source "${dst##*/}") || return 1
+        recovery_owns_mount "$src" "$dst" || return 1
         umount "$dst" || return 1
     fi
     rm -f "$dst" || return 1
@@ -377,6 +400,19 @@ unbind_one() {
     if [ ! -L "$dst" ] && [ -f "$dst" ] && [ ! -s "$dst" ]; then
         rm -f "$dst" || return 1
     fi
+}
+
+# Recheck the pinned binding after publishing a GPU alias. A rebind that
+# raced the publication must not leave the alias pointing at a successor, so
+# unmount it and report failure.
+verify_published_gpu_alias() {
+    local alias=$1 dst=/dev/$1
+    [ -n "${PINNED[$alias]:-}" ] || return 0
+    gpu_alias_identity_matches "$alias" && return 0
+    if ! unbind_one "$dst"; then
+        echo "could not unmount $dst after its PCI binding changed" >&2
+    fi
+    return 1
 }
 
 case "$MODE" in
@@ -482,7 +518,13 @@ case "$MODE" in
                     record_alias_failure
                     continue
                 fi
-                ensure_major195_node "/dev/nvidia${idx}" "$idx" || record_alias_failure
+                if ! ensure_major195_node "/dev/nvidia${idx}" "$idx"; then
+                    record_alias_failure
+                    continue
+                fi
+                if ! verify_published_gpu_alias "nvidia${idx}"; then
+                    record_alias_failure
+                fi
             done
         else
             for src in "${gpu_sources[@]}"; do
@@ -496,7 +538,13 @@ case "$MODE" in
                     record_alias_failure
                     continue
                 fi
-                bind_one "$src" "/dev/nvidia${idx}" || record_alias_failure
+                if ! bind_one "$src" "/dev/nvidia${idx}"; then
+                    record_alias_failure
+                    continue
+                fi
+                if ! verify_published_gpu_alias "nvidia${idx}"; then
+                    record_alias_failure
+                fi
             done
         fi
         if selected nvidia-uvm; then

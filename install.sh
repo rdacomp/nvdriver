@@ -853,7 +853,7 @@ restore_prepared_devices() {
     fi
   done
   if [ "${#aliases_to_restore[@]}" -ne 0 ]; then
-    alias_bind_args=(--bind --only "${aliases_to_restore[@]}")
+    alias_bind_args=(--bind --only "${aliases_to_restore[@]}" --recover)
     for pin in "${alias_pins[@]}"; do
       alias_bind_args+=(--pin "$pin")
     done
