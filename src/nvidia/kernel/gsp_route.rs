@@ -6598,14 +6598,22 @@ fn pre_free_virtual_sparse(
     let res = g.mem.unsparsify_range(root, range.base, len);
     // Downgrade form (`dmaFreeMapping_GM107` unmap): FB flush, invalidate, L2 evict; any error leaves
     // the GPU possibly still walking the cleared entries, so the reservation is retained.
-    let flushed = g.flush_and_invalidate(root, true).is_ok();
-    if res.is_err() || !flushed {
+    let (flush_ok, tlb_ok, flushed) = g.downgrade_flush_steps(root);
+    if res.is_err() || flushed.is_err() {
         // Restore sparse PDE/PTE entries on the retained `FLAG_SPARSE` object so subsequent
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
         // reservation remains live awaiting a retry.
         let _ = g.mem.sparsify_range(root, range.base, len); // preflight-allow: best-effort restore; failure already returned, reservation retained
-        // Publish the restore; after a stuck flush or invalidate this waits only the short retry limit.
-        let _ = g.flush_for_release(root); // preflight-allow: best-effort publish; failure already returned, reservation retained
+        // Publish the restore without repeating a step that already failed: a stuck FB flush (on GH100 and
+        // GB10x a GSP control with the full RPC limit) is replaced by the BAR1 WC drain.
+        if flush_ok {
+            let _ = g.fb_flush(); // preflight-allow: best-effort publish; failure already returned, reservation retained
+        } else {
+            let _ = g.mem.drain_bar1_wc(); // preflight-allow: best-effort publish; failure already returned, reservation retained
+        }
+        if tlb_ok {
+            let _ = g.mem.tlb_invalidate(root); // preflight-allow: best-effort publish; failure already returned, reservation retained
+        }
         Some(if res.is_err() {
             ST_NO_MEMORY
         } else {

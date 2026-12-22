@@ -1059,7 +1059,7 @@ pub(crate) fn retry_unretired_vas_scoped(g: &mut Ga10xGpu, root: u64, space_id: 
     if root == 0 {
         return false;
     }
-    if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+    if g.flush_for_release(root).is_err() {
         return false;
     }
     let n = g.objs.unretired_vas.len();
@@ -4428,6 +4428,21 @@ mod tests {
                 assert!(!g.mem.test_page_used(BUF + 0x1000), "{stuck:#x}");
             });
         }
+    }
+
+    #[test]
+    fn a_scoped_retry_evicts_l2_like_the_release_it_retries() {
+        use crate::ga10x_mem::test_regs::{evicts, set_stuck};
+        with_space(0x0007_0014, |g| {
+            media_chan(g);
+            g.prepare_cached_sysmem_map().unwrap();
+            set_stuck(fw::VF_MMU_INVALIDATE);
+            assert!(!release_kernel_vas(g, CLIENT, SPACE));
+            set_stuck(0);
+            assert!(retry_unretired_vas_scoped(g, ROOT, 0));
+            assert_eq!(evicts(), 1);
+            assert!(!g.mem.test_page_used(ROOT));
+        });
     }
 
     #[test]

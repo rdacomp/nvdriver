@@ -2793,12 +2793,25 @@ impl Ga10xGpu {
     /// GH100, GB100 and GB102 a GSP control with its own reply limit).
     // shortcut: one flag per GPU, not per mapping; track it per mapping if unmap cost shows up.
     fn downgrade_flush(&mut self, pdb: u64, membar: bool, retry: bool) -> Result<(), i32> {
+        self.downgrade_steps(pdb, membar, retry).2
+    }
+
+    /// [`Self::flush_and_invalidate`] in its downgrade form, also saying whether the FB flush and the invalidate
+    /// each completed, for a caller that republishes entries it restores on an error.
+    #[inline(never)]
+    pub(crate) fn downgrade_flush_steps(&mut self, pdb: u64) -> (bool, bool, Result<(), i32>) {
+        self.downgrade_steps(pdb, self.mem.rm_downgrade_membar, false)
+    }
+
+    fn downgrade_steps(&mut self, pdb: u64, membar: bool, retry: bool) -> (bool, bool, Result<(), i32>) {
         let flushed = self.fb_flush_within(retry);
-        flushed.and(self.mem.tlb_invalidate_inner(pdb, membar, retry))?;
-        if self.mem.l2_cached_sysmem.load(Ordering::Relaxed) {
-            self.flush_l2_sysmem()?;
+        let invalidated = self.mem.tlb_invalidate_inner(pdb, membar, retry);
+        let (f, i) = (flushed.is_ok(), invalidated.is_ok());
+        let mut all = flushed.and(invalidated);
+        if all.is_ok() && self.mem.l2_cached_sysmem.load(Ordering::Relaxed) {
+            all = self.flush_l2_sysmem();
         }
-        Ok(())
+        (f, i, all)
     }
 }
 
