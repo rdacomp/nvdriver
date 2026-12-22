@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host tests for tools/nv_rs_logd.py (incremental drain, rotation, budget) and tools/nv_rs_timeline.py."""
+import errno
 import glob
 import gzip
 import json
@@ -284,6 +285,44 @@ class Drain(unittest.TestCase):
         self.assertEqual([(ts, s, a) for _, ts, s, a in recs], packed.written[first:])
         gpu.close()
 
+    def test_saved_timestamp_overwritten_by_an_unpublished_or_new_record_is_no_restart(self):
+        def in_flight(ring, saved_put):  # firmware wrote the slot, `put` is not published yet
+            ring.slots[(saved_put - 1) % ring.cap] = 0xABC
+
+        def published(ring, saved_put):  # `put` passed the slot after the poll had read the header
+            while ring.put - ring.cap < saved_put + 3:
+                ring.record(0x3000, [1])
+        for size, late in ((0x10000, in_flight), (0x10000, published), (0x2000, published)):
+            with self.subTest(size=size, late=late.__name__), \
+                    tempfile.TemporaryDirectory(dir=self.dir) as sub:
+                self.path = os.path.join(sub, "gsp_logs")
+                ring = Ring("LOGRM", size // 8 - 1, True)
+                gpu = self.gpu()
+                for i in range(5):
+                    ring.record(0x1000, [i])
+                write_stream(self.path, [ring])
+                self.assertEqual(len(parsed(gpu.poll())[0]), 5)
+                saved_put = ring.put
+                while ring.put + 3 - ring.cap < saved_put - 1:  # the slot is still below the published `put`
+                    ring.record(0x2000, [2])
+                write_stream(self.path, [ring])
+                read, hooked = gpu.pread, []
+
+                def pread(n, off, exact=True):
+                    if n == 8 and not hooked:  # the first read after the header
+                        hooked.append(off)
+                        late(ring, saved_put)
+                        write_stream(self.path, [ring])
+                    return read(n, off, exact)
+                gpu.pread = pread
+                _, notes = parsed(gpu.poll())
+                self.assertTrue(hooked)
+                # counted from the saved position, not from 0 as after a restart
+                lap = ring.put - ring.cap + (g.RECORD_MAX_QWORDS if size in g.LIVE_RING_BYTES else 0)
+                skipped = [int(n.split("# ")[1].split()[0]) for n in notes if "overwritten" in n]
+                self.assertEqual(skipped, [lap - saved_put])
+                gpu.close()
+
     def test_lap_beyond_put_is_not_charged_twice(self):
         packed, _ = self.rings()
         gpu = self.gpu()
@@ -453,6 +492,20 @@ class RotationBudget(unittest.TestCase):
         finally:
             os.umask(old)
 
+    def test_output_does_not_follow_a_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "target")
+            with open(target, "w") as f:
+                f.write("keep\n")
+            os.chmod(target, 0o644)
+            out = os.path.join(root, "out")
+            os.makedirs(out)
+            os.symlink(target, os.path.join(out, "current.log"))
+            with self.assertRaises(OSError) as e:
+                d.Segments(out, "gsp", 300, lambda: None)
+            self.assertEqual(e.exception.errno, errno.ELOOP)
+            self.assertEqual(os.stat(target).st_mode & 0o777, 0o644)
+
     def test_budget_runs_between_rotations(self):
         with tempfile.TemporaryDirectory() as root:
             old = os.path.join(root, "gsp-old.log.zst")
@@ -499,7 +552,7 @@ class Timeline(unittest.TestCase):
                 f.write("\n".join(lines[:2]) + "\n")
             with open(os.path.join(gdir, "current.log"), "w") as f:
                 f.write("\n".join(lines[2:]) + "\n")
-            gsp, clock = tl.gsp_events(gdir)
+            gsp, clock = tl.gsp_events_for_members([gdir])
             self.assertEqual([t for t, _ in gsp], [1_000_000 + i * 10_000_000 + 10**12 + 10**6 for i in range(4)])
             self.assertEqual(set(clock), {wall_minus_mono})
             # a trace event between GSP records 1 and 2, in CLOCK_MONOTONIC seconds
@@ -533,14 +586,14 @@ class Timeline(unittest.TestCase):
             with open(p, "w") as f:
                 for host, gsp in rows:
                     f.write(f"{d.iso_ns(host)} 1 {gsp} LOGRM site 0x1\n")
-            events, _ = tl.gsp_events(p)
+            events, _ = tl.gsp_events_for_members([p])
             self.assertEqual([t for t, _ in events], [10**12 + 5 * 10**9, 10**12 + 8 * 10**9,
                                                       10**12 + 8 * 10**9 - 1000, 2 * 10**12 + 4])
             # a reset that steps GSP time back by only half a second is a new boot too
             with open(p, "w") as f:
                 for host, gsp in ((3 * 10**12, 10 * 10**9), (3 * 10**12 + 10**9, 95 * 10**8)):
                     f.write(f"{d.iso_ns(host)} 1 {gsp} LOGRM site 0x1\n")
-            events, _ = tl.gsp_events(p)
+            events, _ = tl.gsp_events_for_members([p])
             self.assertEqual([t for t, _ in events], [3 * 10**12, 3 * 10**12 + 10**9])
 
     def test_trace_clock_per_host_boot(self):
@@ -550,7 +603,7 @@ class Timeline(unittest.TestCase):
             with open(p, "w") as f:
                 for wall, mono in ((10**15, 10**12), (10**15 + 10**9, 10**12 + 10**9), (2 * 10**15, 5 * 10**12)):
                     f.write(f"{d.iso_ns(wall)} {mono} - - # note\n")
-            _, clock = tl.gsp_events(p)
+            _, clock = tl.gsp_events_for_members([p])
             with self.assertRaises(SystemExit):
                 tl.trace_offset(clock)
             # one boot, slewed by NTP: its median
@@ -561,12 +614,8 @@ class Timeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with open(os.path.join(root, "current.log"), "w") as f:
                 f.write(f"{d.iso_ns(10**15)} 1 5 LOGRM site 0x1\n")
-            real = tl.gsp_files
-            tl.gsp_files = lambda path: [os.path.join(root, "gsp-1.log.gz")] + real(path)
-            try:
-                events, _ = tl.gsp_events(root)
-            finally:
-                tl.gsp_files = real
+            with unittest.mock.patch.object(tl, "_list_gsp_dir", lambda path: [os.path.join(root, "gsp-1.log")]):
+                events, _ = tl.gsp_events_for_members([root])
             self.assertEqual(len(events), 1)
 
     def test_parse_time(self):
@@ -577,30 +626,45 @@ class Timeline(unittest.TestCase):
         self.assertEqual(tl.parse_time_ns("1970-01-01T00:00:01.000000007Z"), 1_000_000_007)
         self.assertEqual(tl.parse_time_ns(d.iso_ns(1_765_000_000_123_456_789)), 1_765_000_000_123_456_789)
 
-    def test_rotation_during_listing_is_retried(self):
-        with tempfile.TemporaryDirectory() as root:
-            cur = os.path.join(root, "current.log")
-            with open(cur, "w") as f:
-                f.write(f"{d.iso_ns(10**15)} 1 5 LOGRM site 0x1\n")
-            rotated = os.path.join(root, "gsp-20260101T000000.000000000Z.log")
-            real = tl._list_gsp_dir
-            calls = [0]
+    def test_rotation_and_compression_while_reading_lose_nothing(self):
+        def line(i):
+            return f"{d.iso_ns(10**15 + i)} {i} {i} LOGRM site 0x{i}\n"
 
-            def racing(path):
-                calls[0] += 1
-                if calls[0] == 1:
-                    os.rename(cur, rotated)
-                    with open(cur, "w") as f:
-                        f.write(f"{d.iso_ns(10**15 + 10)} 2 6 LOGRM site 0x2\n")
-                return real(path)
-            tl._list_gsp_dir = racing
-            try:
-                events, _ = tl.gsp_events(root)
-            finally:
-                tl._list_gsp_dir = real
-            texts = " ".join(t for _, t in events)
-            self.assertIn("site 0x1", texts)
-            self.assertIn("site 0x2", texts)
+        def rotate(root, compress):
+            cur, rotated = os.path.join(root, "current.log"), os.path.join(root, "gsp-20260102T000000.000000000Z.log")
+            os.rename(cur, rotated)
+            with open(cur, "w") as f:
+                f.write(line(3))
+            if compress:
+                d.compress(rotated)
+
+        # at each point where the daemon can act between two steps of the reader: before a listing or an open
+        for compress in (False, True):
+            for step in range(4):
+                with self.subTest(compress=compress, step=step), tempfile.TemporaryDirectory() as root:
+                    old = os.path.join(root, "gsp-20260101T000000.000000000Z.log")
+                    for path, i in ((old, 1), (os.path.join(root, "current.log"), 2)):
+                        with open(path, "w") as f:
+                            f.write(line(i))
+                    calls = [0]
+
+                    def racing(real):
+                        def call(path):
+                            if calls[0] == step:
+                                calls[0] += 1  # before the daemon's own work
+                                if compress:
+                                    d.compress(old)
+                                rotate(root, compress)
+                            else:
+                                calls[0] += 1
+                            return real(path)
+                        return call
+                    with unittest.mock.patch.object(tl, "_list_gsp_dir", racing(tl._list_gsp_dir)), \
+                            unittest.mock.patch.object(tl, "open_text", racing(tl.open_text)):
+                        events, _ = tl.gsp_events_for_members([root])
+                    self.assertGreater(calls[0], step)
+                    sites = [t.split("site ")[1] for _, t in events]
+                    self.assertEqual(sites, ["0x1", "0x2", "0x3"])
 
     def test_same_gpu_files_share_one_offset(self):
         with tempfile.TemporaryDirectory() as root:
@@ -613,11 +677,11 @@ class Timeline(unittest.TestCase):
                 f.write(f"{d.iso_ns(101 * 10**9)} 1 {1 * 10**9} LOGRM site 0x1\n")
             with open(b, "w") as f:
                 f.write(f"{d.iso_ns(110 * 10**9)} 1 {2 * 10**9} LOGRM site 0x2\n")
-            directory, _ = tl.gsp_events(gdir)
+            directory, _ = tl.gsp_events_for_members([gdir])
             grouped, _ = tl.gsp_events_for_members([a, b])
             self.assertEqual([t for t, _ in grouped], [t for t, _ in directory])
             self.assertEqual([t for t, _ in grouped], [101 * 10**9, 102 * 10**9])
-            alone_b, _ = tl.gsp_events(b)
+            alone_b, _ = tl.gsp_events_for_members([b])
             self.assertEqual([t for t, _ in alone_b], [110 * 10**9])
 
     def test_compressing_segment_is_listed_once(self):
@@ -630,10 +694,8 @@ class Timeline(unittest.TestCase):
                 f.write(line)
             with open(os.path.join(root, "current.log"), "w") as f:
                 f.write("")
-            files = tl.gsp_files(root)
-            listed = [p for p in files if os.path.basename(p).startswith("gsp-20260101")]
-            self.assertEqual(listed, [raw + ".gz"])
-            events, _ = tl.gsp_events(root)
+            self.assertEqual(tl._list_gsp_dir(root), [raw])
+            events, _ = tl.gsp_events_for_members([root])
             self.assertEqual(len(events), 1)
 
     def test_host_monotonic_reset_starts_new_offset(self):
@@ -646,7 +708,7 @@ class Timeline(unittest.TestCase):
             with open(p, "w") as f:
                 for wall, mono, gsp in rows:
                     f.write(f"{d.iso_ns(wall)} {mono} {gsp} LOGRM site 0x1\n")
-            events, _ = tl.gsp_events(p)
+            events, _ = tl.gsp_events_for_members([p])
             self.assertEqual([t for t, _ in events], [10**12 + 8 * 10**9, 2 * 10**12 + 9 * 10**9])
 
 

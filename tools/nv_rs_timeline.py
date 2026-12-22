@@ -35,7 +35,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from nv_rs_logd import iso_ns  # noqa: E402
+from nv_rs_logd import COMPRESSED, iso_ns  # noqa: E402
 
 TRACE_LINE = re.compile(r"^\s*(?P<task>.+?)\s+\[(?P<cpu>\d+)\]\s+(?:\S+\s+)?(?P<ts>\d+\.\d+):\s+(?P<rest>.*)$")
 
@@ -72,54 +72,50 @@ def open_text(path):
         return f.read().splitlines()
 
 
-def _stat_id(path):
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return None
-    return st.st_ino, st.st_mtime_ns, st.st_size
-
-
 def _logical_gsp_seg(path):
     """The uncompressed segment name: `gsp-….log.gz` and `gsp-….log.zst` share `gsp-….log`."""
-    for ext in (".zst", ".gz"):
+    for ext in COMPRESSED:
         if path.endswith(ext):
             return path.removesuffix(ext)
     return path
 
 
 def _list_gsp_dir(path):
-    """Rotated segments (compressed, or still uncompressed during rotation) then `current.log`.
-
-    `compress()` publishes the archive before it removes the source, so both names can exist. Each
-    logical segment is listed once: the completed archive when it is there, otherwise the raw file."""
-    chosen = {}
-    for p in glob.glob(os.path.join(path, "gsp-*.log")) + glob.glob(os.path.join(path, "gsp-*.log.*")):
-        key = _logical_gsp_seg(p)
-        prev = chosen.get(key)
-        if prev is None or (prev == key and p != key):
-            chosen[key] = p
-    segs = [chosen[k] for k in sorted(chosen)]
-    cur = os.path.join(path, "current.log")
-    return segs, cur
+    """Logical names of the rotated segments, compressed or not (during a compression both files exist)."""
+    names = glob.glob(os.path.join(path, "gsp-*.log")) + glob.glob(os.path.join(path, "gsp-*.log.*"))
+    return sorted({_logical_gsp_seg(p) for p in names})
 
 
-def gsp_files(path):
+def _read_gsp_file(path):
+    """Lines of a segment or `current.log`. The daemon publishes a segment's archive before it removes the raw
+    file, so when `path` is gone its other forms are tried; without one the budget deleted the segment."""
+    seg = _logical_gsp_seg(path)
+    for p in dict.fromkeys((path, seg, *(seg + ext for ext in COMPRESSED))):
+        try:
+            return open_text(p)
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            if os.path.exists(p):
+                raise
+    print(f"nv_rs_timeline: {path}: deleted while reading (budget), skipped", file=sys.stderr)
+    return []
+
+
+def gsp_texts(path):
+    """{logical file: lines} of one nv_rs_logd.py directory or file. `current.log` is read after the segments and
+    again while a rotation made a new segment since, so each record is in exactly one of them."""
     if not os.path.isdir(path):
-        return [path]
-    last = None
-    files = []
-    for _ in range(16):
-        before = _stat_id(os.path.join(path, "current.log"))
-        segs, cur = _list_gsp_dir(path)
-        files = segs + ([cur] if os.path.exists(cur) else [])
-        after_segs, _ = _list_gsp_dir(path)
-        after = _stat_id(cur)
-        snap = (tuple(segs), tuple(after_segs), before, after)
-        if snap == last or (segs == after_segs and before == after):
-            return files
-        last = snap
-    return files
+        return {_logical_gsp_seg(path): _read_gsp_file(path)}
+    texts, cur = {}, os.path.join(path, "current.log")
+    while True:
+        for seg in _list_gsp_dir(path):
+            if seg not in texts:
+                texts[seg] = _read_gsp_file(seg)
+        try:
+            newest = open_text(cur)
+        except FileNotFoundError:  # not there yet, or between the two steps of a rotation
+            newest = []
+        if texts.keys() >= set(_list_gsp_dir(path)):
+            return {**texts, cur: newest}
 
 
 def gsp_gpu_key(path):
@@ -128,30 +124,22 @@ def gsp_gpu_key(path):
     return path if os.path.isdir(path) else os.path.dirname(path)
 
 
-def gsp_rows(path, label):
-    """Raw (wall, gsp, mono, text) rows of one directory or file, and its (wall - mono) samples."""
+def gsp_rows(f, text, label):
+    """Raw (wall, gsp, mono, text) rows of one file's lines, and its (wall - mono) samples."""
     rows, clock = [], []
-    for f in gsp_files(path):
-        try:
-            text = open_text(f)
-        except (FileNotFoundError, subprocess.CalledProcessError):
-            if os.path.exists(f):
-                raise
-            print(f"nv_rs_timeline: {f}: deleted while reading (budget), skipped", file=sys.stderr)
+    for n, line in enumerate(text, 1):
+        cols = line.split(" ", 4)
+        if len(cols) < 4:
             continue
-        for n, line in enumerate(text, 1):
-            cols = line.split(" ", 4)
-            if len(cols) < 4:
-                continue
-            try:
-                wall, mono = parse_time_ns(cols[0]), int(cols[1])
-                gsp = None if cols[2] == "-" else int(cols[2])
-            except ValueError as e:
-                print(f"nv_rs_timeline: {f}:{n}: skipped ({e})", file=sys.stderr)
-                continue
-            clock.append(wall - mono)
-            rows.append((wall, gsp, mono, f"gsp    {label} {cols[3]} " + (f"gsp={gsp} " if gsp is not None else "")
-                         + (cols[4] if len(cols) > 4 else "")))
+        try:
+            wall, mono = parse_time_ns(cols[0]), int(cols[1])
+            gsp = None if cols[2] == "-" else int(cols[2])
+        except ValueError as e:
+            print(f"nv_rs_timeline: {f}:{n}: skipped ({e})", file=sys.stderr)
+            continue
+        clock.append(wall - mono)
+        rows.append((wall, gsp, mono, f"gsp    {label} {cols[3]} " + (f"gsp={gsp} " if gsp is not None else "")
+                     + (cols[4] if len(cols) > 4 else "")))
     return rows, clock
 
 
@@ -189,13 +177,6 @@ def gsp_events_from_rows(rows):
     return [(wall if b is None else gsp + best[b], text) for (wall, gsp, _, text), b in zip(rows, offsets)]
 
 
-def gsp_events(path):
-    """(host ns, text) per line of one nv_rs_logd.py directory or file, and its (wall - mono) samples."""
-    label = os.path.basename(os.path.normpath(path)) if os.path.isdir(path) else os.path.basename(path)
-    rows, clock = gsp_rows(path, label)
-    return gsp_events_from_rows(rows), clock
-
-
 def gsp_gpu_groups(paths):
     """`--gsp` arguments keyed by GPU directory, in first-seen order."""
     groups = collections.OrderedDict()
@@ -208,23 +189,13 @@ def gsp_events_for_members(members):
     """Events of one GPU from one or more directory/file arguments, with a shared per-boot offset."""
     key = gsp_gpu_key(members[0])
     label = os.path.basename(key.rstrip(os.sep)) or key
-    files, seen, current = [], set(), None
-    for p in members:
-        for f in gsp_files(p):
-            af = os.path.abspath(f)
-            if af in seen:
-                continue
-            seen.add(af)
-            if os.path.basename(f) == "current.log":
-                current = f
-            else:
-                files.append(f)
-    files.sort()
-    if current:
-        files.append(current)
+    texts = {}
+    # the directory last: its snapshot replaces a file given beside it, which a rotation may have moved since
+    for p in sorted(members, key=os.path.isdir):
+        texts.update((os.path.abspath(f), text) for f, text in gsp_texts(p).items())
     rows, clock = [], []
-    for f in files:
-        part, samples = gsp_rows(f, label)
+    for f in sorted(texts, key=lambda f: (os.path.basename(f) == "current.log", f)):
+        part, samples = gsp_rows(f, texts[f], label)
         rows += part
         clock += samples
     return gsp_events_from_rows(rows), clock
