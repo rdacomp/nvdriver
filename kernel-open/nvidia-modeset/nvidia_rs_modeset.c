@@ -2294,20 +2294,16 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 	if (!dev)
 		return;
 	mutex_lock(&nv_rs_kms_lock);
-	/* Removal already ended this GPU's cleanup; the next device on the gpu_id may be another GPU. */
-	if (dev->gpu_removed) {
-		kms_dp_log_dropped_cleanup(dev->gpu_id, dev->dsc_teardown_sink_mask,
-					   dev->dsc_teardown_fec_mask,
-					   dev->dsc_teardown_fec_ready_mask,
-					   dev->dsc_pending_power_off_mask);
-		exclude_mask = 0U;
-	} else {
-		sink = dev->dsc_teardown_sink_mask & ~exclude_mask;
-		fec = dev->dsc_teardown_fec_mask & ~exclude_mask;
-		fec_ready = dev->dsc_teardown_fec_ready_mask & ~exclude_mask;
-		power_off = dev->dsc_pending_power_off_mask & ~exclude_mask;
+	sink = dev->dsc_teardown_sink_mask & ~exclude_mask;
+	fec = dev->dsc_teardown_fec_mask & ~exclude_mask;
+	fec_ready = dev->dsc_teardown_fec_ready_mask & ~exclude_mask;
+	power_off = dev->dsc_pending_power_off_mask & ~exclude_mask;
+	/* Removal already ended this GPU's cleanup; the next device on the gpu_id may be another
+	 * GPU.  The excluded (unquiesced) masks stay: they gate a reopen through the retained record. */
+	if (dev->gpu_removed)
+		kms_dp_log_dropped_cleanup(dev->gpu_id, sink, fec, fec_ready, power_off);
+	else
 		kms_dp_retain_masks_locked(dev->gpu_id, sink, fec, fec_ready, power_off);
-	}
 	dev->dsc_teardown_sink_mask &= exclude_mask;
 	dev->dsc_teardown_fec_mask &= exclude_mask;
 	dev->dsc_teardown_fec_ready_mask &= exclude_mask;
@@ -3546,6 +3542,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
 					ret->gpu_id = dev->gpu_id;
 					ret->h_client = h_client;
+					/* a removed GPU's masks only gate a reopen, never replay */
+					ret->gpu_removed = dev->gpu_removed;
 					ret->unquiesced_sink_mask =
 						dev->dsc_teardown_sink_mask & unquiesced_mask;
 					ret->unquiesced_fec_mask =

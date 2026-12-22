@@ -2842,6 +2842,45 @@ int main(void) {{
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == (0x0800U | 0x2000U));
     assert(nv_rs_retained_dsc_cleanups[0].power_off_mask == (0x0800U | 0x2000U));
 
+    /* Case 4b: Case 4 on a removed GPU.  Nothing is published for its gpu_id, but the
+     * record keeps the unquiesced 0x2000 to gate a reopen until RM confirms the root free. */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    mock_idle_ok = false;
+    mock_free_nvdisp_st = 0x1fU;
+    mock_free_root_st = 0x56U;
+    mock_teardown_ok = false;
+    mock_power_off_rc = 0;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    struct nv_rs_kms_device *d4b = make_dev(bar0, &pb);
+    d4b->gpu_removed = true;
+    d4b->core_pb.os_handle = (void *)0xdead0002ULL;
+    d4b->heads[0].hw_active = true;
+    d4b->heads[0].hw_detach_pending = true;
+    d4b->heads[0].hw_dsc_enabled = true;
+    d4b->heads[0].hw_dpy_id = 0x2000U;
+    d4b->dsc_teardown_sink_mask = 0x0800U;
+    d4b->dsc_pending_power_off_mask = 0x0800U | 0x2000U;
+    kms_close_device(d4b);
+    assert(!list_empty(&nv_rs_retained_session_list));
+    {{
+        struct nv_rs_kms_retained_session *r4b;
+        u32 n4b = 0U;
+
+        list_for_each_entry(r4b, &nv_rs_retained_session_list, link) {{
+            assert(r4b->gpu_removed && r4b->unquiesced_power_off_mask == 0x2000U);
+            n4b++;
+        }}
+        assert(n4b == 1U);
+    }}
+    for (u32 ri = 0U; ri < NV_RS_KMS_MAX_RETAINED_DSC; ri++)
+        assert(!nv_rs_retained_dsc_cleanups[ri].active);
+    mock_free_root_st = 0x57U;
+    kms_retire_retained_sessions(0x10U, true);
+    assert(list_empty(&nv_rs_retained_session_list));
+    for (u32 ri = 0U; ri < NV_RS_KMS_MAX_RETAINED_DSC; ri++)
+        assert(!nv_rs_retained_dsc_cleanups[ri].active);
+
     /* Case 5 (Minor C4IM9 + C4IMv + C5Pjq + C5tMd): Seed BOTH DSC cleanup and pending OFF
      * for 0x4000; close runs DSC teardown FIRST (succeeds), THEN attempts exactly one OFF to
      * 0x4000, and when OFF fails, retains ONLY the OFF bit (sink_mask == 0)! */
@@ -5188,6 +5227,21 @@ int main(void) {
             exe = Path(tmp) / 'probe'
             subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(exe)], input=harness+helper+main, text=True, check=True)
             subprocess.run([str(exe)], check=True)
+
+
+class AdoptedBootRoomTests(unittest.TestCase):
+    def test_adopted_boot_reserves_detach_and_the_largest_follow_up(self):
+        import re
+        source = MODESET_SOURCE.read_text()
+        follow = re.search(r"if \(!adopted && !nvdisp_pb_make_room\(core_ctrl, &dev->core_pb, &dev->core_put,\s*"
+                           r"hs->pending_dsc_plan\.dsc_enabled \? (\d+)U : (\d+)U\)\)", source)
+        adopted = re.search(r"/\* Reserve detach \(80\) plus the largest follow-up \((\d+)\) before blanking\. \*/\s*"
+                            r"if \(!nvdisp_pb_make_room\(core_ctrl, &dev->core_pb, &dev->core_put, (\d+)U\)\)", source)
+        self.assertIsNotNone(follow)
+        self.assertIsNotNone(adopted)
+        largest = max(int(follow.group(1)), int(follow.group(2)))
+        self.assertEqual(int(adopted.group(1)), largest)
+        self.assertEqual(int(adopted.group(2)), 80 + largest)
 
 
 if __name__ == "__main__":
