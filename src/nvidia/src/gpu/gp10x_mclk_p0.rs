@@ -1517,8 +1517,8 @@ pub enum TeardownOutcome {
     MclkRestoreFailed(NvStatus),
     /// The memory clock did not read back at P8. The rail was left raised.
     MclkNotAtP8,
-    /// DRAM is at P8 but the core clock or the voltage restore failed. After a failed clock
-    /// restore the rail was left raised.
+    /// DRAM is at P8 but the core clock, baseline rail raise or voltage restore failed.
+    /// After a failed clock restore the rail was left raised.
     CoreRestoreFailed(NvStatus),
 }
 
@@ -1540,6 +1540,10 @@ pub struct TeardownFlags<'a> {
     /// The bookkeeping says DRAM was left at P0 by a failure that predates this teardown.
     /// The registers have the last word: see `teardown_last_resort` step 1.
     pub retry_mclk: bool,
+    /// The core FLLs are below the baseline, so the baseline FLL request is ascending
+    /// and the rail may still be parked below the baseline: raise and verify the baseline
+    /// rail before that request (step 3).
+    pub restore_rail_before_clock: bool,
     pub clock_changed: &'a mut bool,
     pub voltage_changed: &'a mut bool,
 }
@@ -1554,18 +1558,31 @@ pub struct TeardownFlags<'a> {
 ///    and SEQ3 was only ever observed from P0. Without a positive P0 reading no script
 ///    runs and step 2 decides.
 /// 2. Read the memory clock back. Anything other than a positive P8 reading stops here.
-/// 3. Only then lower the core clocks and the logic rail to the boot point, clocks first
+/// 3. When `restore_rail_before_clock` is set, raise and verify the baseline rail before
+///    the ascending baseline FLL request (voltage before frequency); a failed rail restore
+///    stops here without requesting the higher FLL clocks.
+/// 4. Only then restore the core clocks and the logic rail to the boot point, clocks first
 ///    (`gp107_clock_transition::restore_clock_and_voltage`); a failed clock restore stops
 ///    here.
 ///
 /// The rail is therefore never lowered while the memory clock may be above P8 or the core
-/// clocks may be above the boot point.
-pub fn teardown_last_resort<Ctx, MclkAtP0, RestoreMclk, MclkAtP8, RestoreClock, RestoreVoltage>(
+/// clocks may be above the boot point, and an ascending FLL request never runs under a
+/// parked below-baseline rail.
+pub fn teardown_last_resort<
+    Ctx,
+    MclkAtP0,
+    RestoreMclk,
+    MclkAtP8,
+    RestoreRail,
+    RestoreClock,
+    RestoreVoltage,
+>(
     ctx: &mut Ctx,
     flags: TeardownFlags<'_>,
     mclk_at_p0: MclkAtP0,
     restore_mclk: RestoreMclk,
     mclk_at_p8: MclkAtP8,
+    restore_rail: RestoreRail,
     restore_clock: RestoreClock,
     restore_voltage: RestoreVoltage,
 ) -> TeardownOutcome
@@ -1573,6 +1590,7 @@ where
     MclkAtP0: FnOnce(&mut Ctx) -> bool,
     RestoreMclk: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
     MclkAtP8: FnOnce(&mut Ctx) -> bool,
+    RestoreRail: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
     RestoreClock: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
     RestoreVoltage: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
 {
@@ -1586,6 +1604,11 @@ where
     }
     if !mclk_at_p8(ctx) {
         return TeardownOutcome::MclkNotAtP8;
+    }
+    if flags.restore_rail_before_clock {
+        if let Err(status) = restore_rail(ctx) {
+            return TeardownOutcome::CoreRestoreFailed(status);
+        }
     }
     match super::gp107_clock_transition::restore_clock_and_voltage(
         ctx,
@@ -2996,29 +3019,34 @@ mod tests {
         at_p8: bool,
         core: Result<(), NvStatus>,
         voltage: Result<(), NvStatus>,
-    ) -> (TeardownOutcome, [&'static str; 5], usize, bool, bool) {
+    ) -> (TeardownOutcome, [&'static str; 6], usize, bool, bool) {
         teardown_from(
             transport_failed,
             retry_mclk,
             true,
             mclk,
             at_p8,
+            false,
+            Ok(()),
             core,
             voltage,
         )
     }
 
     /// As `teardown`, with the P0 reading that gates the script replay given explicitly.
+    #[allow(clippy::too_many_arguments)]
     fn teardown_from(
         transport_failed: bool,
         retry_mclk: bool,
         at_p0: bool,
         mclk: Result<(), NvStatus>,
         at_p8: bool,
+        restore_rail_before_clock: bool,
+        rail: Result<(), NvStatus>,
         core: Result<(), NvStatus>,
         voltage: Result<(), NvStatus>,
-    ) -> (TeardownOutcome, [&'static str; 5], usize, bool, bool) {
-        let mut events = [""; 5];
+    ) -> (TeardownOutcome, [&'static str; 6], usize, bool, bool) {
+        let mut events = [""; 6];
         let mut n = 0usize;
         let mut clock_changed = true;
         let mut voltage_changed = true;
@@ -3027,6 +3055,7 @@ mod tests {
             TeardownFlags {
                 transport_failed,
                 retry_mclk,
+                restore_rail_before_clock,
                 clock_changed: &mut clock_changed,
                 voltage_changed: &mut voltage_changed,
             },
@@ -3044,6 +3073,11 @@ mod tests {
                 ev[**len] = "readback";
                 **len += 1;
                 at_p8
+            },
+            |(ev, len)| {
+                ev[**len] = "rail";
+                **len += 1;
+                rail
             },
             |(ev, len)| {
                 ev[**len] = "core";
@@ -3104,15 +3138,33 @@ mod tests {
     fn teardown_replays_the_scripts_only_from_a_positive_p0_readback() {
         // A restore that failed after SEQ3 left the flag set with DRAM already at P8: no
         // script runs and the P8 readback lets the rail down.
-        let (outcome, events, n, clock_changed, voltage_changed) =
-            teardown_from(false, true, false, Ok(()), true, Ok(()), Ok(()));
+        let (outcome, events, n, clock_changed, voltage_changed) = teardown_from(
+            false,
+            true,
+            false,
+            Ok(()),
+            true,
+            false,
+            Ok(()),
+            Ok(()),
+            Ok(()),
+        );
         assert_eq!(outcome, TeardownOutcome::Restored);
         assert_eq!(&events[..n], &["phase", "readback", "core", "voltage"]);
         assert!(!clock_changed && !voltage_changed);
 
         // The same failure with DRAM at P5 (or unreadable): no script, and the rail stays.
-        let (outcome, events, n, clock_changed, voltage_changed) =
-            teardown_from(false, true, false, Ok(()), false, Ok(()), Ok(()));
+        let (outcome, events, n, clock_changed, voltage_changed) = teardown_from(
+            false,
+            true,
+            false,
+            Ok(()),
+            false,
+            false,
+            Ok(()),
+            Ok(()),
+            Ok(()),
+        );
         assert_eq!(outcome, TeardownOutcome::MclkNotAtP8);
         assert_eq!(&events[..n], &["phase", "readback"]);
         assert!(clock_changed && voltage_changed);
@@ -3140,6 +3192,93 @@ mod tests {
         assert!(!mclk_reads_p0(2, 0xbadf_3201, 0x0e5f_1000, 0x0001_1401));
         assert!(!mclk_reads_p0(2, 0x0005_3201, 0xffff_ffff, 0x0001_1401));
         assert!(!mclk_reads_p0(2, 0x0005_3201, 0x0e5f_1000, 0xffff_ffff));
+    }
+
+    #[test]
+    fn teardown_raises_the_baseline_rail_before_the_ascending_fll_request() {
+        // A deep park left the FLLs and rail below the baseline: the last resort raises and
+        // verifies the baseline rail after the P8 readback and before the ascending FLLs.
+        let mut events = [""; 6];
+        let mut n = 0usize;
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let outcome = teardown_last_resort(
+            &mut (&mut events, &mut n),
+            TeardownFlags {
+                transport_failed: false,
+                retry_mclk: false,
+                restore_rail_before_clock: true,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+            },
+            |_| false,
+            |_| Ok(()),
+            |(ev, len)| {
+                ev[**len] = "readback";
+                **len += 1;
+                true
+            },
+            |(ev, len)| {
+                ev[**len] = "rail";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "core";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "voltage";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, TeardownOutcome::Restored);
+        assert_eq!(&events[..n], &["readback", "rail", "core", "voltage"]);
+        assert!(!clock_changed && !voltage_changed);
+
+        // A failed baseline rail raise stops before the higher FLL request and the
+        // rail drop, leaving both recovery flags set.
+        let mut events = [""; 6];
+        let mut n = 0usize;
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let outcome = teardown_last_resort(
+            &mut (&mut events, &mut n),
+            TeardownFlags {
+                transport_failed: false,
+                retry_mclk: false,
+                restore_rail_before_clock: true,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+            },
+            |_| false,
+            |_| Ok(()),
+            |(ev, len)| {
+                ev[**len] = "readback";
+                **len += 1;
+                true
+            },
+            |(ev, len)| {
+                ev[**len] = "rail";
+                **len += 1;
+                Err(NvStatus(0x40))
+            },
+            |(ev, len)| {
+                ev[**len] = "core";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "voltage";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, TeardownOutcome::CoreRestoreFailed(NvStatus(0x40)));
+        assert_eq!(&events[..n], &["readback", "rail"]);
+        assert!(clock_changed && voltage_changed);
     }
 
     #[test]

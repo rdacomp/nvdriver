@@ -2376,7 +2376,7 @@ int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1_wc) error = -EBUSY;
     else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
              !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
@@ -2402,18 +2402,40 @@ void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
 #endif
 }
+/* A mapped BAR1 WC window shares the BAR0 recovery freeze: the freeze takes
+ * `p->access` before publishing `bar0_frozen`, so checking the flag and doing
+ * the MMIO under the same lock orders each access before or after the freeze.
+ * Long fills/batches release the lock between chunks so a large write cannot
+ * hold off the freeze or other BAR0/BAR2 users; each chunk rechecks with
+ * `nv_rs_pci_bar1_wc_ready_locked`.
+ * The chunk loops stay per helper because the entry width and the PTE
+ * arithmetic differ and the stores must remain inline; only the freeze,
+ * mapping and range rule is shared. */
+#define NV_RS_BAR1_WC_CHUNK_BYTES (2ULL << 20)
+#define NV_RS_BAR1_WC_CHUNK_WORDS ((u32)(NV_RS_BAR1_WC_CHUNK_BYTES / 4))
+#define NV_RS_BAR1_WC_CHUNK_QWORDS ((u32)(NV_RS_BAR1_WC_CHUNK_BYTES / 8))
+static int nv_rs_pci_bar1_wc_ready_locked(struct nv_rs_pci *p, u64 rel_off, u64 bytes)
+{
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p) || !p->bar1_wc)
+        return -ENODEV;
+    if (rel_off > p->bar1_wc_length || bytes > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    return 0;
+}
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
 {
+    int error;
     if (!p || !value || (rel_off & 7)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
-    {
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, 8);
+    if (!error) {
         char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
         u32 lo = readl(src);
         u32 hi = readl(src + 4);
         *value = (u64)lo | ((u64)hi << 32);
     }
-    return 0;
+    mutex_unlock(&p->access);
+    return error;
 }
 static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
 {
@@ -2426,7 +2448,7 @@ static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
 #endif
 }
 /*
- * 64-bit BAR1 WC PTE write/zero with a single trailing WC flush.
+ * 64-bit BAR1 WC PTE write/zero with a trailing WC flush per chunk.
  * Non-tearing per PTE on native 64-bit kernel builds (`CONFIG_64BIT`, via
  * `writeq_relaxed`); the 32-bit/host-fixture `writel_relaxed` fallback emits
  * two 32-bit stores and is not atomic across DWORDs.
@@ -2434,17 +2456,36 @@ static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
 static int nv_rs_pci_bar1_wc_write64_common(struct nv_rs_pci *p, u64 rel_off,
                                             const u64 *vals, u32 count, bool zero)
 {
-    u32 i;
-    char __iomem *dst;
+    u32 i = 0;
+    int error;
     if (!p || (!zero && !vals) || (rel_off & 7)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (!count) return 0;
-    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
-        return -ERANGE;
-    dst = (char __iomem *)p->bar1_wc + rel_off;
-    for (i = 0; i < count; i++)
-        nv_rs_pci_write_pte64(zero ? 0 : vals[i], dst + (u64)i * 8);
-    nv_rs_pci_context_wc_flush();
+    mutex_lock(&p->access);
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p) || !p->bar1_wc)
+        error = -ENODEV;
+    else if (!count)
+        error = 0;
+    else
+        error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 8);
+    mutex_unlock(&p->access);
+    if (error || !count) return error;
+    while (i < count) {
+        u32 chunk = count - i;
+        u32 j;
+        char __iomem *dst;
+        if (chunk > NV_RS_BAR1_WC_CHUNK_QWORDS) chunk = NV_RS_BAR1_WC_CHUNK_QWORDS;
+        mutex_lock(&p->access);
+        error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 8);
+        if (!error) {
+            dst = (char __iomem *)p->bar1_wc + rel_off + (u64)i * 8;
+            for (j = 0; j < chunk; j++)
+                nv_rs_pci_write_pte64(zero ? 0 : vals[i + j], dst + (u64)j * 8);
+            nv_rs_pci_context_wc_flush();
+        }
+        mutex_unlock(&p->access);
+        if (error) return error;
+        i += chunk;
+        if (i < count) cond_resched();
+    }
     return 0;
 }
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
@@ -2462,68 +2503,124 @@ int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *p, u64 rel_off, u32 count)
 }
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
 {
-    u32 i;
+    u32 i = 0;
+    int error;
     if (!p || !words || (rel_off & 3)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
-        return -ERANGE;
-    {
-        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        for (i = 0; i < count; i++)
-            writel_relaxed(words[i], dst + 4 * i);
-        nv_rs_pci_context_wc_flush();
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 4);
+    mutex_unlock(&p->access);
+    if (error) return error;
+    while (i < count) {
+        u32 chunk = count - i;
+        u32 j;
+        char __iomem *dst;
+        if (chunk > NV_RS_BAR1_WC_CHUNK_WORDS) chunk = NV_RS_BAR1_WC_CHUNK_WORDS;
+        mutex_lock(&p->access);
+        error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 4);
+        if (!error) {
+            dst = (char __iomem *)p->bar1_wc + rel_off + (u64)i * 4;
+            for (j = 0; j < chunk; j++)
+                writel_relaxed(words[i + j], dst + 4 * j);
+            nv_rs_pci_context_wc_flush();
+        }
+        mutex_unlock(&p->access);
+        if (error) return error;
+        i += chunk;
+        if (i < count) cond_resched();
     }
     return 0;
 }
 int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 count)
 {
-    u32 i;
+    u32 i = 0;
+    int error;
     if (!p || (rel_off & 3)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
-        return -ERANGE;
-    {
-        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        for (i = 0; i < count; i++)
-            writel_relaxed(value, dst + 4 * i);
-        nv_rs_pci_context_wc_flush();
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 4);
+    mutex_unlock(&p->access);
+    if (error) return error;
+    while (i < count) {
+        u32 chunk = count - i;
+        u32 j;
+        char __iomem *dst;
+        if (chunk > NV_RS_BAR1_WC_CHUNK_WORDS) chunk = NV_RS_BAR1_WC_CHUNK_WORDS;
+        mutex_lock(&p->access);
+        error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 4);
+        if (!error) {
+            dst = (char __iomem *)p->bar1_wc + rel_off + (u64)i * 4;
+            for (j = 0; j < chunk; j++)
+                writel_relaxed(value, dst + 4 * j);
+            nv_rs_pci_context_wc_flush();
+        }
+        mutex_unlock(&p->access);
+        if (error) return error;
+        i += chunk;
+        if (i < count) cond_resched();
     }
     return 0;
 }
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
                                       u64 step_bytes, u64 flags, u32 count)
 {
-    u32 i;
+    u32 i = 0;
+    int error;
     if (!p || (rel_off & 7)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
-        return -ERANGE;
-    {
-        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        for (i = 0; i < count; i++) {
-            u64 pa = phys_start + (u64)i * step_bytes;
-            u64 pte = (pa >> 4) | flags;
-            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 8);
+    mutex_unlock(&p->access);
+    if (error) return error;
+    while (i < count) {
+        u32 chunk = count - i;
+        u32 j;
+        char __iomem *dst;
+        if (chunk > NV_RS_BAR1_WC_CHUNK_QWORDS) chunk = NV_RS_BAR1_WC_CHUNK_QWORDS;
+        mutex_lock(&p->access);
+        error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 8);
+        if (!error) {
+            dst = (char __iomem *)p->bar1_wc + rel_off + (u64)i * 8;
+            for (j = 0; j < chunk; j++) {
+                u64 pa = phys_start + (u64)(i + j) * step_bytes;
+                u64 pte = (pa >> 4) | flags;
+                nv_rs_pci_write_pte64(pte, dst + (u64)j * 8);
+            }
+            nv_rs_pci_context_wc_flush();
         }
-        nv_rs_pci_context_wc_flush();
+        mutex_unlock(&p->access);
+        if (error) return error;
+        i += chunk;
+        if (i < count) cond_resched();
     }
     return 0;
 }
 int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const u64 *dmas,
                                         u64 flags, u32 count)
 {
-    u32 i;
+    u32 i = 0;
+    int error;
     if (!p || !dmas || (rel_off & 7)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
-        return -ERANGE;
-    {
-        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        for (i = 0; i < count; i++) {
-            u64 pte = (dmas[i] >> 4) | flags;
-            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 8);
+    mutex_unlock(&p->access);
+    if (error) return error;
+    while (i < count) {
+        u32 chunk = count - i;
+        u32 j;
+        char __iomem *dst;
+        if (chunk > NV_RS_BAR1_WC_CHUNK_QWORDS) chunk = NV_RS_BAR1_WC_CHUNK_QWORDS;
+        mutex_lock(&p->access);
+        error = nv_rs_pci_bar1_wc_ready_locked(p, rel_off, (u64)count * 8);
+        if (!error) {
+            dst = (char __iomem *)p->bar1_wc + rel_off + (u64)i * 8;
+            for (j = 0; j < chunk; j++) {
+                u64 pte = (dmas[i + j] >> 4) | flags;
+                nv_rs_pci_write_pte64(pte, dst + (u64)j * 8);
+            }
+            nv_rs_pci_context_wc_flush();
         }
-        nv_rs_pci_context_wc_flush();
+        mutex_unlock(&p->access);
+        if (error) return error;
+        i += chunk;
+        if (i < count) cond_resched();
     }
     return 0;
 }

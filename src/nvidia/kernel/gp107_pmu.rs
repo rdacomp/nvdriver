@@ -1559,6 +1559,34 @@ impl BoardGroups {
         Self::verify_fll(io, fll, point.clocks, true)
     }
 
+    /// Raises and verifies the GP102 logic rail at the baseline before an ascending
+    /// baseline FLL request from a deep park (voltage before frequency). The FLL
+    /// readback stays in `lower_gp102_rail`, after the clocks are back at the baseline.
+    #[inline(never)]
+    fn raise_baseline_rail(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        vid: &gp107_voltage::ThermalVid,
+        baseline: LogicRail,
+        packet_buf: &mut ImageBuffer,
+        gp102: bool,
+    ) -> Result<(), NvStatus> {
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let mut voltage_set = false;
+        let duty = Self::set_verified_voltage(
+            io,
+            transport,
+            vid,
+            baseline,
+            packet,
+            &mut voltage_set,
+            gp102,
+        )?;
+        io.note(0x4c47_01a8, duty);
+        Ok(())
+    }
+
     /// Lowers the GP102 logic rail to the baseline, the last step of a restore. The FLLs are
     /// read back at the baseline clocks first, also when this call did not restore them
     /// (an earlier attempt did, or the raise failed before its FLL request), as the GP107
@@ -2797,24 +2825,30 @@ impl Session {
                 // DRAM is not shown at P8: leave VFE running with the clocks and the rail.
                 return restored.and(Err(INVALID_STATE)).map_err(errno);
             }
+            // The last-resort path restores only the baseline FLLs and rail:
+            // put the nominal video client clock back now that the rail
+            // supports it.
+            hardware
+                .restore_video_client(&mut io, &mut self.transport)
+                .map_err(errno)?;
             Ok(())
         } else {
             restored
         };
-        // A video park whose restore did not complete (including an unretired
-        // CLK 0x0d async reply) selects the baseline-readback and
-        // conditional-reset teardown branch instead of propagating the error.
-        let video_restore_pending = hardware.video_lowered;
+        // A nominal video restore that is refused or unconfirmed keeps the
+        // obligation: the baseline readback and the Falcon reset do not restore
+        // the video clock controller, so teardown cannot report success.
+        if hardware.video_lowered {
+            return gp102_teardown_restore_result(restored, hardware.video_lowered)
+                .map_err(errno);
+        }
         let mut ctx = (&mut io, &mut self.transport, &*hardware);
         let stop = gp10x_mclk_p0::finish_gp102_teardown(
             &mut ctx,
             restored,
-            |(_, transport, _)| {
-                gp102_teardown_transport_status(
-                    transport.has_failed(),
-                    transport.has_unretired_reply(),
-                    video_restore_pending,
-                )
+            |(_, transport, _)| gp10x_mclk_p0::TransportStatus {
+                failed: transport.has_failed(),
+                unretired_reply: transport.has_unretired_reply(),
             },
             |(io, transport, _)| BoardGroups::set_vfe_active(io, transport, false),
             |(io, _, hardware)| hardware.verify_baseline_readback(io),
@@ -3416,19 +3450,18 @@ const fn pending_video_restore(video_lowered: bool, deep_idle: bool) -> bool {
     video_lowered && !deep_idle
 }
 
-/// Transport state passed to the GP102 teardown decision. A posted video
-/// transition whose restore is still pending after `restore` failed (for
-/// example an unretired CLK 0x0d async reply) selects the baseline-readback
-/// and conditional-reset branch instead of propagating the error on a
-/// transport that has not marked itself failed.
-const fn gp102_teardown_transport_status(
-    failed: bool,
-    unretired_reply: bool,
-    video_restore_pending: bool,
-) -> gp10x_mclk_p0::TransportStatus {
-    gp10x_mclk_p0::TransportStatus {
-        failed,
-        unretired_reply: unretired_reply || video_restore_pending,
+/// Result of the GP102 clock and rail restore entering the teardown
+/// decision. A pending video restore keeps the obligation: neither the
+/// baseline readback nor the Falcon reset restores the video clock
+/// controller, so the teardown reports the failure instead of a clean stop.
+fn gp102_teardown_restore_result(
+    restored: Result<(), NvStatus>,
+    video_lowered: bool,
+) -> Result<(), NvStatus> {
+    if video_lowered {
+        Err(restored.err().unwrap_or(INVALID_STATE))
+    } else {
+        restored
     }
 }
 
@@ -4774,6 +4807,36 @@ impl ClockHardware {
 }
 
 impl ClockHardware {
+    /// Restores the nominal video client clock after the baseline FLLs and rail
+    /// are back. `video_lowered` is cleared only when firmware confirms the exact
+    /// posted restore sequence (`Applied`); a refusal or an unconfirmed reply
+    /// keeps the restore obligation for the caller.
+    fn restore_video_client(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if !self.video_lowered {
+            return Ok(());
+        }
+        let Some(client) = self.video_client else {
+            self.video_lowered = false;
+            return Ok(());
+        };
+        match Self::set_video_client(io, transport, client, true, 0)
+            .and_then(VideoClientOutcome::applied)
+        {
+            Ok(()) => {
+                self.video_lowered = false;
+                Ok(())
+            }
+            Err(status) => {
+                io.note(0x4c47_02e3, status.0);
+                Err(status)
+            }
+        }
+    }
+
     fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         let pci = io.aperture.guard.pci_token();
         self.restore_pcie_gen(io);
@@ -4807,19 +4870,14 @@ impl ClockHardware {
             self.host_divider_parked,
             self.mclk_restore_failed,
         ) {
-            let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
-                self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-            let mut voltage_set = false;
-            let duty = BoardGroups::set_verified_voltage(
+            BoardGroups::raise_baseline_rail(
                 io,
                 transport,
                 &self.vid,
                 self.baseline.rail,
-                packet,
-                &mut voltage_set,
+                &mut self.packet,
                 self.gp102,
             )?;
-            io.note(0x4c47_01a8, duty);
         }
         let transport_failed = transport.has_failed();
         let mclk_p0_active = self.mclk_p0_active;
@@ -4871,21 +4929,7 @@ impl ClockHardware {
             self.current = self.baseline;
             self.deep_idle = false;
             self.upward_restore_pending = false;
-            if self.video_lowered {
-                if let Some(client) = self.video_client {
-                    match Self::set_video_client(io_ref, transport_ref, client, true, 0)
-                        .and_then(VideoClientOutcome::applied)
-                    {
-                        Ok(()) => self.video_lowered = false,
-                        Err(status) => {
-                            io_ref.note(0x4c47_02e3, status.0);
-                            return Err(status);
-                        }
-                    }
-                } else {
-                    self.video_lowered = false;
-                }
-            }
+            self.restore_video_client(io_ref, transport_ref)?;
             if self.host_divider_parked {
                 // The baseline rail and clocks are back: restore the nominal
                 // non-FLL divider after them (voltage before frequency).
@@ -5696,6 +5740,7 @@ impl ClockHardware {
             gp10x_mclk_p0::TeardownFlags {
                 transport_failed,
                 retry_mclk,
+                restore_rail_before_clock: restoring_from_deep,
                 clock_changed: &mut self.clock_changed,
                 voltage_changed: &mut self.voltage_changed,
             },
@@ -5716,6 +5761,9 @@ impl ClockHardware {
                 Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
             },
             |(io, _, _, _, _)| Self::read_mclk_p8_status(io, true).is_ok(),
+            |(io, transport, _, packet_buf, _)| {
+                BoardGroups::raise_baseline_rail(io, transport, vid, baseline.rail, packet_buf, true)
+            },
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
@@ -5753,7 +5801,9 @@ impl ClockHardware {
     }
 
     /// Confirms saved FLL requests, regulator VID, and (on GP102) safe P8 MCLK by BAR0
-    /// readback without issuing any PMU command.
+    /// readback without issuing any PMU command. The video client clock has no BAR0
+    /// readback, and the Falcon reset does not restore it, so teardown confirms its
+    /// nominal restore through the posted CLK 0x0d sequence instead.
     #[inline(never)]
     fn verify_baseline_readback(&self, io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
         BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)?;
@@ -7823,15 +7873,37 @@ mod tests {
     }
 
     #[test]
-    fn gp102_teardown_recovers_from_an_unconfirmed_video_restore() {
-        let pending = gp102_teardown_transport_status(false, false, true);
-        assert!(pending.unusable());
+    fn gp102_teardown_refuses_a_pending_video_restore() {
+        // A refused or unconfirmed nominal video restore keeps the obligation
+        // and propagates the restore failure instead of a clean teardown.
+        assert_eq!(
+            gp102_teardown_restore_result(Err(NvStatus(0x65)), true),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(
+            gp102_teardown_restore_result(Ok(()), true),
+            Err(INVALID_STATE),
+            "a parked video clock cannot report a clean restore"
+        );
+        assert_eq!(
+            gp102_teardown_restore_result(Err(INVALID_STATE), false),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(gp102_teardown_restore_result(Ok(()), false), Ok(()));
+
+        // The baseline-readback and conditional-reset branch still applies to
+        // an unretired transport reply when no video restore is pending.
+        let unretired = gp10x_mclk_p0::TransportStatus {
+            failed: false,
+            unretired_reply: true,
+        };
+        assert!(unretired.unusable());
         let mut events = [""; 2];
         let mut count = 0usize;
         let stop = gp10x_mclk_p0::finish_gp102_teardown(
             &mut (&mut events, &mut count),
             Err(INVALID_STATE),
-            |_| pending,
+            |_| unretired,
             |(events, count)| {
                 events[**count] = "vfe";
                 **count += 1;
@@ -7846,10 +7918,7 @@ mod tests {
         assert_eq!(stop, Ok(gp10x_mclk_p0::TeardownStop::ResetOnStop));
         assert_eq!(&events[..count], &["readback"]);
 
-        // An unretired async reply alone is also unusable; a failed restore
-        // on a healthy transport with no pending video restore still errors.
-        assert!(gp102_teardown_transport_status(false, true, false).unusable());
-        let healthy = gp102_teardown_transport_status(false, false, false);
+        let healthy = gp10x_mclk_p0::TransportStatus::default();
         assert!(!healthy.unusable());
         let mut count = 0usize;
         let stop = gp10x_mclk_p0::finish_gp102_teardown(
