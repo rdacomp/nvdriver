@@ -8953,139 +8953,125 @@ mod tests {
     /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
     #[test]
     fn a_booted_gpu_holds_runtime_pm_while_runtime_suspend_forgets_heap_zero() {
-        // Matched at an identifier boundary, so `__pm_runtime_idle(` is not counted as `pm_runtime_idle(`.
-        const CALLS: [&str; 30] = [
-            "ACQUIRE(pm_runtime_",
-            "CLASS(pm_runtime_",
-            "devm_pm_runtime_",
-            "pm_runtime_dont_use_autosuspend(",
-            "__pm_runtime_use_autosuspend(",
-            "pm_generic_runtime_suspend(",
-            "guard(pm_runtime_",
-            "scoped_guard(pm_runtime_",
-            "PM_RUNTIME_ACQUIRE",
-            "__pm_runtime_suspend(",
-            "__pm_runtime_idle(",
-            "__pm_runtime_put_autosuspend(",
-            "pm_runtime_suspend(",
-            "pm_runtime_put_sync_suspend(",
-            "pm_runtime_autosuspend(",
-            "pm_schedule_suspend(",
-            "pm_request_idle(",
-            "pm_runtime_force_suspend(",
-            "pm_runtime_allow(",
-            "pm_runtime_put(",
-            "pm_runtime_put_sync(",
-            "pm_runtime_put_autosuspend(",
-            "pm_runtime_put_sync_autosuspend(",
-            "pm_runtime_use_autosuspend(",
-            "pm_runtime_set_autosuspend_delay(",
-            "pm_runtime_idle(",
-            "pm_runtime_mark_last_busy(",
-            "pm_runtime_put_noidle(",
-            "nv_rs_pci_power_put(",
-            "pm_request_autosuspend(",
+        // Counted per identifier token, so `__pm_runtime_idle` is not `pm_runtime_idle`.
+        const COUNTED: [&str; 24] = [
+            "pm_runtime_dont_use_autosuspend",
+            "__pm_runtime_use_autosuspend",
+            "pm_generic_runtime_suspend",
+            "__pm_runtime_suspend",
+            "__pm_runtime_idle",
+            "__pm_runtime_put_autosuspend",
+            "pm_runtime_suspend",
+            "pm_runtime_put_sync_suspend",
+            "pm_runtime_autosuspend",
+            "pm_schedule_suspend",
+            "pm_request_idle",
+            "pm_runtime_force_suspend",
+            "pm_runtime_allow",
+            "pm_runtime_put",
+            "pm_runtime_put_sync",
+            "pm_runtime_put_autosuspend",
+            "pm_runtime_put_sync_autosuspend",
+            "pm_runtime_use_autosuspend",
+            "pm_runtime_set_autosuspend_delay",
+            "pm_runtime_idle",
+            "pm_runtime_mark_last_busy",
+            "pm_runtime_put_noidle",
+            "nv_rs_pci_power_put",
+            "pm_request_autosuspend",
         ];
         const ALLOWED: [(&str, &str, usize); 20] = [
             // RTD3 teardown, after its own pm_runtime_get_noresume.
             (
                 "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_dont_use_autosuspend(",
+                "pm_runtime_dont_use_autosuspend",
                 1,
             ),
             // A passive poll drops its reference with the put_autosuspend flags but without
             // renewing last_busy (pm_runtime_put_autosuspend marks it from 6.17).
             (
                 "kernel-open/nvidia/hwmon_adapter.c",
-                "__pm_runtime_suspend(",
+                "__pm_runtime_suspend",
                 1,
             ),
-            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow", 1),
             (
                 "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_mark_last_busy(",
+                "pm_runtime_mark_last_busy",
                 5,
             ),
             (
                 "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_put_noidle(",
+                "pm_runtime_put_noidle",
                 1,
             ),
             (
                 "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_set_autosuspend_delay(",
+                "pm_runtime_set_autosuspend_delay",
                 1,
             ),
             (
                 "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_use_autosuspend(",
+                "pm_runtime_use_autosuspend",
                 1,
             ),
             (
                 "kernel-open/nvidia/rmapi_node.c",
-                "pm_runtime_mark_last_busy(",
+                "pm_runtime_mark_last_busy",
                 1,
             ),
             (
                 "kernel-open/nvidia/rmapi_node.c",
-                "pm_runtime_put_autosuspend(",
+                "pm_runtime_put_autosuspend",
                 1,
             ),
             (
                 "kernel-open/nvidia/rmapi_node.c",
-                "pm_runtime_put_noidle(",
+                "pm_runtime_put_noidle",
                 1,
             ),
             (
                 "kernel-open/nvidia/pci_adapter.c",
-                "pm_runtime_put_noidle(",
+                "pm_runtime_put_noidle",
                 2,
             ),
             (
                 "kernel-open/nvidia/platform_driver.c",
-                "pm_runtime_put_sync(",
+                "pm_runtime_put_sync",
                 2,
             ),
             // The worker and the diagnostic open drop their power reference without an idle request.
             (
                 "kernel-open/nvidia/gpu_owner.c",
-                "pm_request_autosuspend(",
+                "pm_request_autosuspend",
                 1,
             ),
             (
                 "kernel-open/nvidia/gpu_owner.c",
-                "pm_runtime_mark_last_busy(",
+                "pm_runtime_mark_last_busy",
                 1,
             ),
             (
                 "kernel-open/nvidia/pci_driver.c",
-                "pm_request_autosuspend(",
+                "pm_request_autosuspend",
                 1,
             ),
             // Six exits of the owner's start path, each after its own get.
-            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put(", 6),
+            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put", 6),
             // Definition and prototype, then the FFI line and `PowerReference::drop`.
-            (
-                "kernel-open/nvidia/pci_adapter.c",
-                "nv_rs_pci_power_put(",
-                1,
-            ),
-            (
-                "kernel-open/nvidia/pci_adapter.h",
-                "nv_rs_pci_power_put(",
-                1,
-            ),
-            ("src/nvidia/kernel/gpu.rs", "nv_rs_pci_power_put(", 2),
+            ("kernel-open/nvidia/pci_adapter.c", "nv_rs_pci_power_put", 1),
+            ("kernel-open/nvidia/pci_adapter.h", "nv_rs_pci_power_put", 1),
+            ("src/nvidia/kernel/gpu.rs", "nv_rs_pci_power_put", 2),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
                 // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
                 "kernel-open/nvidia-modeset/nvidia_rs_modeset.c",
-                "pm_runtime_put_autosuspend(",
+                "pm_runtime_put_autosuspend",
                 1,
             ),
         ];
         // Calls that only take a reference, resume, query or change state while runtime PM is off.
-        const SAFE: [&str; 18] = [
+        const SAFE: [&str; 24] = [
             "pm_runtime_get",
             "pm_runtime_get_sync",
             "pm_runtime_get_noresume",
@@ -9104,16 +9090,78 @@ mod tests {
             "__pm_runtime_set_status",
             "pm_runtime_status_suspended",
             "pm_runtime_enabled",
+            // pci_adapter.c's own runtime-PM error-worker state, not kernel calls.
+            "pm_runtime_err_work",
+            "pm_runtime_err_lock",
+            "pm_runtime_err_stopping",
+            "pm_runtime_err_seq",
+            "pm_runtime_err_done_seq",
+            "pm_runtime_err_can_retry",
         ];
+        // Comments blanked (line breaks kept); string and char literals are kept and scanned.
+        fn strip_comments(t: &str, c_chars: bool) -> std::string::String {
+            let b = t.as_bytes();
+            let mut out = Vec::with_capacity(b.len());
+            let mut i = 0;
+            while i < b.len() {
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        i += 2;
+                        while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                            if b[i] == b'\n' {
+                                out.push(b'\n');
+                            }
+                            i += 1;
+                        }
+                        i += 2;
+                        out.push(b' ');
+                    }
+                    q @ (b'"' | b'\'') if q == b'"' || c_chars => {
+                        out.push(q);
+                        i += 1;
+                        while i < b.len() && b[i] != q {
+                            if b[i] == b'\\' {
+                                out.push(b[i]);
+                                i += 1;
+                            }
+                            if i < b.len() {
+                                out.push(b[i]);
+                                i += 1;
+                            }
+                        }
+                        if i < b.len() {
+                            out.push(q);
+                            i += 1;
+                        }
+                    }
+                    c => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            std::string::String::from_utf8_lossy(&out).into_owned()
+        }
+        assert_eq!(
+            strip_comments("a /* pm_x */ b // pm_y\n\"//\" '\"' c", true),
+            "a   b \n\"//\" '\"' c"
+        );
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     walk(&path, out);
-                } else if matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("c" | "h" | "rs")
-                ) {
+                } else if !path.to_string_lossy().ends_with(".mod.c")
+                    && matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("c" | "h" | "rs")
+                    )
+                {
                     out.push(path);
                 }
             }
@@ -9132,12 +9180,16 @@ mod tests {
                 .unwrap()
                 .replace('\\', "/");
             let bytes = std::fs::read(path).unwrap();
-            let text = std::string::String::from_utf8_lossy(&bytes);
-            // Deny by default: every runtime-PM API call is either counted above or listed as safe.
-            // shortcut: a guard written `scoped_guard (pm_runtime_x, dev)` (space before the
-            // parenthesis) is not seen; the kernel writes guards without one.
+            let text = strip_comments(
+                &std::string::String::from_utf8_lossy(&bytes),
+                !rel.ends_with(".rs"),
+            );
+            // Deny by default: every runtime-PM identifier, whether called, passed as a value or named
+            // in a guard (`scoped_guard (pm_runtime_active, dev)`), is either counted (each occurrence
+            // outside comments) or known not to drop the usage count.
             let b = text.as_bytes();
             let ident = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+            let mut counts = std::collections::BTreeMap::new();
             let mut i = 0;
             while i < b.len() {
                 if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
@@ -9149,50 +9201,34 @@ mod tests {
                     j += 1;
                 }
                 let name = &text[i..j];
-                let api = [
-                    "pm_runtime_",
-                    "__pm_runtime_",
-                    "pm_request_",
-                    "pm_schedule_",
-                ]
-                .iter()
-                .chain(["pm_generic_runtime_", "devm_pm_runtime_", "PM_RUNTIME_"].iter())
-                .any(|p| name.starts_with(p));
-                let mut k = j;
-                while b.get(k) == Some(&b' ') {
-                    k += 1;
-                }
-                if api && b.get(k) == Some(&b'(') {
-                    let counted = CALLS.iter().any(|c| match c.strip_suffix('(') {
-                        Some(call) => call == name,
-                        None => name.starts_with(c),
-                    });
-                    assert_eq!(
-                        k, j,
-                        "{rel} writes {name} ( with a space, which the counts miss"
-                    );
+                if COUNTED.contains(&name) {
+                    *counts.entry(name).or_insert(0usize) += 1;
+                } else {
+                    let api = [
+                        "pm_runtime_",
+                        "__pm_runtime_",
+                        "pm_request_",
+                        "pm_schedule_",
+                        "pm_generic_runtime_",
+                        "devm_pm_runtime_",
+                        "PM_RUNTIME_",
+                    ]
+                    .iter()
+                    .any(|p| name.starts_with(p));
                     assert!(
-                        counted || SAFE.contains(&name),
-                        "{rel} calls {name}( which is neither counted nor known not to drop the usage count"
+                        !api || SAFE.contains(&name),
+                        "{rel} names {name}, which is neither counted nor known not to drop the usage count"
                     );
                 }
                 i = j;
             }
-            for call in CALLS {
-                let n = text
-                    .match_indices(call)
-                    .filter(|(i, _)| {
-                        !text[..*i]
-                            .chars()
-                            .next_back()
-                            .is_some_and(|c| c == '_' || c.is_ascii_alphanumeric())
-                    })
-                    .count();
+            for name in COUNTED {
+                let n = counts.get(name).copied().unwrap_or(0);
                 let allowed = ALLOWED
                     .iter()
-                    .find(|(f, c, _)| *f == rel && *c == call)
+                    .find(|(f, c, _)| *f == rel && *c == name)
                     .map_or(0, |a| a.2);
-                assert_eq!(n, allowed, "{rel} calls {call} {n} times");
+                assert_eq!(n, allowed, "{rel} names {name} {n} times");
                 if allowed != 0 {
                     seen += 1;
                 }
