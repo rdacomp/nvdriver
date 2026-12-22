@@ -44,8 +44,7 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines()
-                            if "bool is_c57d_plus =" in line)
+        selects = "\n".join(line for line in commit.splitlines() if "bool is_c57d_plus =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method, unsigned int fb_width) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
@@ -377,7 +376,8 @@ int main(int argc, char **argv) {
         # C97D+ heads are 0x800 apart: no head base may be built with a fixed 0x400 stride.
         self.assertIsNone(re.search(r"0x2000U \+ [^;]*\* 0x400U", self.src))
         self.assertIsNone(re.search(r"NVDISP_CORE_HEAD_BASE \+ [^;]*\* 0x400U", self.src))
-        self.assertIn("(nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U), &c);", self.src)
+        self.assertIn("u32 head_stride = nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U;", self.src)
+        self.assertIn("NVDISP_CORE_HEAD_BASE + req[2] * head_stride, &c);", self.src)
 
     def test_unload_never_frees_retained_lut_vram(self):
         start = self.src.index("parking the buffers of retained client")
