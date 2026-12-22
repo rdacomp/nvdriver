@@ -132,7 +132,9 @@ With a surface: 0x800000cf | (size<<8) (32/64/128/256 -> 0, 0x100, 0x200, 0x300)
 
 - Q1: the CA7D-only second `HEAD_SET_DITHER_CONTROL` write (0x11 / 0, values stock never produces)
   is removed; the single write from `nvdisp_dither_control()` remains. Its `bpc` argument is already
-  the link depth (`is_10bpc = fourcc_10bpc && !rgb8`, the same value that sets OR PIXEL_DEPTH), so a
+  the link depth validation settled on (the 10 bpc request, or 8 after the rgb8 policy and master's
+  10->8 fallback; a relit dark head uses the depth recorded at acceptance), the same value that sets
+  OR PIXEL_DEPTH, so a
   DP 8 bpc link scanning a 10 bpc surface gets 0x211, as in stock. The YCbCr420 rule cannot trigger:
   the modeset only drives RGB 4:4:4.
 - Q2: the C9/CA no-LUT push (OCSC0CONTROL 0, OLUT_CONTROL 0x00040509, HI/LO 0/0, FP_NORM_SCALE) is
