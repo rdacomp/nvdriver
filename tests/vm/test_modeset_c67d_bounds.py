@@ -392,6 +392,11 @@ int main(int argc, char **argv) {
         self.assertIn("needs_modeset = kms_head_needs_modeset(lut_ready, hs, commit);", c)
         self.assertRegex(c, r"hs->hw_active = true;\s*hs->hw_olut_on = olut_used;")
         self.assertIn("nvdisp_dither_control(dither_type, dither_algo,", c)
+        # Stock 580 writes HEAD_SET_DITHER_CONTROL once per head per update (_nv000313kms on CA7D),
+        # from the link depth: no second, class-specific write that would override it.
+        self.assertEqual(c.count("hbase + NVDISP_HEAD_SET_DITHER_CONTROL"), 1)
+        self.assertNotIn("hbase + 0x18U", c)
+        self.assertIn("is_10bpc ? 10U : 8U));", c)
         alloc = function(self.src, "static void kms_alloc_identity_lut(")
         self.assertIn("nvdisp_core_is_c9_plus(dev)", alloc)
         # The VRAM token is owned by the device before the RM registration is attempted: no free after it.
