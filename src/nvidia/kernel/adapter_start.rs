@@ -1859,6 +1859,7 @@ fn run_legacy_acr_hs_falcon(
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
+    #[cfg_attr(nv_rs_edu_guest, allow(unused_variables))] gm200_dev_key: usize,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -1950,6 +1951,13 @@ fn run_legacy_acr_hs_falcon(
                 }
             }
         }
+    }
+
+    // `maxwell_devinit` mode 3 leaves PRE_OS on the PMU; reset it only after ACR records have
+    // unpacked and validated, right before the ACR upload path touches the Falcon.
+    #[cfg(not(nv_rs_edu_guest))]
+    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+        crate::maxwell_devinit::reset_pmu_before_acr(guard, gm200_dev_key)?;
     }
 
     // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
@@ -2735,26 +2743,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        // `maxwell_devinit` mode 3 leaves PRE_OS on the PMU; reset it only once
-                        // an ACR firmware pack is actually decoded and ready to run.
-                        #[cfg(not(nv_rs_edu_guest))]
-                        let pmu_free = profile.id != ChipId::Gm200
-                            || crate::maxwell_devinit::reset_pmu_before_acr(
-                                &mut guard,
-                                gm200_dev_key,
-                            )
-                            .is_ok();
                         #[cfg(nv_rs_edu_guest)]
-                        let pmu_free = true;
-                        if pmu_free {
-                            if let Ok(mb0) = run_legacy_acr_hs_falcon(
-                                &mut guard,
-                                &pack,
-                                profile.id,
-                                plan.falcon_base,
-                            ) {
-                                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
-                            }
+                        let gm200_dev_key = 0usize;
+                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                            &mut guard,
+                            &pack,
+                            profile.id,
+                            plan.falcon_base,
+                            gm200_dev_key,
+                        ) {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
                         }
                     }
                 }
