@@ -1048,3 +1048,7 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
     -19
 }
+
+/// Guest stub of the ACPI NVPCF power-mode notify hook: the guest has no GA10x subdevice to post to.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}
