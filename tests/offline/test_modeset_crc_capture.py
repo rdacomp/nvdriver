@@ -40,15 +40,15 @@ struct nv_rs_kms_head_state {
 };
 struct nv_rs_kms_device {
     void *disp_bar0; bool hw_channels_ready, notify_ready;
-    struct pb core_pb, notify_pb; u32 core_put;
+    struct pb core_pb, notify_pb; u32 core_put, notify_slot;
     struct nv_rs_kms_head_state heads[4];
 };
 static unsigned long jiffies = 1000;
-static u32 notifier[4], crc[336], room;
+static u32 notifier[4 * NVDISP_NOTIFIER_SLOTS], crc[336], room;
 static u32 methods[256], values[256], pushed;
 /* the engine: update n completes latency[n] ms after its kickoff; -1 is never */
 static long latency[8], crc_done = 1;
-static unsigned long finish_at; static int updates; static bool update_pending;
+static struct { unsigned long at; u32 slot; bool pending; } upd[8]; static int updates;
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) { (void)d; return false; }
 static u32 nvdisp_head_base(const struct nv_rs_kms_device *d, u32 h) { (void)d; return 0x2000U + h * 0x400U; }
 static bool nvdisp_pb_make_room(void *c, struct pb *p, u32 *put, u32 n) {
@@ -64,13 +64,14 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
     assert(methods[pushed - 3U] == 0x218U && values[pushed - 3U] == 0U);
     assert(methods[pushed - 2U] == 0x21cU && values[pushed - 2U] == 0U);
     assert(updates < 8);
-    update_pending = latency[updates] >= 0;
-    finish_at = jiffies + (unsigned long)latency[updates++];
+    assert(methods[pushed - 4U] == 0x20cU && (values[pushed - 4U] >> 12) == 1U);
+    upd[updates].pending = latency[updates] >= 0; upd[updates].slot = (values[pushed - 4U] >> 4) & 0xffU;
+    upd[updates].at = jiffies + (unsigned long)latency[updates]; updates++;
 }
 static void usleep_range(unsigned long a, unsigned long b) {
     (void)b; jiffies += a / 1000U;
-    if (update_pending && !time_after(finish_at, jiffies)) {
-        notifier[0] = 2U << 30; update_pending = false; if (crc_done) crc[0] = (1U << 16) | 1U;
+    for (int i = 0; i < updates; i++) if (upd[i].pending && !time_after(upd[i].at, jiffies)) {
+        notifier[upd[i].slot * 4U] = 2U << 30; upd[i].pending = false; if (crc_done) crc[0] = (1U << 16) | 1U;
     }
 }
 """
@@ -80,7 +81,7 @@ static struct nv_rs_kms_device dev;
 static int run(bool pending, const long *l, unsigned long *took) {
     unsigned long t0 = jiffies; int rc;
     memset(&dev, 0, sizeof(dev)); memcpy(latency, l, sizeof(latency));
-    updates = 0; update_pending = false; notifier[0] = 0;
+    updates = 0; memset(upd, 0, sizeof(upd)); memset(notifier, 0, sizeof(notifier));
     dev.disp_bar0 = &dev; dev.hw_channels_ready = dev.notify_ready = true;
     dev.core_pb.cpu_va = &dev; dev.notify_pb.cpu_va = notifier;
     dev.heads[1] = (struct nv_rs_kms_head_state){ .hw_active = true, .crc_notifier_ready = true,
@@ -94,22 +95,25 @@ int main(void) {
     unsigned long t;
     const long quick[8] = { 10, 10, 10, 10, 10, 10, 10, 10 };
     const long slow[8] = { 2900, 2900, 2900, 2900, 2900, 2900, 2900, 2900 };
-    const long start_lost[8] = { 10, 10, -1, 10, 10, 10, 10, 10 };
+    const long start_lost[8] = { 10, -1, 10, 10, 10, 10, 10, 10 };
+    const long start_late[8] = { 3500, -1, -1, -1, -1, -1, -1, -1 };
     const long never[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
     assert(run(false, quick, &t) == 0 && updates == 2 && !dev.heads[1].crc_stop_pending && t < 100);
-    assert(run(true, quick, &t) == 0 && updates == 4 && !dev.heads[1].crc_stop_pending);
+    assert(run(true, quick, &t) == 0 && updates == 3 && !dev.heads[1].crc_stop_pending);
     /* nothing completes: the start and the stop time out, and the head stays marked */
     assert(run(false, never, &t) == -ETIMEDOUT && dev.heads[1].crc_stop_pending && t <= 6010);
     assert(run(true, never, &t) == -ETIMEDOUT && updates == 1 && dev.heads[1].crc_stop_pending && t <= 3010);
-    /* the most ring space: an old stop to retry, and a start that nobody saw complete */
-    assert(run(true, start_lost, &t) == -ETIMEDOUT && updates == 5 && !dev.heads[1].crc_stop_pending);
-    /* each update just makes it: the retries of an older stop come out of the same 9 s */
+    /* an old stop to retry, and a start that nobody saw complete */
+    assert(run(true, start_lost, &t) == -ETIMEDOUT && updates == 3 && !dev.heads[1].crc_stop_pending);
+    /* the start completes while the stop is waited for: that must not pass for the stop */
+    assert(run(false, start_late, &t) == -ETIMEDOUT && updates == 2 && dev.heads[1].crc_stop_pending);
+    assert(dev.notify_slot == 2U);
+    /* each update just makes it: the retry of an older stop comes out of the same 9 s */
     crc_done = 0;
     assert(run(false, slow, &t) == -ETIMEDOUT && t <= 9010);
     assert(run(true, slow, &t) == -ETIMEDOUT && t <= 9010);
-    assert(dev.heads[1].crc_stop_pending); /* the last stop was sent, but nobody saw it complete */
-    assert(updates == 4);
+    assert(updates == 3 && !dev.heads[1].crc_stop_pending);
     return 0;
 }
 """
@@ -185,7 +189,7 @@ class CrcCapture(unittest.TestCase):
         defines = "".join(re.findall(r"^#define NVDISP_\w+ .*\n", source, re.M))
         self.run_c(COMMON + defines + CAPTURE + "".join(cut(source, name) for name in (
             "kms_notifier_wait", "kms_core_notifier_finished", "kms_crc_notifier_done", "kms_core_update_sync",
-            "kms_crc_stop", "kms_crc_stop_after_unconfirmed_start", "kms_capture_crc32")) + CAPTURE_MAIN)
+            "kms_crc_stop", "kms_capture_crc32")) + CAPTURE_MAIN)
 
     def test_only_an_owner_may_query(self):
         source = SOURCE.read_text()
