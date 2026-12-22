@@ -5842,6 +5842,15 @@ impl Ga10xGpu {
 
 // ---- the slot table ----
 
+/// The published GA10x GPU with the lowest PCI address: stock's `gpumgrGetGpu(0)` when one GPU is attached.
+pub(crate) fn first_gpu_id() -> Option<u32> {
+    SLOTS
+        .iter()
+        .filter(|s| s.state.load(Ordering::Acquire) == ACTIVE)
+        .map(|s| s.gpu_id.load(Ordering::Relaxed))
+        .min()
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     for s in SLOTS.iter() {
