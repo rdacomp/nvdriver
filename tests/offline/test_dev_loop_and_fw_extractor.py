@@ -1281,6 +1281,63 @@ class TestBindDevNodesArguments(unittest.TestCase):
             self.assertIn(f"chmod 400 {caps}/nvidia-cap4323", lines)
 
 
+    def test_bind_recover_preserves_a_surviving_cap_node_mode(self):
+        bash = shutil.which("bash")
+        if bash is None or not Path("/dev/null").is_char_device():
+            self.skipTest("bash or /dev/null char device not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev/nvidia-caps", "sys/module/nvidia_rs", "proc"):
+                (root / name).mkdir(parents=True)
+            (root / "bin").mkdir()
+            (root / "dev/nvidia-rs-rmapi-ctl").write_text("source")
+            cap2 = root / "dev/nvidia-caps/nvidia-cap2"
+            cap2.write_text("cap")
+            cap2.chmod(0o400)
+            (root / "proc/devices").write_text(
+                "Character devices:\n235 nvidia-caps\nBlock devices:\n"
+            )
+            source = sandboxed_bind_script(root).replace(" -c ", " -f ")
+            script = root / "bind_dev_nodes.sh"
+            script.write_text(source)
+            log = root / "commands.log"
+            for name in ("mknod", "chmod", "chown", "mountpoint", "mount", "umount", "rm", "mkdir"):
+                cmd = root / "bin" / name
+                status = 1 if name == "mountpoint" else 0
+                cmd.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    f'exit {status}\n'
+                )
+                cmd.chmod(0o755)
+            for name in ("grep", "awk"):
+                real = shutil.which(name)
+                if real is None:
+                    self.skipTest(f"{name} not available")
+                (root / "bin" / name).symlink_to(real)
+            stat_cmd = root / "bin/stat"
+            stat_cmd.write_text(
+                '#!/bin/sh\n'
+                'case "$*" in *nvidia-cap2*) echo eb:2; exit 0;; esac\n'
+                f'exec {shutil.which("stat")} "$@"\n'
+            )
+            stat_cmd.chmod(0o755)
+            env = os.environ.copy()
+            env.update(PATH=f"{root}/bin:{os.defpath}", NODE_COMMAND_LOG=str(log))
+            proc = subprocess.run(
+                [bash, str(script), "--bind", "--only", "nvidiactl", "--recover"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = log.read_text().splitlines()
+            self.assertFalse(any(line.startswith("chmod ") for line in lines), lines)
+            self.assertEqual(stat.S_IMODE(cap2.stat().st_mode), 0o400)
+            # cap2 existed, so it was not recreated; missing caps were created at stock modes.
+            caps = f"{root}/dev/nvidia-caps"
+            self.assertIn(f"mknod -m 400 {caps}/nvidia-cap1 c 235 1", lines)
+            self.assertIn(f"mknod -m 400 {caps}/nvidia-cap4323 c 235 4323", lines)
+
+
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,

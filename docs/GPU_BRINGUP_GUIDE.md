@@ -366,9 +366,10 @@ rmmod nvidia_rs
   accepted but leaves the VID at `693.75 mV` after a 650 mV CLK_0b request; PMGR `0x18`
   fn `0x05` returns `0x56`/`0x57` without LPWR state; PMU unit `0x03` fn `0x09` (LPWR
   engine gating) halts the PMU if sent without the LPWR board-object load. The load/init
-  decode (`_nv043068rm`): unit `0x06` fn `0x00` (group masks + arch word), fn `0x01`
-  (flags), fn `0x02` (per-engine flags), then per engine fn `0x13` (its reply sets the
-  `+0xe9` byte that gates unit `0x03` fn `0x09`), then fn `0x1b`/`0x1a`; the load
+  decode (`_nv043068rm`): unit `0x06` fn `0x00` (group masks + arch word), then per
+  engine fn `0x13` (its reply sets the `+0xe9` byte that gates unit `0x03` fn `0x09`)
+  with the conditional fn `0x1b`/`0x1a` in the same per-engine step, then fn `0x01`
+  (flags), fn `0x20` when present, and fn `0x02` (per-engine flags); the load
   requests are async (`request[0] & 3 == 2`, now accepted by `pmu_fbq.rs`). The
   GP102 object enables only engines 0 (GR) and 4 (MS), group masks `0x1`/`0x10`,
   arch word `0x1f9` and `500`; fn `0x00`/`0x01`/`0x13`/`0x02` then replay with

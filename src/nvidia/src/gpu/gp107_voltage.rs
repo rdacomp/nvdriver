@@ -503,7 +503,10 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
         }
         let pcir = base.checked_add(pcir_rel).ok_or_else(invalid)?;
         let header = prom.get(pcir..pcir + 0x18).ok_or_else(invalid)?;
-        if !matches!(&header[..4], b"PCIR" | b"RGIS" | b"NPDS") {
+        if !le::idx::eq(&header[..4], b"PCIR")
+            && !le::idx::eq(&header[..4], b"RGIS")
+            && !le::idx::eq(&header[..4], b"NPDS")
+        {
             return Err(invalid());
         }
         let hdr_len = usize::from(le::idx::u16(header, 0x0a));
@@ -511,7 +514,7 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
         let image_type = header[0x14];
         let mut last = header[0x15] & 0x80 != 0;
 
-        if idx == 0 && (header[4..6] != [0xde, 0x10] || image_type != 0) {
+        if idx == 0 && (!le::idx::eq(&header[4..6], &[0xde, 0x10]) || image_type != 0) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         // End of the last header that sized this image. The 0x18-byte prefix
@@ -526,7 +529,7 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
             last = true;
         } else if let Some(npde) = pcir.checked_add(hdr_len).map(|end| (end + 0x0f) & !0x0f)
             && let Some(npde_hdr) = prom.get(npde..npde + 12)
-            && &npde_hdr[..4] == b"NPDE"
+            && le::idx::eq(&npde_hdr[..4], b"NPDE")
         {
             size = usize::from(le::idx::u16(npde_hdr, 8)) * 512;
             last = npde_hdr[10] & 0x80 != 0;

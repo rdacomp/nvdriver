@@ -2831,6 +2831,10 @@ impl Session {
             hardware
                 .restore_video_client(&mut io, &mut self.transport)
                 .map_err(errno)?;
+            // A latched MCLK failure can reject the ordinary restore before it
+            // reaches the nominal non-FLL host divider. Put it back now that the
+            // baseline rail is supported; a failed restore stays an error.
+            hardware.restore_host_divider(&mut io).map_err(errno)?;
             Ok(())
         } else {
             restored
@@ -3444,6 +3448,36 @@ const fn restore_fll_ascending(deep_idle: bool, upward_restore_pending: bool) ->
     deep_idle || upward_restore_pending
 }
 
+/// Whether the terminal failed-park recovery raises and verifies the baseline
+/// rail before its ascending baseline FLL request. A latched MCLK failure
+/// forbids rail transitions.
+const fn terminal_rail_before_baseline_fll(rail_changed: bool, mclk_restore_failed: bool) -> bool {
+    rail_changed && !mclk_restore_failed
+}
+
+/// Applies one PCIe link-speed restore attempt. Clears the saved target only
+/// after a settled successful readback at or above it; every error keeps the
+/// saved target for a later retry.
+fn update_saved_pcie_gen(
+    saved: &mut Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+    result: Result<
+        (
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        ),
+        Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+    >,
+) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+    let original = (*saved)?;
+    match result {
+        Ok((_, after)) if after >= original => {
+            *saved = None;
+            Some(after)
+        }
+        _ => None,
+    }
+}
+
 /// Clears the deep-idle restore direction once a wake has verified the boosted
 /// FLLs above the baseline. The retained flags describe a below-baseline FLL
 /// state; keeping them would make a failed wake (a latched MCLK failure followed
@@ -3531,12 +3565,57 @@ fn transfer_cancelled_deep_park(
     }
 }
 
-trait HostDividerOps {
+trait DividerIo {
     fn read_divider(&mut self) -> Result<u32, NvStatus>;
     fn write_divider(&mut self, value: u32) -> Result<(), NvStatus>;
+    fn note(&mut self, stage: u32, value: u32);
+}
+
+trait HostDividerOps: DividerIo {
     fn set_voltage(&mut self, rail: LogicRail, changed: &mut bool) -> Result<(), NvStatus>;
     fn verify_voltage(&mut self, target_uv: u32) -> Result<(), NvStatus>;
-    fn note(&mut self, stage: u32, value: u32);
+}
+
+impl DividerIo for PmuIo<'_, '_> {
+    fn read_divider(&mut self) -> Result<u32, NvStatus> {
+        self.register(gp107_clock_transition::P8_HOST_DIVIDER_REGISTER)
+    }
+
+    fn write_divider(&mut self, value: u32) -> Result<(), NvStatus> {
+        self.write_register(gp107_clock_transition::P8_HOST_DIVIDER_REGISTER, value)
+    }
+
+    fn note(&mut self, stage: u32, value: u32) {
+        PmuIo::note(self, stage, value);
+    }
+}
+
+/// Restores and verifies the nominal non-FLL host divider after a park. The
+/// parked flag clears only after the write and readback confirm the nominal
+/// value; a failed restore stays pending and is reported.
+fn restore_host_divider(ops: &mut impl DividerIo, parked: &mut bool) -> Result<(), NvStatus> {
+    use gp107_clock_transition::P8_HOST_DIVIDER_NOMINAL;
+    if !*parked {
+        return Ok(());
+    }
+    let result = ops.write_divider(P8_HOST_DIVIDER_NOMINAL).and_then(|()| {
+        if ops.read_divider()? == P8_HOST_DIVIDER_NOMINAL {
+            Ok(())
+        } else {
+            Err(INVALID_STATE)
+        }
+    });
+    match result {
+        Ok(()) => {
+            *parked = false;
+            ops.note(0x4c47_02e9, P8_HOST_DIVIDER_NOMINAL);
+            Ok(())
+        }
+        Err(status) => {
+            ops.note(0x4c47_02e8, status.0);
+            Err(status)
+        }
+    }
 }
 
 /// Applies the parked divider and stock rail, rolling back on any failure.
@@ -3617,17 +3696,21 @@ struct PmuDividerOps<'a, 'b, 'c> {
     packet: &'a mut [u8; gp107_clock_transition::REQUEST_BYTES],
 }
 
-impl HostDividerOps for PmuDividerOps<'_, '_, '_> {
+impl DividerIo for PmuDividerOps<'_, '_, '_> {
     fn read_divider(&mut self) -> Result<u32, NvStatus> {
-        self.io
-            .register(gp107_clock_transition::P8_HOST_DIVIDER_REGISTER)
+        self.io.read_divider()
     }
 
     fn write_divider(&mut self, value: u32) -> Result<(), NvStatus> {
-        self.io
-            .write_register(gp107_clock_transition::P8_HOST_DIVIDER_REGISTER, value)
+        self.io.write_divider(value)
     }
 
+    fn note(&mut self, stage: u32, value: u32) {
+        self.io.note(stage, value);
+    }
+}
+
+impl HostDividerOps for PmuDividerOps<'_, '_, '_> {
     fn set_voltage(&mut self, rail: LogicRail, changed: &mut bool) -> Result<(), NvStatus> {
         BoardGroups::set_logic_voltage(self.io, self.transport, rail, self.packet, changed, true)
     }
@@ -3635,10 +3718,6 @@ impl HostDividerOps for PmuDividerOps<'_, '_, '_> {
     fn verify_voltage(&mut self, target_uv: u32) -> Result<(), NvStatus> {
         let duty = self.vid.expected_duty(target_uv)?;
         BoardGroups::verify_voltage(self.io, self.transport, self.vid, duty, target_uv)
-    }
-
-    fn note(&mut self, stage: u32, value: u32) {
-        self.io.note(stage, value);
     }
 }
 
@@ -3922,8 +4001,9 @@ impl ClockHardware {
     }
 
     /// Restores the PCIe link speed saved by [`Self::park_pcie_gen`] before clocks or
-    /// the rail move. Keeps the saved speed when the restore is not confirmed so a later
-    /// wake, owner release or teardown retries it.
+    /// the rail move. Keeps the saved speed on every error and clears it only after
+    /// a settled successful readback at or above the saved target, so a later wake,
+    /// owner release or teardown retries an unconfirmed restore.
     #[cfg(not(nv_rs_edu_guest))]
     fn restore_pcie_gen(&mut self, io: &mut PmuIo<'_, '_>) {
         let Some(original) = self.saved_idle_pcie_gen else {
@@ -3933,17 +4013,11 @@ impl ClockHardware {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(10_000) };
             }
-            match crate::pmu_bringup::step_idle_pcie_speed(io.aperture.guard, original, false, true) {
-                Ok((_, after)) if after >= original => {
-                    self.saved_idle_pcie_gen = None;
-                    io.note(0x4c47_02cd, (u32::from(original as u8) << 8) | u32::from(after as u8));
-                    return;
-                }
-                Err(Some(prior)) if prior >= original => {
-                    self.saved_idle_pcie_gen = None;
-                    return;
-                }
-                _ => {}
+            let result =
+                crate::pmu_bringup::step_idle_pcie_speed(io.aperture.guard, original, false, true);
+            if let Some(after) = update_saved_pcie_gen(&mut self.saved_idle_pcie_gen, result) {
+                io.note(0x4c47_02cd, (u32::from(original as u8) << 8) | u32::from(after as u8));
+                return;
             }
         }
     }
@@ -4225,10 +4299,27 @@ impl ClockHardware {
                 // before its readback failed: return to the verified boot baseline and
                 // report the failure. Clocks rise back to the baseline, so the baseline
                 // request uses the ascending order.
+                let rail_ready =
+                    if terminal_rail_before_baseline_fll(rail_changed, self.mclk_restore_failed) {
+                        BoardGroups::raise_baseline_rail(
+                            io,
+                            transport,
+                            &self.vid,
+                            baseline.rail,
+                            &mut self.packet,
+                            self.gp102,
+                        )
+                        .is_ok()
+                    } else {
+                        !rail_changed
+                    };
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                let fallback =
-                    BoardGroups::set_fll_requests(io, transport, fll, baseline, true, packet);
+                let fallback = if rail_ready {
+                    BoardGroups::set_fll_requests(io, transport, fll, baseline, true, packet)
+                } else {
+                    Err(INVALID_STATE)
+                };
                 let rail_verified = !rail_changed
                     || match self.vid.expected_duty(baseline.rail.target_uv) {
                         Ok(duty) => BoardGroups::verify_voltage(
@@ -4531,6 +4622,19 @@ impl ClockHardware {
             self.wake_from_idle(io, transport)
                 .map_err(gp107_boost::DemandError::Unverified)?;
         }
+        // Idle service returns before the periodic curve refresh, so an acquire
+        // refreshes the ladder before selecting its rated target rather than
+        // requesting a stale temperature/voltage point.
+        if !self.raised
+            && self
+                .boost3
+                .as_ref()
+                .is_some_and(|b3| !b3.faulted && !b3.gov.is_latched())
+        {
+            let now = io.clock.monotonic_ns();
+            self.refresh_boost3_curve(io, transport, now)
+                .map_err(gp107_boost::DemandError::Unverified)?;
+        }
         let target = self.rated_point();
         self.raise_to(io, transport, target, false)
             .map_err(gp107_boost::DemandError::Unverified)
@@ -4608,14 +4712,7 @@ impl ClockHardware {
             if self.host_divider_parked {
                 // The rail is above the park's value: the faster non-FLL clock
                 // can come back before the FLLs rise.
-                let register = gp107_clock_transition::P8_HOST_DIVIDER_REGISTER;
-                let nominal = gp107_clock_transition::P8_HOST_DIVIDER_NOMINAL;
-                io.write_register(register, nominal)?;
-                if io.register(register)? != nominal {
-                    return Err(INVALID_STATE);
-                }
-                self.host_divider_parked = false;
-                io.note(0x4c47_02e9, nominal);
+                restore_host_divider(io, &mut self.host_divider_parked)?;
             }
             if video_lowered {
                 if let Some(client) = video_client {
@@ -4676,8 +4773,11 @@ impl ClockHardware {
                     b3.last_unmet_power_limit_mw = 0;
                     b3.last_step_ns = 0;
                     // A wake refreshes the ladder on its first boost tick so a changed
-                    // temperature or voltage ceiling applies immediately.
-                    b3.last_refresh_ns = if wake { 0 } else { io.clock.monotonic_ns() };
+                    // temperature or voltage ceiling applies immediately. Only a real
+                    // refresh advances a non-wake refresh time.
+                    if wake {
+                        b3.last_refresh_ns = 0;
+                    }
                     b3.fast_tick_on = true;
                     unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), true) };
                 } else {
@@ -4824,6 +4924,10 @@ impl ClockHardware {
 }
 
 impl ClockHardware {
+    fn restore_host_divider(&mut self, io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        restore_host_divider(io, &mut self.host_divider_parked)
+    }
+
     /// Restores the nominal video client clock after the baseline FLLs and rail
     /// are back. `video_lowered` is cleared only when firmware confirms the exact
     /// posted restore sequence (`Applied`); a refusal or an unconfirmed reply
@@ -4950,22 +5054,7 @@ impl ClockHardware {
             if self.host_divider_parked {
                 // The baseline rail and clocks are back: restore the nominal
                 // non-FLL divider after them (voltage before frequency).
-                let register = gp107_clock_transition::P8_HOST_DIVIDER_REGISTER;
-                let nominal = gp107_clock_transition::P8_HOST_DIVIDER_NOMINAL;
-                if let Err(status) =
-                    io_ref.write_register(register, nominal).and_then(|()| {
-                        if io_ref.register(register)? == nominal {
-                            Ok(())
-                        } else {
-                            Err(INVALID_STATE)
-                        }
-                    })
-                {
-                    io_ref.note(0x4c47_02e8, status.0);
-                    return Err(status);
-                }
-                self.host_divider_parked = false;
-                io_ref.note(0x4c47_02e9, nominal);
+                restore_host_divider(io_ref, &mut self.host_divider_parked)?;
             }
             if let Some(b3) = self.boost3.as_mut() {
                 let b3: &mut Boost3State = b3;
@@ -7105,7 +7194,7 @@ mod tests {
         }
     }
 
-    impl HostDividerOps for MockDivider {
+    impl DividerIo for MockDivider {
         fn read_divider(&mut self) -> Result<u32, NvStatus> {
             self.events.push("read");
             if self.fail_initial_read {
@@ -7143,6 +7232,12 @@ mod tests {
             Ok(())
         }
 
+        fn note(&mut self, stage: u32, value: u32) {
+            self.notes.push((stage, value));
+        }
+    }
+
+    impl HostDividerOps for MockDivider {
         fn set_voltage(&mut self, rail: LogicRail, changed: &mut bool) -> Result<(), NvStatus> {
             *changed = true;
             if rail.target_uv == self.point_uv {
@@ -7172,10 +7267,6 @@ mod tests {
                 }
             }
             Ok(())
-        }
-
-        fn note(&mut self, stage: u32, value: u32) {
-            self.notes.push((stage, value));
         }
     }
 
@@ -7323,6 +7414,73 @@ mod tests {
                 "the baseline rail was verified before the nominal restore failed"
             );
         }
+    }
+
+    #[test]
+    fn restore_host_divider_clears_the_flag_only_after_the_nominal_readback() {
+        let mut mock = MockDivider::new(650_000);
+        mock.register = P8_HOST_DIVIDER_PARKED;
+        let mut parked = true;
+        assert_eq!(restore_host_divider(&mut mock, &mut parked), Ok(()));
+        assert!(!parked);
+        assert_eq!(mock.register, P8_HOST_DIVIDER_NOMINAL);
+        assert_eq!(mock.notes.last(), Some(&(0x4c47_02e9, P8_HOST_DIVIDER_NOMINAL)));
+
+        // A failed nominal write or a parked readback keeps the flag and reports it.
+        for (fail_write, readback_parked) in [(true, false), (false, true)] {
+            let mut mock = MockDivider::new(650_000);
+            mock.register = P8_HOST_DIVIDER_PARKED;
+            let mut parked = true;
+            mock.fail_nominal_write = fail_write;
+            mock.nominal_readback_parked = readback_parked;
+            assert_eq!(
+                restore_host_divider(&mut mock, &mut parked),
+                Err(INVALID_STATE)
+            );
+            assert!(parked);
+            assert_eq!(mock.register, P8_HOST_DIVIDER_PARKED);
+            assert_eq!(mock.notes.last(), Some(&(0x4c47_02e8, INVALID_STATE.0)));
+        }
+
+        // An unparked divider is not touched.
+        let mut mock = MockDivider::new(650_000);
+        let mut parked = false;
+        assert_eq!(restore_host_divider(&mut mock, &mut parked), Ok(()));
+        assert!(mock.events.is_empty());
+    }
+
+    #[test]
+    fn pcie_restore_keeps_the_target_on_every_error_and_clears_on_settled_readback() {
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let mut saved = Some(PcieSpeed::Gen3);
+        assert_eq!(
+            update_saved_pcie_gen(&mut saved, Err(Some(PcieSpeed::Gen3))),
+            None
+        );
+        assert_eq!(saved, Some(PcieSpeed::Gen3), "pre-operation speed is not a restore");
+        assert_eq!(
+            update_saved_pcie_gen(&mut saved, Err(None)),
+            None
+        );
+        assert_eq!(saved, Some(PcieSpeed::Gen3));
+        assert_eq!(
+            update_saved_pcie_gen(&mut saved, Ok((PcieSpeed::Gen1, PcieSpeed::Gen1))),
+            None
+        );
+        assert_eq!(saved, Some(PcieSpeed::Gen3), "below-target readback keeps the target");
+        assert_eq!(
+            update_saved_pcie_gen(&mut saved, Ok((PcieSpeed::Gen1, PcieSpeed::Gen3))),
+            Some(PcieSpeed::Gen3)
+        );
+        assert_eq!(saved, None);
+    }
+
+    #[test]
+    fn terminal_recovery_raises_the_rail_only_when_changed_and_not_mclk_latched() {
+        assert!(terminal_rail_before_baseline_fll(true, false));
+        assert!(!terminal_rail_before_baseline_fll(true, true));
+        assert!(!terminal_rail_before_baseline_fll(false, false));
+        assert!(!terminal_rail_before_baseline_fll(false, true));
     }
 
     #[test]

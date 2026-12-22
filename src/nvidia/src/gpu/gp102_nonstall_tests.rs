@@ -441,6 +441,61 @@ fn parked_stall_bit_is_requeued_a_bounded_number_of_times() {
 }
 
 #[test]
+fn rearm_stall_keeps_parked_when_the_enable_write_fails() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let active = RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+        stall_off: false,
+    };
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = FailingBar0::from_mock(mock);
+    io.fail_on_write = Some(PMC_INTR_EN_SET_STALL);
+    let mut unparked = false;
+    assert!(!rearm_stall(
+        &mut io,
+        owned_nonstall,
+        owned_stall,
+        || active,
+        || unparked = true,
+    ));
+    assert!(io.failed());
+    assert!(unparked, "the caller is invoked before the enable write");
+    assert!(io.mock.writes.is_empty());
+}
+
+#[test]
+fn parked_stall_recheck_restores_parked_after_a_refused_enable() {
+    let r = routing();
+    let owned_stall = r.gr_stall_mask();
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = FailingBar0::from_mock(mock);
+    io.fail_on_write = Some(PMC_INTR_EN_SET_STALL);
+    let mut last = None;
+    let mut parked = true;
+    assert_eq!(
+        recheck_parked_stall(
+            &mut io,
+            0,
+            owned_stall,
+            &mut last,
+            5_000_000_000,
+            parked_active,
+            |p| parked = p,
+        ),
+        ParkedRecheck::StillPending,
+    );
+    assert!(parked, "a refused enable leaves the stall parked for retry");
+    assert!(io.failed());
+    assert!(io.mock.writes.is_empty());
+}
+
+#[test]
 fn rearm_stall_clears_owned_enables_when_tripped_flips_before_write() {
     let r = routing();
     let owned_nonstall = r.nonstall_mask();

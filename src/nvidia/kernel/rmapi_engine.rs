@@ -8032,7 +8032,30 @@ impl LiveEngine {
                 }
                 status::OK
             }
-            Err(st) => st,
+            Err(st) => {
+                // The re-enable was not confirmed: keep this channel's hold so
+                // retirement or verified teardown retries clearing the runlist bit.
+                self.record_encoder_sched_hold(channel, rl_bit);
+                st
+            }
+        }
+    }
+
+    /// Restores the saved NVENC0 scheduler mask after a setup failure. A failed
+    /// write or readback keeps the channel's hold for its retirement or teardown.
+    fn restore_encoder_sched_mask(
+        &mut self,
+        sched: u32,
+        channel: u32,
+        rl_bit: u32,
+        fallback: NvStatus,
+    ) -> NvStatus {
+        match self.set_encoder_scheduler_mask(sched) {
+            Ok(()) => fallback,
+            Err(st) => {
+                self.record_encoder_sched_hold(channel, rl_bit);
+                st
+            }
         }
     }
 
@@ -8053,7 +8076,7 @@ impl LiveEngine {
             self.release_unreferenced_ctx_page(page, saved_cursor);
         }
         if decide_restore(pointer_installed) == EncoderSchedRestore::Restore {
-            self.set_encoder_scheduler_mask(sched).err().unwrap_or(st)
+            self.restore_encoder_sched_mask(sched, channel, rl_bit, st)
         } else {
             self.record_encoder_sched_hold(channel, rl_bit);
             st
@@ -11918,7 +11941,7 @@ impl Engine for LiveEngine {
             if let Err(st) = self.set_encoder_scheduler_mask(sched | rl_bit)
                 .and_then(|()| self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit))
             {
-                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(st);
+                return self.restore_encoder_sched_mask(sched, channel, rl_bit, st);
             }
         } else {
             self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
@@ -11945,7 +11968,12 @@ impl Engine for LiveEngine {
         }
         if !preempted {
             if nvenc0 {
-                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(NvStatus(0x65));
+                return self.restore_encoder_sched_mask(
+                    sched,
+                    channel,
+                    rl_bit,
+                    NvStatus(0x65),
+                );
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
@@ -11960,7 +11988,12 @@ impl Engine for LiveEngine {
         let saved_cursor = self.vram_cursor;
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
             if nvenc0 {
-                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
+                return self.restore_encoder_sched_mask(
+                    sched,
+                    channel,
+                    rl_bit,
+                    status::NO_MEMORY,
+                );
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
@@ -15568,6 +15601,8 @@ mod tests {
         fail_sched_disable_write: bool,
         fail_sched_restore_read: bool,
         fail_sched_restore_write: bool,
+        /// SCHED_DISABLE write value whose store fails before updating the mock.
+        fail_sched_write_value: Option<u32>,
         runlist_writes: Vec<(u64, u32)>,
         ccsr_writes: Vec<(u64, u32)>,
         ccsr_unbinds: Vec<u64>,
@@ -15650,6 +15685,7 @@ mod tests {
                 fail_sched_disable_write: false,
                 fail_sched_restore_read: false,
                 fail_sched_restore_write: false,
+                fail_sched_write_value: None,
                 runlist_writes: Vec::new(),
                 ccsr_writes: Vec::new(),
                 ccsr_unbinds: Vec::new(),
@@ -15871,6 +15907,9 @@ mod tests {
                 return Ok(());
             }
             if offset == SCHED_DISABLE_REG {
+                if self.fail_sched_write_value == Some(val) {
+                    return Err(status::INVALID_STATE);
+                }
                 if val != 0 && self.fail_sched_disable_write {
                     return Err(status::INVALID_STATE);
                 }
@@ -28662,6 +28701,50 @@ mod tests {
         );
         assert_eq!(eng.encoder_sched_hold_mask, 0);
         assert_eq!(mock.with(|m| m.sched_disabled), 0);
+
+        // A failed scheduler restore before the pointer store keeps the hold
+        // for retirement so a later channel can still re-enable runlist 2.
+        mock.with(|m| {
+            m.sched_disabled = rl_bit;
+            m.fail_sched_write_value = Some(0);
+        });
+        assert_eq!(
+            eng.abandon_nvenc_ctx(status::INVALID_STATE, 0, 0x1000, 0x2000, false, false, 12, rl_bit),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(eng.encoder_sched_hold_channels[0], 12);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+        mock.with(|m| m.fail_sched_write_value = None);
+        Engine::channel_retired(&mut eng, 74, 12);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+    }
+
+    #[test]
+    fn failed_nvenc_setup_rearm_keeps_the_hold_until_retirement() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        let rl_bit = 1 << 2;
+        mock.with(|m| {
+            m.sched_disabled = rl_bit;
+            m.fail_sched_write_value = Some(0);
+        });
+        assert_eq!(
+            eng.release_encoder_sched_hold_for_setup(9, 0, rl_bit),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(eng.encoder_sched_hold_channels[0], 9);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+
+        mock.with(|m| m.fail_sched_write_value = None);
+        Engine::channel_retired(&mut eng, 74, 9);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+        eng.clear_and_free();
     }
 
     #[test]

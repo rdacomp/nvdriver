@@ -2341,7 +2341,11 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return 0;
 #endif
 }
-/* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own. The read makes sure the writes have arrived. */
+/* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own. The final
+ * read makes sure the writes have arrived. The recovery freeze is checked under
+ * p->access before mapping and again around each 2 MiB chunk of MMIO, so the
+ * freeze never waits behind a long fill and an admitted fill stops at the next
+ * chunk once `bar0_frozen` is published. */
 int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
 #if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
@@ -2349,18 +2353,38 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return -ENODEV;
 #else
     void __iomem *va;
+    u64 pos = 0;
+    int error = 0;
 
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p)) return -ENODEV;
-    if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
+    mutex_lock(&p->access);
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
         !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
         offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
-        return -ENXIO;
+        error = -ENXIO;
+    mutex_unlock(&p->access);
+    if (error) return error;
     va = ioremap_wc(pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) + offset, bytes);
     if (!va) return -ENOMEM;
-    memset_io(va, 0, bytes);
-    nv_rs_pci_context_wc_flush();
-    (void)readl((char __iomem *)va + bytes - 4);
+    while (pos < bytes) {
+        u64 want = min_t(u64, bytes - pos, 2ULL << 20);
+
+        mutex_lock(&p->access);
+        if (p->bar0_frozen || nv_rs_pci_is_removed(p)) {
+            mutex_unlock(&p->access);
+            iounmap(va);
+            return -ENODEV;
+        }
+        memset_io((char __iomem *)va + pos, 0, want);
+        nv_rs_pci_context_wc_flush();
+        if (pos + want == bytes)
+            (void)readl((char __iomem *)va + bytes - 4);
+        mutex_unlock(&p->access);
+        pos += want;
+        if (pos < bytes) cond_resched();
+    }
     iounmap(va);
     cond_resched();
     return 0;
@@ -2637,7 +2661,7 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u3
     int error = 0;
     if (!p || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p))
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p))
         error = -ENODEV;
     else if (READ_ONCE(p->suspend_dma_revoked))
         error = -EIO;

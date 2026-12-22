@@ -5350,12 +5350,17 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         return None;
     }
     let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + idx_off));
-    if tgp_idx >= ent_cnt {
+    let idx = if tgp_idx < ent_cnt {
+        tgp_idx
+    } else if ent_cnt == 1 {
+        // Match the single-entry fallback used by the other Power Policy readers.
+        0
+    } else {
         return None;
-    }
+    };
     let entry = ptr
         .checked_add(hdr_sz)?
-        .checked_add(tgp_idx.checked_mul(ent_sz)?)?;
+        .checked_add(idx.checked_mul(ent_sz)?)?;
     if entry.checked_add(14)? > PROM_BYTES {
         return None;
     }
@@ -7353,15 +7358,17 @@ mod tests {
             })
         );
         assert_eq!(read_rom(&build_rom(&rows, 2)), None);
-        // A single-entry table still parses with an unused/zero header index.
-        assert_eq!(
-            read_rom(&build_rom(&rows[..1], 0)),
-            Some(PwrLimits {
-                min_mw: 125_000,
-                default_mw: 200_000,
-                max_mw: 220_000,
-            })
-        );
+        // A single-entry table parses with an unused zero or out-of-range header index.
+        for header_idx in [0, 0xff] {
+            assert_eq!(
+                read_rom(&build_rom(&rows[..1], header_idx)),
+                Some(PwrLimits {
+                    min_mw: 125_000,
+                    default_mw: 200_000,
+                    max_mw: 220_000,
+                })
+            );
+        }
     }
 
     #[test]
