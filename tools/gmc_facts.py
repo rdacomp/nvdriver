@@ -562,16 +562,13 @@ def profile_values(root: Path, facts: dict, prefix: str = "") -> tuple:
             values[field] = found[0]
         else:
             missing[field] = f"{rel}: {[n for _, n in hits]} matches of the known shapes: none or ambiguous"
-    # Usable R620-shaped FMC layout requires gspTdispParams (620+). Else store bytes=0 so GB20x is refused.
-    # The zeroed offsets are fallback fields: write only those the caller asked for. An empty prefix still
-    # zeros the whole block.
-    if "layout.fmc.bytes" in values and "fmc.gspTdispParams" not in facts:
-        values["layout.fmc.bytes"] = 0
-        for k in ("boot_gsp_rm_params", "gsp_rm_params", "gsp_rm_mem_params", "gsp_tdisp_params"):
+    # Usable R620-shaped FMC layout requires gspTdispParams (620+). Else store bytes=0 so GB20x is refused, and zero
+    # the offsets. Decided from the facts: a field has the same value whatever other fields the prefix selects.
+    if PROFILE_FACTS["layout.fmc.bytes"] in facts and "fmc.gspTdispParams" not in facts:
+        for k in ("bytes", "boot_gsp_rm_params", "gsp_rm_params", "gsp_rm_mem_params", "gsp_tdisp_params"):
             if f"layout.fmc.{k}".startswith(prefix):
                 values[f"layout.fmc.{k}"] = 0
-        if "layout.fmc.gsp_tdisp_params".startswith(prefix):
-            missing.pop("layout.fmc.gsp_tdisp_params", None)
+        missing.pop("layout.fmc.gsp_tdisp_params", None)
     for field, (rel, pattern, expr) in PROFILE_SOURCE_EXPR.items():
         if not field.startswith(prefix):
             continue

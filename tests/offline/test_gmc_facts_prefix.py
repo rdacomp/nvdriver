@@ -103,6 +103,15 @@ class PrefixFilter(unittest.TestCase):
         for field in FMC_OFFSETS:
             self.assertEqual(values[field], 0)
 
+    def test_a_single_fmc_field_has_its_full_extraction_value(self):
+        facts = {"fmc.sizeof": 128, "fmc.bootGspRmParams": 64, "fmc.gspRmParams": 16, "fmc.gspRmMemParams": 24}
+        full, _missing = gmc_facts.profile_values(self.root, facts, "")
+        for field in ("layout.fmc.bytes", *FMC_OFFSETS):
+            with self.subTest(field=field):
+                values, missing = gmc_facts.profile_values(self.root, facts, field)
+                self.assertEqual(values, {field: full[field]})
+                self.assertEqual(missing, {})
+
     def test_tdisp_fact_keeps_the_measured_fmc_layout(self):
         facts = {"fmc.sizeof": 128, "fmc.gspTdispParams": 32, "fmc.bootGspRmParams": 8}
         values, _missing = gmc_facts.profile_values(self.root, facts, "")
