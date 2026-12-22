@@ -8954,7 +8954,13 @@ mod tests {
     #[test]
     fn a_booted_gpu_holds_runtime_pm_while_runtime_suspend_forgets_heap_zero() {
         // Matched at an identifier boundary, so `__pm_runtime_idle(` is not counted as `pm_runtime_idle(`.
-        const CALLS: [&str; 21] = [
+        const CALLS: [&str; 27] = [
+            "pm_runtime_dont_use_autosuspend(",
+            "__pm_runtime_use_autosuspend(",
+            "pm_generic_runtime_suspend(",
+            "guard(pm_runtime_",
+            "scoped_guard(pm_runtime_",
+            "PM_RUNTIME_ACQUIRE",
             "__pm_runtime_suspend(",
             "__pm_runtime_idle(",
             "__pm_runtime_put_autosuspend(",
@@ -8977,7 +8983,13 @@ mod tests {
             "nv_rs_pci_power_put(",
             "pm_request_autosuspend(",
         ];
-        const ALLOWED: [(&str, &str, usize); 19] = [
+        const ALLOWED: [(&str, &str, usize); 20] = [
+            // RTD3 teardown, after its own pm_runtime_get_noresume.
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_dont_use_autosuspend(",
+                1,
+            ),
             // A passive poll drops its reference with the put_autosuspend flags but without
             // renewing last_busy (pm_runtime_put_autosuspend marks it from 6.17).
             (
