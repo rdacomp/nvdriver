@@ -680,7 +680,8 @@ a new entry starts at SD-26.
   is no retry.
 - **nvdriver:** each head keeps one notifier buffer for all queries. A stop whose completion was not seen leaves the
   head marked, and the next query repeats the stop first. Until one is confirmed, no capture starts, the buffer is
-  not cleared, and the query fails with `-ETIMEDOUT`.
+  not cleared, and the query fails with `-ETIMEDOUT`. All waits of one query, retries included, share the 9 s that
+  stock's three waits can take; past that an update counts as not completed.
 - **Why:** an armed head writes an entry per frame without limit, so clearing or re-arming a buffer that may still
   be written corrupts the next result.
 - **Stock's likely reason:** guess: a lost notification was treated as cosmetic, for a debug query.
