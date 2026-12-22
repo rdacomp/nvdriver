@@ -8980,7 +8980,7 @@ mod tests {
             "nv_rs_pci_power_put",
             "pm_request_autosuspend",
         ];
-        const ALLOWED: [(&str, &str, usize); 20] = [
+        const ALLOWED: [(&str, &str, usize); 22] = [
             // RTD3 teardown, after its own pm_runtime_get_noresume.
             (
                 "kernel-open/nvidia/pci_driver.c",
@@ -8994,16 +8994,29 @@ mod tests {
                 "__pm_runtime_suspend",
                 1,
             ),
-            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow", 1),
+            // Comment mentions only: the comment above that call names the two helpers it stands in for.
+            (
+                "kernel-open/nvidia/hwmon_adapter.c",
+                "pm_runtime_put_autosuspend",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/hwmon_adapter.c",
+                "__pm_runtime_put_autosuspend",
+                1,
+            ),
+            // (+1: the NV_RS_RTD3_ALLOWED comment.)
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow", 2),
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_mark_last_busy",
                 5,
             ),
+            // (+1: the nv_indicate_idle comment.)
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_put_noidle",
-                1,
+                2,
             ),
             (
                 "kernel-open/nvidia/pci_driver.c",
@@ -9057,7 +9070,8 @@ mod tests {
                 1,
             ),
             // Six exits of the owner's start path, each after its own get.
-            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put", 6),
+            // (+1: the comment on the diagnostic open's put.)
+            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put", 7),
             // Definition and prototype, then the FFI line and `PowerReference::drop`.
             ("kernel-open/nvidia/pci_adapter.c", "nv_rs_pci_power_put", 1),
             ("kernel-open/nvidia/pci_adapter.h", "nv_rs_pci_power_put", 1),
@@ -9098,59 +9112,6 @@ mod tests {
             "pm_runtime_err_done_seq",
             "pm_runtime_err_can_retry",
         ];
-        // Comments blanked (line breaks kept); string and char literals are kept and scanned.
-        fn strip_comments(t: &str, c_chars: bool) -> std::string::String {
-            let b = t.as_bytes();
-            let mut out = Vec::with_capacity(b.len());
-            let mut i = 0;
-            while i < b.len() {
-                match b[i] {
-                    b'/' if b.get(i + 1) == Some(&b'/') => {
-                        while i < b.len() && b[i] != b'\n' {
-                            i += 1;
-                        }
-                    }
-                    b'/' if b.get(i + 1) == Some(&b'*') => {
-                        i += 2;
-                        while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
-                            if b[i] == b'\n' {
-                                out.push(b'\n');
-                            }
-                            i += 1;
-                        }
-                        i += 2;
-                        out.push(b' ');
-                    }
-                    q @ (b'"' | b'\'') if q == b'"' || c_chars => {
-                        out.push(q);
-                        i += 1;
-                        while i < b.len() && b[i] != q {
-                            if b[i] == b'\\' {
-                                out.push(b[i]);
-                                i += 1;
-                            }
-                            if i < b.len() {
-                                out.push(b[i]);
-                                i += 1;
-                            }
-                        }
-                        if i < b.len() {
-                            out.push(q);
-                            i += 1;
-                        }
-                    }
-                    c => {
-                        out.push(c);
-                        i += 1;
-                    }
-                }
-            }
-            std::string::String::from_utf8_lossy(&out).into_owned()
-        }
-        assert_eq!(
-            strip_comments("a /* pm_x */ b // pm_y\n\"//\" '\"' c", true),
-            "a   b \n\"//\" '\"' c"
-        );
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -9180,13 +9141,11 @@ mod tests {
                 .unwrap()
                 .replace('\\', "/");
             let bytes = std::fs::read(path).unwrap();
-            let text = strip_comments(
-                &std::string::String::from_utf8_lossy(&bytes),
-                !rel.ends_with(".rs"),
-            );
+            // Raw text, comments and strings included: a count can only be too high, never hide a call.
+            let text = std::string::String::from_utf8_lossy(&bytes);
             // Deny by default: every runtime-PM identifier, whether called, passed as a value or named
-            // in a guard (`scoped_guard (pm_runtime_active, dev)`), is either counted (each occurrence
-            // outside comments) or known not to drop the usage count.
+            // in a guard (`scoped_guard (pm_runtime_active, dev)`), is either counted (each occurrence,
+            // comment mentions included) or known not to drop the usage count.
             let b = text.as_bytes();
             let ident = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
             let mut counts = std::collections::BTreeMap::new();
