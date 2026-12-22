@@ -24,8 +24,8 @@
 # Anything else is refused before anything is torn down.
 # Exit status: 0 the reload completed. A failure before the teardown changes nothing and exits 1. A failure after it
 # restores the removed modules and exits 1 when the stack (and a display manager that was running) is back, 2 when the
-# stack is incomplete, 3 when the stack is back but the display manager did not start. A completed load whose display
-# manager does not start exits 3 as well.
+# stack is incomplete, 3 when the stack is back but the display manager did not start; the installed module files are
+# put back too. A completed load whose display manager does not start exits 3 as well, with the new files installed.
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -77,7 +77,20 @@ fi
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 UDEV_STOPPED=0
-trap 'rm -rf -- "${STAGE}"; [ "${UDEV_STOPPED}" = 0 ] || udevadm control --start-exec-queue; nv_rs_show_log' EXIT
+INSTALLED=() # the module names this run is replacing in MOD_DIR; empty once the new stack is loaded
+trap 'put_back_installed; rm -rf -- "${STAGE}"; [ "${UDEV_STOPPED}" = 0 ] || udevadm control --start-exec-queue; nv_rs_show_log' EXIT
+# A reload that fails after the install leaves MOD_DIR with the set it found, whatever stack is live: the next boot
+# must not load a replacement that was just rejected, nor a mix of old and new modules.
+put_back_installed() {
+    local name
+    for name in "${INSTALLED[@]}"; do
+        if [ -f "${STAGE}/installed-${name}" ]; then
+            install -m 0644 "${STAGE}/installed-${name}" "${MOD_DIR}/${name}"
+        else
+            rm -f -- "${MOD_DIR}/${name}"
+        fi || echo "error: could not put back ${MOD_DIR}/${name}: reinstall it before booting the desktop entry" >&2
+    done
+}
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
     if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
@@ -395,14 +408,13 @@ for ko in "${RS_KO}" "${RELOAD_KOS[@]}"; do
         exit 1
     fi
 done
-# Keep the installed Stage 2 modules for rollback: the install below overwrites them, and a replacement that
-# cannot load must not be the file the recovery retries.
-if [ -f "${MOD_DIR}/nvidia_rs_modeset.ko" ]; then
-    cp -- "${MOD_DIR}/nvidia_rs_modeset.ko" "${STAGE}/installed-nvidia_rs_modeset.ko" || exit 1
-fi
-if [ -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
-    cp -- "${MOD_DIR}/nvidia_rs_drm.ko" "${STAGE}/installed-nvidia_rs_drm.ko" || exit 1
-fi
+# Keep the installed modules: the install below overwrites them, and a replacement that cannot load must neither be
+# the file the recovery retries (Stage 2) nor stay installed for the next boot (put_back_installed).
+for name in nvidia_rs.ko nvidia_rs_modeset_bridge.ko nvidia_rs_modeset.ko nvidia_rs_drm.ko; do
+    if [ -f "${MOD_DIR}/${name}" ]; then
+        cp -- "${MOD_DIR}/${name}" "${STAGE}/installed-${name}" || exit 1
+    fi
+done
 # The modprobe mask the teardown needs (step 3) is written now, while nothing is changed yet, beside the staged modules
 # in /run, and after the teardown only renamed into /run/modprobe.d: a rename within /run needs no space, so neither
 # this run's log nor anything else that fills /run in between can make it fail.
@@ -417,6 +429,9 @@ MASK
 nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 # The installed files are the verified copies, which are also the ones loaded below.
 install -d -m 0755 "${MOD_DIR}"
+for ko in "${RS_KO}" "${RELOAD_KOS[@]}"; do
+    INSTALLED+=("$(basename -- "${ko}")")
+done
 install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"
 for ko in "${RELOAD_KOS[@]}"; do
     install -m 0644 "${ko}" "${MOD_DIR}/$(basename -- "${ko}")"
@@ -574,8 +589,8 @@ rollback_stage2_from_installed() {
     fi
 }
 
-# After the old core is removed, the removed modules are restored on the core this reload loads (the installed
-# files, as for a failed teardown): the Stage 1 modules loaded so far are unloaded first.
+# After the old core is removed, the removed modules are restored on the core this reload loads (Stage 2 from the copies
+# of the files that were installed, as for a failed teardown): the modules loaded so far are unloaded first.
 LOADED_MODS=()
 post_load_failed() { # post_load_failed REASON: exits 1
     local reason="$1" i
@@ -716,6 +731,7 @@ else
     load_stage1 nvidia_rs_modeset
     load_stage1 nvidia_rs_drm
 fi
+INSTALLED=() # the replacements are loaded: they stay installed
 
 udevadm control --start-exec-queue
 UDEV_STOPPED=0

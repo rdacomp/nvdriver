@@ -2,6 +2,7 @@
 nvidia_rs_modeset, nvidia_rs_drm; no stock module) with udev's exec queue stopped and timed rmmods. Run in a
 bubblewrap sandbox in which every command that would change the machine only records itself."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -10,15 +11,19 @@ import unittest
 from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
+OLD = {ko: f"old {ko}" for ko in ("nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm")}
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "620.73.04"
 BDF = "0000:01:00.0"
 
-# LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns.
+# LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns. INSMOD_REJECT: the content of a
+# module file insmod refuses.
 HOOKS = r'''
-for cmd in insmod modprobe sv systemctl install depmod udevadm chmod ln mknod; do
+for cmd in modprobe sv systemctl depmod udevadm chmod ln mknod; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
 done
+insmod() { echo "insmod $*" >> /work/ops; [ "$(cat "$1")" != "${INSMOD_REJECT:-}" ]; }
+install() { echo "install $*" >> /work/ops; command install "$@"; }
 rmmod() {
     echo "rmmod $*" >> /work/ops
     if [ "$1" = "${RMMOD_HANG:-}" ]; then sleep 30; fi
@@ -39,16 +44,22 @@ modinfo() {
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class Reload620Tests(unittest.TestCase):
-    def reload(self, loaded, rmmod_hang=""):
+    def reload(self, loaded, rmmod_hang="", insmod_reject="", absent=""):
+        """Reload with the build's modules, each holding its own name, over installed ones that hold "old NAME"
+        (ABSENT was not installed). self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "tools").mkdir()
+            mod_dir = work / "modules" / os.uname().release / "updates/nvidia-rs"
+            mod_dir.mkdir(parents=True)
             for script in ("reload_stage1.sh", "desktop_release.sh"):
                 shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             for ko in ("nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm"):
                 (work / "kernel-open").mkdir(exist_ok=True)
                 (work / "kernel-open" / f"{ko}.ko").write_text(ko)
+                if ko != absent:
+                    (mod_dir / f"{ko}.ko").write_text(f"old {ko}")
             (work / "boot/grub").mkdir(parents=True)
             (work / "boot/grub/grub.cfg").write_text(
                 "menuentry Ubuntu {}\nmenuentry 'Ubuntu — nvidia_rs Desktop (Stage 2)' {\n"
@@ -57,6 +68,8 @@ class Reload620Tests(unittest.TestCase):
             (work / "hooks.sh").write_text(HOOKS)
             # the GPU is bound to nvidia_rs, so the reload unbinds it and binds it again
             (work / "sys/bus/pci/drivers/nvidia_rs" / BDF).mkdir(parents=True)
+            (work / "sys/module/nvidia_rs/holders").mkdir(parents=True)
+            (work / "sys/module/nvidia_rs/refcnt").write_text("0\n")
             result = subprocess.run(
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
                  "--die-with-parent", "--cap-drop", "ALL",
@@ -67,7 +80,8 @@ class Reload620Tests(unittest.TestCase):
                  "--tmpfs", "/usr/local/sbin",
                  "--dir", "/run/systemd/system",
                  "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "boot"), "/boot",
-                 "--bind", str(work / "sys/bus"), "/sys/bus",
+                 "--bind", str(work / "sys/bus"), "/sys/bus", "--bind", str(work / "sys/module"), "/sys/module",
+                 "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
@@ -75,12 +89,13 @@ class Reload620Tests(unittest.TestCase):
                  "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",
                  "--setenv", "NV_RS_RMMOD_TIMEOUT", "1",
                  "--setenv", "LOADED", " ".join(loaded),
-                 "--setenv", "RMMOD_HANG", rmmod_hang,
+                 "--setenv", "RMMOD_HANG", rmmod_hang, "--setenv", "INSMOD_REJECT", insmod_reject,
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/reload_stage1.sh"],
                 capture_output=True, text=True, timeout=60,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
+            self.installed = {ko.stem: ko.read_text() for ko in mod_dir.iterdir()}
             return result, ops
 
     def test_stage2_reload_sequence(self):
@@ -89,7 +104,7 @@ class Reload620Tests(unittest.TestCase):
         stop = ops.index("udevadm control --stop-exec-queue")
         start = ops.index("udevadm control --start-exec-queue")
         rmmods = [op for op in ops if op.startswith("rmmod ")]
-        self.assertEqual(rmmods, ["rmmod nvidia_rs_drm", "rmmod nvidia_rs_modeset"])
+        self.assertEqual(rmmods, ["rmmod nvidia_rs_drm", "rmmod nvidia_rs_modeset", "rmmod nvidia_rs"])
         self.assertTrue(all(stop < ops.index(op) < start for op in rmmods))
         insmods = [op for op in ops if op.startswith("insmod ")]
         self.assertEqual(len(insmods), 3, ops)
@@ -102,6 +117,7 @@ class Reload620Tests(unittest.TestCase):
         installed = [op.split()[-1] for op in ops if op.startswith("install -m 0644 ")]
         self.assertEqual(sorted(Path(p).name for p in installed),
                          ["nvidia_rs.ko", "nvidia_rs_drm.ko", "nvidia_rs_modeset.ko"])
+        self.assertEqual(self.installed, {ko: ko for ko in OLD})
         self.assertFalse(any("bridge" in op or "nvidia-modeset" in op for op in ops), ops)
 
     def test_a_loaded_stock_driver_is_refused_before_anything_changes(self):
@@ -117,8 +133,26 @@ class Reload620Tests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rmmod nvidia_rs_modeset did not complete", result.stderr)
         self.assertFalse(any(op.startswith("insmod ") for op in ops), ops)
+        self.assertEqual(self.installed, OLD)
         # the EXIT trap starts udev's queue again
         self.assertEqual(ops[-1], "udevadm control --start-exec-queue", ops)
+
+    def test_a_rejected_replacement_is_neither_retried_nor_left_installed(self):
+        for reject in ("nvidia_rs_drm", "nvidia_rs_modeset"):
+            with self.subTest(reject=reject):
+                result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject=reject)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                # the running stack is the saved Stage 2 modules, and the next boot loads the set installed before
+                insmods = [op.split()[1] for op in ops if op.startswith("insmod ")]
+                self.assertRegex(insmods[-2], r"/installed-nvidia_rs_modeset\.ko$")
+                self.assertRegex(insmods[-1], r"/installed-nvidia_rs_drm\.ko$")
+                self.assertEqual(self.installed, OLD)
+
+    def test_a_rejected_module_that_was_not_installed_before_is_removed(self):
+        result, _ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject="nvidia_rs_drm",
+                                   absent="nvidia_rs_drm")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.installed, {ko: old for ko, old in OLD.items() if ko != "nvidia_rs_drm"})
 
 
 if __name__ == "__main__":
