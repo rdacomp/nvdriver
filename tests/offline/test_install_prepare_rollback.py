@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
+from test_dev_loop_and_fw_extractor import sandboxed_bind_script
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,6 +18,7 @@ HOOKS = r'''
 make() { :; }
 mokutil() { return 1; }
 mountpoint() { return 1; }
+mount() { printf 'mount:%s\n' "$*" >> /work/events; return 0; }
 replace_gpu_binding() {
   local driver=/sys/bus/pci/drivers/nvidia_rs bdf=$1
   rm -rf "$driver/$bdf"
@@ -34,6 +36,20 @@ stat() {
       replace_gpu_binding "$REPLACE_NATIVE_BINDING"
       printf 'replace-native-binding:%s\n' "$REPLACE_NATIVE_BINDING" >> /work/events
       touch /work/native-binding-replaced
+    fi
+    # Replace the binding when the final nvidia-persistenced recheck reads
+    # it, after the first post-bind verification already passed.
+    if [ -n "${REPLACE_NATIVE_BINDING_ON_RECHECK:-}" ] &&
+       [ ! -e /work/native-binding-replaced ] &&
+       grep -q "^bind:$REPLACE_NATIVE_BINDING_ON_RECHECK$" /work/events; then
+      rechecks=$(cat /work/post-bind-native-stats 2>/dev/null || echo 0)
+      rechecks=$((rechecks + 1))
+      printf '%s\n' "$rechecks" > /work/post-bind-native-stats
+      if [ "$rechecks" -eq 2 ]; then
+        replace_gpu_binding "$REPLACE_NATIVE_BINDING_ON_RECHECK"
+        printf 'replace-native-binding:%s\n' "$REPLACE_NATIVE_BINDING_ON_RECHECK" >> /work/events
+        touch /work/native-binding-replaced
+      fi
     fi
     printf 'c3:0\n'
     return 0
@@ -149,10 +165,27 @@ sudo() {
         return 0
       fi
       case "$2 $3" in
-        "tools/bind_dev_nodes.sh --list-bound"|"tools/bind_dev_nodes.sh --check-bind") return 0 ;;
+        "tools/bind_dev_nodes.sh --list-bound") return 0 ;;
+        "tools/bind_dev_nodes.sh --check-bind")
+          if [ "${REAL_BIND_NODES:-0}" = 1 ]; then
+            if [ -n "${REPLACE_BEFORE_ALIAS_PREFLIGHT:-}" ] &&
+               [ ! -e /work/alias-preflight-replaced ]; then
+              replace_gpu_binding "$REPLACE_BEFORE_ALIAS_PREFLIGHT"
+              printf 'replace-alias-preflight:%s\n' "$REPLACE_BEFORE_ALIAS_PREFLIGHT" >> /work/events
+              touch /work/alias-preflight-replaced
+            fi
+            printf 'check-bind:%s\n' "$*" >> /work/events
+            /bin/bash /work/tools/bind_dev_nodes.sh "${@:3}"
+            return $?
+          fi
+          return 0 ;;
         "tools/bind_dev_nodes.sh --bind")
           printf 'alias-bind:%s\n' "$*" >> /work/events
           [ "${FAIL_ALIAS_BIND:-}" != 1 ] || return 1
+          if [ "${REAL_BIND_NODES:-0}" = 1 ]; then
+            /bin/bash /work/tools/bind_dev_nodes.sh "${@:3}"
+            return $?
+          fi
           return 0 ;;
       esac
       printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
@@ -256,7 +289,9 @@ class InstallPrepareRollback(unittest.TestCase):
                  replace_after_bind='', replace_on_post_bind_minor='',
                  fail_alias_bind='0', record_bind_binding='0',
                  fail_unbind_after_effect='', native_nodes=False,
-                 replace_native_binding=''):
+                 replace_native_binding='', real_bind_nodes='0',
+                 replace_native_binding_on_recheck='',
+                 replace_before_alias_preflight=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -275,6 +310,19 @@ class InstallPrepareRollback(unittest.TestCase):
                 (pci_device / 'subsystem_device').write_text('0x1040\n')
             (work / 'modules').write_text('nvidia_rs 4096 1\n')
             (work / 'events').touch()
+            if real_bind_nodes == '1':
+                (work / 'dev').mkdir()
+                (work / 'proc').mkdir()
+                (work / 'tools').mkdir()
+                (work / 'dev/nvidia-rs-rmapi-gpu0').write_text('node')
+                (work / 'dev/nvidia-rs-rmapi-ctl').write_text('')
+                misc = work / 'sys/class/misc/nvidia-rs-rmapi-gpu0'
+                misc.mkdir(parents=True)
+                (misc / 'dev').write_text('0:0\n')
+                (work / 'tools/nvdriver_gpu_minor.py').write_text('')
+                source = sandboxed_bind_script(Path('/work'))
+                source = source.replace('[ ! -c ', '[ ! -f ').replace('[ -c ', '[ -f ')
+                (work / 'tools/bind_dev_nodes.sh').write_text(source)
             (work / 'hooks.sh').write_text(HOOKS)
             shutil.copyfile(ROOT / 'install.sh', work / 'install.sh')
             command = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent',
@@ -316,6 +364,11 @@ class InstallPrepareRollback(unittest.TestCase):
                        fail_unbind_after_effect,
                        '--setenv', 'REPLACE_NATIVE_BINDING',
                        replace_native_binding,
+                       '--setenv', 'REAL_BIND_NODES', real_bind_nodes,
+                       '--setenv', 'REPLACE_NATIVE_BINDING_ON_RECHECK',
+                       replace_native_binding_on_recheck,
+                       '--setenv', 'REPLACE_BEFORE_ALIAS_PREFLIGHT',
+                       replace_before_alias_preflight,
                        '--setenv', 'BUILD_BRIDGES', '0',
                        '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                        '--setenv', 'EXTRACT_FIRMWARE', '0',
@@ -674,6 +727,78 @@ class InstallPrepareRollback(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn(
             'Could not restore the previous /dev/nvidia device aliases.',
+            proc.stderr,
+        )
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_restores_alias_without_procfs_page_and_restarts_persistenced(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0',),
+            aliases='1',
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            real_bind_nodes='1',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('Rebound device 0000:01:00.0.', proc.stderr)
+        self.assertNotIn('could not verify rollback restoration', proc.stderr)
+        preflights = [e for e in events if e.startswith('check-bind:')]
+        binds = [e for e in events if e.startswith('alias-bind:')]
+        self.assertEqual(len(preflights), 1, events)
+        self.assertEqual(len(binds), 1, events)
+        pre_pin = re.search(r'--pin nvidia0=([^ ]+)', preflights[0])
+        bind_pin = re.search(r'--pin nvidia0=([^ ]+)', binds[0])
+        self.assertIsNotNone(pre_pin, preflights[0])
+        self.assertIsNotNone(bind_pin, binds[0])
+        pre_fields = pre_pin.group(1).split(',')
+        bind_fields = bind_pin.group(1).split(',')
+        self.assertEqual(len(pre_fields), 4)
+        self.assertEqual(len(bind_fields), 4)
+        # Both checks verify the same PCI device identity and minor; the
+        # rollback pin carries the rebound binding inode.
+        self.assertEqual((pre_fields[0], pre_fields[2], pre_fields[3]),
+                         (bind_fields[0], bind_fields[2], bind_fields[3]))
+        self.assertEqual(bind_fields[2], '0x10de:0x1b06:0x10de:0x1040')
+        self.assertEqual(bind_fields[3], '0')
+        self.assertIn('mount:--bind /work/dev/nvidia-rs-rmapi-gpu0 /work/dev/nvidia0', events)
+        self.assertIn('systemctl:start nvidia-persistenced', events)
+
+    def test_alias_preflight_rejects_changed_binding_before_teardown(self):
+        proc, events = self.exercise(
+            aliases='1',
+            real_bind_nodes='1',
+            replace_before_alias_preflight='0000:01:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('replace-alias-preflight:0000:01:00.0', events)
+        self.assertIn(
+            'refusing nvidia0: PCI binding at 0000:01:00.0 changed since the rollback snapshot',
+            proc.stderr,
+        )
+        self.assertIn(
+            'ABORT: could not verify rollback restoration of the mounted /dev/nvidia aliases.',
+            proc.stderr,
+        )
+        self.assertFalse([e for e in events if e.startswith(('umount:', 'prepare:', 'unbind:', 'bind:'))])
+
+    def test_rollback_rechecks_native_binding_before_restarting_persistenced(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            native_nodes=True,
+            replace_native_binding_on_recheck='0000:01:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('replace-native-binding:0000:01:00.0', events)
+        self.assertIn(
+            'Leaving /dev/nvidia0 unverified: the PCI binding at '
+            '0000:01:00.0 changed since it was verified.',
             proc.stderr,
         )
         self.assertIn(

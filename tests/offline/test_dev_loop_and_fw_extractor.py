@@ -859,8 +859,10 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertEqual(calls, "")
 
     def run_pinned_bind(self, *, binding_override=None, pci_override=None,
-                        info_minor="0", sysfs_dev_override=None,
-                        binding_present=True, node_present=True):
+                        info_minor="0", info_page=True, rmapi_minor="0",
+                        sysfs_dev_override=None,
+                        binding_present=True, node_present=True,
+                        check_bind=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -883,8 +885,17 @@ class TestBindDevNodesArguments(unittest.TestCase):
             (device / "subsystem_device").write_text("0x1040\n")
             info = root / "proc/driver/nvidia/gpus" / bdf
             info.mkdir(parents=True)
-            (info / "information").write_text(
-                f"Bus Location: \t {bdf}\nDevice Minor: \t {info_minor}\n"
+            if info_page:
+                (info / "information").write_text(
+                    f"Bus Location: \t {bdf}\nDevice Minor: \t {info_minor}\n"
+                )
+            (root / "dev/nvidia-rs-rmapi-ctl").write_text("")
+            (root / "nvdriver_gpu_minor.py").write_text(
+                "import os\n"
+                "minor = os.environ.get('FIXTURE_RMAPI_MINOR', '')\n"
+                "if not minor.isdigit():\n"
+                "    raise SystemExit(1)\n"
+                "print(minor)\n"
             )
             node = root / "dev/nvidia-rs-rmapi-gpu0"
             if node_present:
@@ -917,9 +928,11 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env = os.environ.copy()
             env.pop("NV_RS_BIND_ALLOW_NONHOST_NS", None)
             env.update(PATH=f"{root / 'bin'}:/usr/bin:/bin",
-                       NODE_COMMAND_LOG=str(log))
+                       NODE_COMMAND_LOG=str(log),
+                       FIXTURE_RMAPI_MINOR=str(rmapi_minor))
+            mode = "--check-bind" if check_bind else "--bind"
             proc = subprocess.run(
-                [bash, str(script), "--bind", "--only", "nvidia0",
+                [bash, str(script), mode, "--only", "nvidia0",
                  "--pin", f"nvidia0={bdf},{binding},{pci},0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
@@ -932,6 +945,41 @@ class TestBindDevNodesArguments(unittest.TestCase):
         self.assertIn("mount --bind", calls)
         self.assertIn("nvidia-rs-rmapi-gpu0", calls)
         self.assertIn("nvidia0", calls)
+
+    def test_pinned_alias_uses_rmapi_minor_without_the_procfs_page(self):
+        for check_bind in (False, True):
+            with self.subTest(check_bind=check_bind):
+                proc, calls = self.run_pinned_bind(info_page=False, check_bind=check_bind)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                if check_bind:
+                    self.assertNotIn("mount --bind", calls)
+                else:
+                    self.assertIn("mount --bind", calls)
+
+    def test_pinned_alias_fails_closed_without_any_minor_source(self):
+        for check_bind in (False, True):
+            with self.subTest(check_bind=check_bind):
+                proc, calls = self.run_pinned_bind(
+                    info_page=False, rmapi_minor="", check_bind=check_bind)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(
+                    "refusing nvidia0: cannot verify the GPU minor of 0000:01:00.0",
+                    proc.stderr,
+                )
+                self.assertNotIn("mount --bind", calls)
+
+    def test_pinned_alias_preflight_refuses_changed_identity_without_procfs_page(self):
+        for kwargs, message in (
+            ({"binding_override": "0:999999"}, "changed since the rollback snapshot"),
+            ({"pci_override": "0x10de:0x1b80:0x10de:0x1040"},
+             "PCI device at 0000:01:00.0 changed"),
+            ({"rmapi_minor": "1"}, "no longer owns GPU minor 0"),
+        ):
+            with self.subTest(message=message):
+                proc, calls = self.run_pinned_bind(info_page=False, check_bind=True, **kwargs)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(message, proc.stderr)
+                self.assertNotIn("mount --bind", calls)
 
     def test_pinned_alias_refuses_a_successor_binding_or_device(self):
         for kwargs, message in (
