@@ -351,6 +351,7 @@ declare -A native_bdfs=()
 declare -A saved_drm_cards=()
 declare -A saved_minors=()
 declare -A saved_bindings=()
+declare -A verified_bindings=()
 declare -A saved_pci_identities=()
 declare -A saved_vf_counts=()
 declare -A stock_images=()
@@ -401,6 +402,22 @@ binding_matches_snapshot() {
   local dev=$1 current_binding
   current_binding=$(binding_identity "$dev") || return 1
   [ "$current_binding" = "${saved_bindings[$dev]:-}" ]
+}
+# The binding rollback expects at an address: the identity verified when it
+# rebound the device, or the snapshot identity while that binding is present.
+expected_binding_identity() {
+  local dev=$1
+  if [ -n "${verified_bindings[$dev]:-}" ]; then
+    printf '%s\n' "${verified_bindings[$dev]}"
+  elif binding_matches_snapshot "$dev"; then
+    printf '%s\n' "${saved_bindings[$dev]:-}"
+  fi
+}
+binding_matches_identity() {
+  local dev=$1 expected=$2 current_binding
+  [ -n "$expected" ] || return 1
+  current_binding=$(binding_identity "$dev") || return 1
+  [ "$current_binding" = "$expected" ]
 }
 # The PCI attributes identify the device behind the driver link. Unlike the
 # link inode they stay readable after an unbind, so rollback can tell the
@@ -581,7 +598,7 @@ restore_gpu_binding() {
   fi
   # Accept the saved minor and alias layout only while the snapshotted device
   # is still behind the new binding. The new binding link identifies this
-  # rebound instance for alias publication.
+  # rebound instance for alias publication and the final native-node check.
   if ! verified_binding=$(binding_identity "$dev"); then
     echo "Could not identify the restored PCI binding for $bdf." >&2
     return 3
@@ -631,8 +648,8 @@ restore_prepared_devices() {
   local layout_conflict=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
   local alias_pins=() alias_bind_args=() pin
-  local expected_binding current_binding
-  local -A restore_by_minor=() draining_prepared=() layout_changed=() verified_bindings=()
+  local expected_binding
+  local -A restore_by_minor=() draining_prepared=() layout_changed=()
   if ! loaded=$(lsmod); then
     echo "Could not check which modules remain loaded. Verify driver state before restarting workloads." >&2
     return
@@ -815,16 +832,8 @@ restore_prepared_devices() {
             nodes_ok=0
             continue
           fi
-          if [ -n "${verified_bindings[$alias_dev]:-}" ]; then
-            expected_binding=${verified_bindings[$alias_dev]}
-          elif binding_matches_snapshot "$alias_dev"; then
-            expected_binding=${saved_bindings[$alias_dev]:-}
-          else
-            expected_binding=
-          fi
-          if [ -z "$expected_binding" ] ||
-             ! current_binding=$(binding_identity "$alias_dev") ||
-             [ "$current_binding" != "$expected_binding" ]; then
+          expected_binding=$(expected_binding_identity "$alias_dev")
+          if ! binding_matches_identity "$alias_dev" "$expected_binding"; then
             echo "Could not pin /dev/$alias: the PCI binding at $bdf changed since it was verified." >&2
             nodes_ok=0
             continue
@@ -848,7 +857,8 @@ restore_prepared_devices() {
   fi
   for name in "${!native_bdfs[@]}"; do
     bdf=${native_bdfs[$name]}
-    if [ -n "${layout_changed[/sys/bus/pci/drivers/nvidia_rs/$bdf]:-}" ]; then
+    dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+    if [ -n "${layout_changed[$dev]:-}" ]; then
       nodes_ok=0
       continue
     fi
@@ -857,6 +867,13 @@ restore_prepared_devices() {
       nodes_ok=0
     elif ! pci_device_matches_snapshot "$bdf"; then
       echo "Leaving /dev/$name unverified: the PCI device at $bdf changed since the rollback snapshot." >&2
+      nodes_ok=0
+    # The native open path selects the live GPU by minor, so the saved minor
+    # is only safe while the binding that owns it is still the snapshotted or
+    # verified one.
+    elif ! expected_binding=$(expected_binding_identity "$dev") ||
+         ! binding_matches_identity "$dev" "$expected_binding"; then
+      echo "Leaving /dev/$name unverified: the PCI binding at $bdf changed since it was verified." >&2
       nodes_ok=0
     fi
   done
