@@ -478,8 +478,11 @@ has_drm_card() {
 # The driver recreates its character devices on rebind with its creation
 # policy (DeviceFile* and udev rules), not an administrator's later mode,
 # ownership or ACL. Snapshot the effective policy of every GPU device node the
-# rollback path can recreate or republish, and reproduce and verify it before
-# rollback reports the nodes ready or restarts nvidia-persistenced.
+# rollback path can recreate or republish, and reproduce and verify it as soon
+# as the node exists, before saved aliases are republished and before rollback
+# reports the nodes ready or restarts nvidia-persistenced. A node whose policy
+# differs is locked to mode 0000 while it is restored so a failed or
+# interrupted replay never leaves it at the creation policy.
 node_policy_has_extended_acl() {
   local line
   while IFS= read -r line; do
@@ -497,13 +500,29 @@ node_policy_ls_has_acl() {
   read -r mode _ <<<"$listing"
   [[ "$mode" == *+ ]]
 }
+# 0 when the path has an extended ACL, 1 when it does not, 2 when it cannot be
+# inspected.
+node_policy_path_has_extended_acl() {
+  local path=$1 acl_text acl_status=0
+  if command -v getfacl >/dev/null 2>&1; then
+    if ! acl_text=$(getfacl -cpn -- "$path" 2>/dev/null); then
+      return 2
+    fi
+    if node_policy_has_extended_acl "$acl_text"; then
+      return 0
+    fi
+    return 1
+  fi
+  node_policy_ls_has_acl "$path" || acl_status=$?
+  return "$acl_status"
+}
 snapshot_node_policy() {
   local path=$1 policy acl_text acl_file acl_status=0
   if [ ! -e "$path" ] && [ ! -L "$path" ]; then
     return 0
   fi
   if ! policy=$(stat -Lc '%u:%g:%a' -- "$path" 2>/dev/null) ||
-     ! [[ "$policy" =~ ^[0-9]+:[0-9]+:[0-7]{3,4}$ ]]; then
+     ! [[ "$policy" =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]]; then
     echo "ABORT: could not snapshot the device-node policy for $path." >&2
     return 1
   fi
@@ -568,7 +587,7 @@ snapshot_node_policies() {
   local name path dev minor guard bdf
   node_policy_paths=()
   for name in "${!native_bdfs[@]}"; do
-    add_node_policy_path "/dev/$name" "${native_bdfs[$name]}"
+    add_node_policy_path "/dev/$name" "/sys/bus/pci/drivers/nvidia_rs/${native_bdfs[$name]}"
   done
   if [ -c /dev/nvidiactl ] &&
      [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" = "c3:ff" ]; then
@@ -642,24 +661,14 @@ verify_node_policy() {
   fi
   case "$acl_state" in
     none)
-      if command -v getfacl >/dev/null 2>&1; then
-        if ! acl_text=$(getfacl -cpn -- "$path" 2>/dev/null); then
-          echo "Could not verify the device-node ACL for $path." >&2
-          return 1
-        fi
-        if node_policy_has_extended_acl "$acl_text"; then
-          echo "Could not verify the device-node policy for $path: unexpected extended ACL." >&2
-          return 1
-        fi
-      else
-        node_policy_ls_has_acl "$path" || acl_status=$?
-        if [ "$acl_status" -eq 0 ]; then
-          echo "Could not verify the device-node policy for $path: unexpected extended ACL." >&2
-          return 1
-        elif [ "$acl_status" -eq 2 ]; then
-          echo "Could not verify the device-node ACL for $path." >&2
-          return 1
-        fi
+      node_policy_path_has_extended_acl "$path"
+      acl_status=$?
+      if [ "$acl_status" -eq 0 ]; then
+        echo "Could not verify the device-node policy for $path: unexpected extended ACL." >&2
+        return 1
+      elif [ "$acl_status" -eq 2 ]; then
+        echo "Could not verify the device-node ACL for $path." >&2
+        return 1
       fi ;;
     saved)
       if ! command -v getfacl >/dev/null 2>&1; then
@@ -683,18 +692,14 @@ verify_node_policy() {
       return 1 ;;
   esac
 }
+# The node's caller has verified its binding and, for a node that differed
+# from the snapshot, locked it to mode 0000 already. Reproduce the recorded
+# ownership, extended ACL (or its absence) and mode, then verify the result.
 restore_node_policy() {
   local path=$1 policy=${saved_node_policies[$1]} uid gid mode
   local acl_state=${saved_node_acl_states[$1]:-none} acl_file=${saved_node_acl_files[$1]:-}
-  local drm_bdf=${saved_node_drm_bdfs[$1]:-}
-  if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-    echo "Could not restore the device-node policy for $path: the device node is missing." >&2
-    return 1
-  fi
-  if [ -n "$drm_bdf" ] && ! node_policy_drm_matches "$path" "$drm_bdf"; then
-    echo "Could not restore the device-node policy for $path: the DRM device changed." >&2
-    return 1
-  fi
+  local acl_status=0
+  IFS=: read -r uid gid mode <<<"$policy"
   case "$acl_state" in
     unavailable)
       echo "Could not restore the device-node ACL for $path: no ACL tooling was available before teardown." >&2
@@ -704,11 +709,23 @@ restore_node_policy() {
         echo "Could not restore the device-node ACL for $path: setfacl is unavailable." >&2
         return 1
       fi ;;
+    none)
+      node_policy_path_has_extended_acl "$path"
+      acl_status=$?
+      if [ "$acl_status" -eq 0 ]; then
+        if ! command -v setfacl >/dev/null 2>&1; then
+          echo "Could not restore the device-node ACL for $path: unexpected extended ACL and setfacl is unavailable." >&2
+          return 1
+        fi
+        if ! sudo setfacl -b -- "$path"; then
+          echo "Could not restore the device-node ACL for $path." >&2
+          return 1
+        fi
+      elif [ "$acl_status" -eq 2 ]; then
+        echo "Could not restore the device-node ACL for $path." >&2
+        return 1
+      fi ;;
   esac
-  if verify_node_policy "$path" 2>/dev/null; then
-    return 0
-  fi
-  IFS=: read -r uid gid mode <<<"$policy"
   if ! sudo chown --no-dereference "${uid}:${gid}" -- "$path"; then
     echo "Could not restore the device-node ownership for $path." >&2
     return 1
@@ -725,13 +742,73 @@ restore_node_policy() {
   fi
   verify_node_policy "$path"
 }
+# A recreated node's saved policy may only be replayed while its guarded PCI
+# binding is still the snapshotted one or the verified rollback binding.
+node_policy_guard_verified() {
+  local guard=$1
+  binding_matches_snapshot "$guard" && return 0
+  [ -n "${verified_bindings[$guard]:-}" ] &&
+    binding_matches_identity "$guard" "${verified_bindings[$guard]}"
+}
+node_policy_is_alias_path() {
+  local path=$1 alias
+  for alias in "${aliases[@]}"; do
+    [ "$path" = "/dev/$alias" ] && return 0
+  done
+  return 1
+}
+# The early pass runs right after nodes are recreated, before saved aliases
+# are republished, and skips alias paths and nodes that do not exist yet. The
+# final pass covers every recorded node and verifies it. Every path that
+# differs from the snapshot is locked to mode 0000 before any policy is
+# applied, so a failed or interrupted replay leaves it restricted.
 restore_node_policies() {
-  local ok=1 path guard
+  local mode=${1:-final} ok=1 path guard drm_bdf
+  local -a restore_paths=()
   for path in "${!saved_node_policies[@]}"; do
-    guard=${saved_node_guards[$path]:-}
-    if [ -n "$guard" ] && [ -n "${layout_changed[$guard]:-}" ]; then
+    if [ "$mode" = early ] && node_policy_is_alias_path "$path"; then
       continue
     fi
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+      if [ "$mode" = early ]; then
+        continue
+      fi
+      echo "Could not restore the device-node policy for $path: the device node is missing." >&2
+      ok=0
+      continue
+    fi
+    guard=${saved_node_guards[$path]:-}
+    if [ -n "$guard" ]; then
+      if [ -n "${layout_changed[$guard]:-}" ] ||
+         ! pci_device_matches_snapshot "${guard##*/}"; then
+        continue
+      fi
+      if ! node_policy_guard_verified "$guard"; then
+        if ! sudo chmod 0000 -- "$path"; then
+          echo "Could not restrict the device-node mode for $path." >&2
+        fi
+        echo "Could not restore the device-node policy for $path: the PCI binding at ${guard##*/} is unverified." >&2
+        ok=0
+        continue
+      fi
+    fi
+    drm_bdf=${saved_node_drm_bdfs[$path]:-}
+    if [ -n "$drm_bdf" ] && ! node_policy_drm_matches "$path" "$drm_bdf"; then
+      echo "Could not restore the device-node policy for $path: the DRM device changed." >&2
+      ok=0
+      continue
+    fi
+    if verify_node_policy "$path" 2>/dev/null; then
+      continue
+    fi
+    if ! sudo chmod 0000 -- "$path"; then
+      echo "Could not restrict the device-node mode for $path." >&2
+      ok=0
+      continue
+    fi
+    restore_paths+=("$path")
+  done
+  for path in "${restore_paths[@]}"; do
     if ! restore_node_policy "$path"; then
       ok=0
     fi
@@ -1048,6 +1125,11 @@ restore_prepared_devices() {
       break
     fi
   done < <(printf '%s\n' "${!restore_by_minor[@]}" | sort -n)
+  # Restore the recorded node policy on the nodes the driver just recreated
+  # before any further rollback work, even after an earlier rollback error.
+  if ! restore_node_policies early; then
+    nodes_ok=0
+  fi
   for dev in "${!draining_prepared[@]}"; do
     [ -e "$dev" ] || continue
     echo "Prepared device ${dev##*/} remains bound or has a new binding. Its preparation could not be verified." >&2
@@ -1095,6 +1177,11 @@ restore_prepared_devices() {
       nodes_ok=0
     fi
   done
+  # Companion modules can publish more nodes (DRM, capabilities); replay the
+  # saved policy again before any saved alias is republished over them.
+  if ! restore_node_policies early; then
+    nodes_ok=0
+  fi
   for alias in "${alias_unmount_attempts[@]}"; do
     bdf=${alias_bdfs[$alias]:-}
     alias_dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
@@ -1145,6 +1232,12 @@ restore_prepared_devices() {
       echo "Could not restore the previous /dev/nvidia device aliases." >&2
       nodes_ok=0
     fi
+  fi
+  # Alias publication can create native major-195 nodes or capability nodes;
+  # replay and verify every saved policy regardless of earlier rollback
+  # failures.
+  if ! restore_node_policies; then
+    nodes_ok=0
   fi
   # Re-verify every restored GPU binding, native node and DRM card. Called
   # after alias publication and again immediately before starting
@@ -1206,11 +1299,6 @@ restore_prepared_devices() {
     [ "$ok" = 1 ]
   }
   if ! restored_nodes_verified; then
-    nodes_ok=0
-  fi
-  # Reproduce the recorded effective node policy on the recreated nodes and
-  # verify it before treating rollback as ready to restart nvidia-persistenced.
-  if [ "$nodes_ok" = "1" ] && ! restore_node_policies; then
     nodes_ok=0
   fi
   if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ] && [ "$nodes_ok" = "1" ]; then

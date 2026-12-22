@@ -238,12 +238,24 @@ workloads.
 Before teardown the installer records the effective ownership, mode and POSIX
 ACL of the GPU device nodes it manages: native `/dev/nvidia*` nodes, mounted
 aliases, driver-created `/dev/nvidia-rs*` nodes, `/dev/nvidia-caps/*`
-capability nodes and DRM nodes. If rollback recreates or republishes those
-nodes, it reapplies and verifies the recorded policy before restarting
-`nvidia-persistenced`. A recorded ACL cannot be restored when the ACL tools
-are missing, and a node whose recorded policy cannot be verified leaves
-rollback incomplete with `nvidia-persistenced` stopped instead of accepting
-the driver's default creation mode.
+capability nodes and DRM nodes. Install the ACL tools (`getfacl` and
+`setfacl`, from the `acl` package) before running the installer when those
+nodes may carry extended ACLs: without `getfacl` the installer cannot record
+an extended ACL in the rollback snapshot and fails closed if it must recreate
+that node, and without `setfacl` it cannot restore or remove an extended ACL.
+If rollback recreates a GPU device node it reapplies and verifies the recorded
+policy as soon as the node exists: driver-created and alias source nodes before
+saved aliases are republished, and any alias node created during publication
+immediately afterwards. It still replays the policy after an earlier rollback
+error. A recreated node
+briefly carries the driver's creation mode (0666 by default) until that
+replay, and correcting the mode later does not close file descriptors that
+were opened during the window, so keep untrusted local processes out of the
+maintenance window. Nodes whose policy differs from the snapshot are locked to
+mode 0000 while the recorded policy is applied, so a failed or interrupted
+replay leaves them restricted. A node whose recorded policy cannot be verified
+leaves rollback incomplete with `nvidia-persistenced` stopped instead of
+accepting the driver's default creation mode.
 
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo
