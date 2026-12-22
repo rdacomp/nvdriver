@@ -89,7 +89,7 @@ void nv_rs_rtd3_params(u32 *mode, u32 *vram_threshold_mib)
 
 /* Runtime-PM steps probe took (nv_rs_gpu_owner rtd3_flags); remove undoes exactly these. */
 #define NV_RS_RTD3_PUT        (1u << 0) /* probe's usage reference dropped, autosuspend on */
-#define NV_RS_RTD3_ALLOWED    (1u << 1) /* nv_allow_runtime_suspend: pm_runtime_allow */
+#define NV_RS_RTD3_ALLOWED    (1u << 1) /* nv_allow_runtime_suspend: runtime PM allowed */
 #define NV_RS_RTD3_AUDIO_LINK (1u << 2) /* runtime-PM device link from the HDA function */
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
@@ -282,7 +282,7 @@ static bool nv_rs_rtd3_link_audio(struct pci_dev *pdev)
 }
 
 /* rm_enable_dynamic_power_management: drop probe's usage reference (stock drops its initial
- * coarse reference, then nv_indicate_idle does pm_runtime_put_noidle). NEVER keeps it, so the
+ * coarse reference, then nv_indicate_idle drops it without an idle request). NEVER keeps it, so the
  * GPU cannot runtime-suspend even if power/control is set to auto. */
 static void nv_rs_rtd3_enable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, int config)
 {

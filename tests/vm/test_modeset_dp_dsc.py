@@ -3246,6 +3246,8 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 }}
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
+/* The GPU stays present in this fixture. */
+static int kms_commit_lock(struct nv_rs_kms_device *d) {{ mutex_lock(&d->commit_lock); return 0; }}
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ (void)dev; return 0U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
@@ -4729,6 +4731,16 @@ int main(void) {{
         commit = extract_function(source, "static int kms_commit_head(")
         self.assertLess(commit.index("kms_commit_lock(dev)"), commit.index("kms_dp_adopt_retained_cleanups_locked("))
 
+
+    def test_commit_lock_is_taken_through_kms_commit_lock(self):
+        # Every commit_lock user goes through kms_commit_lock(), which refuses a GPU that is gone;
+        # only the removal path itself takes the raw mutex.
+        import re
+        source = MODESET_SOURCE.read_text()
+        heads = [(m.start(), m.group(1)) for m in re.finditer(r"^static [^;{\n]*?\b(\w+)\(", source, re.M)]
+        owners = {max(h for h in heads if h[0] < m.start())[1]
+                  for m in re.finditer(r"mutex_lock\(&dev->commit_lock\)", source)}
+        self.assertEqual(owners, {"kms_commit_lock", "kms_mark_gpu_gone"})
     def test_rebind_preserves_old_head_cleanup_until_handoff(self):
         source = MODESET_SOURCE.read_text()
         mark_fn = extract_function(

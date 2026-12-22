@@ -4054,15 +4054,19 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	 * dp_manual_at_init=1. Stock sends it from the EvoMainLink ctor. */
 	if (probe_ok && dev->rm_disp_ready && dp_mask != 0U) {
 		u32 id;
+		bool gone = false;
 
 		if (dp_manual_at_init) {
+			/* Latch under commit_lock so an SST commit cannot skip
+			 * DP_CONFIG_STREAM and then lose RM auto-watermarks.
+			 * Heads already attached in automatic mode keep that mode.
+			 * A GPU removed since rm_disp_ready was read gets no RM call. */
+			gone = kms_commit_lock(dev) != 0;
+		}
+		if (dp_manual_at_init && !gone) {
 			u32 h;
 			bool heads_busy = false;
 
-			/* Latch under commit_lock so an SST commit cannot skip
-			 * DP_CONFIG_STREAM and then lose RM auto-watermarks.
-			 * Heads already attached in automatic mode keep that mode. */
-			mutex_lock(&dev->commit_lock);
 			for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
 				if (dev->heads[h].hw_active ||
 				    dev->heads[h].hw_detach_pending ||
@@ -4077,7 +4081,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				pr_warn("nvidia_rs_modeset: skip SET_MANUAL_DISPLAYPORT at probe; a head is already attached in automatic DP\n");
 			mutex_unlock(&dev->commit_lock);
 		}
-		for (bit = 0; bit < 32U; bit++) {
+		for (bit = 0; !gone && bit < 32U; bit++) {
 			id = 1U << bit;
 			if (dp_mask & id)
 				kms_dp_refresh_sink_caps_gsp(dev, id,

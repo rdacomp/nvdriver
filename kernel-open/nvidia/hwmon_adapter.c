@@ -836,8 +836,8 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
 out_pm_put:
     /* Drop the reference and requeue autosuspend without renewing last_busy: a passive poll
      * is not activity, or a reader faster than the autosuspend delay would hold the GPU in D0.
-     * These are the flags of pm_runtime_put_autosuspend before 6.17 and of
-     * __pm_runtime_put_autosuspend from 6.17, without the last_busy mark. Do not replace it
+     * These are the flags of the kernel's put-autosuspend helper before 6.17 and of its
+     * double-underscore variant from 6.17, without the last_busy mark. Do not replace it
      * with either helper: the first marks last busy from 6.17, the second is missing before
      * 6.9. Not put_noidle either: it would not rearm an autosuspend timer that fired (and was
      * dropped) while the reference was held. */

@@ -9102,7 +9102,7 @@ mod tests {
             "nv_rs_pci_power_put",
             "pm_request_autosuspend",
         ];
-        const ALLOWED: [(&str, &str, usize); 22] = [
+        const ALLOWED: [(&str, &str, usize); 20] = [
             // RTD3 teardown, after its own pm_runtime_get_noresume.
             (
                 "kernel-open/nvidia/pci_driver.c",
@@ -9116,29 +9116,16 @@ mod tests {
                 "__pm_runtime_suspend",
                 1,
             ),
-            // Comment mentions only: the comment above that call names the two helpers it stands in for.
-            (
-                "kernel-open/nvidia/hwmon_adapter.c",
-                "pm_runtime_put_autosuspend",
-                1,
-            ),
-            (
-                "kernel-open/nvidia/hwmon_adapter.c",
-                "__pm_runtime_put_autosuspend",
-                1,
-            ),
-            // (+1: the NV_RS_RTD3_ALLOWED comment.)
-            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow", 2),
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow", 1),
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_mark_last_busy",
                 5,
             ),
-            // (+1: the nv_indicate_idle comment.)
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_put_noidle",
-                2,
+                1,
             ),
             (
                 "kernel-open/nvidia/pci_driver.c",
@@ -9192,8 +9179,7 @@ mod tests {
                 1,
             ),
             // Six exits of the owner's start path, each after its own get.
-            // (+1: the comment on the diagnostic open's put.)
-            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put", 7),
+            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put", 6),
             // Definition and prototype, then the FFI line and `PowerReference::drop`.
             ("kernel-open/nvidia/pci_adapter.c", "nv_rs_pci_power_put", 1),
             ("kernel-open/nvidia/pci_adapter.h", "nv_rs_pci_power_put", 1),
@@ -9263,7 +9249,8 @@ mod tests {
                 .unwrap()
                 .replace('\\', "/");
             let bytes = std::fs::read(path).unwrap();
-            // Raw text, comments and strings included: a count can only be too high, never hide a call.
+            // Raw text, comments and strings included, and counts are exact: a comment that names a
+            // counted identifier fails the test, so comments name these helpers in words.
             let text = std::string::String::from_utf8_lossy(&bytes);
             // Deny by default: every runtime-PM identifier, whether called, passed as a value or named
             // in a guard (`scoped_guard (pm_runtime_active, dev)`), is either counted (each occurrence,
