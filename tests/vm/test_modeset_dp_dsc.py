@@ -2852,6 +2852,7 @@ int main(void) {{
     mock_teardown_ok = false;
     mock_power_off_rc = 0;
     memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    drop_n = 0U;
     struct nv_rs_kms_device *d4b = make_dev(bar0, &pb);
     d4b->gpu_removed = true;
     d4b->core_pb.os_handle = (void *)0xdead0002ULL;
@@ -2872,6 +2873,15 @@ int main(void) {{
             n4b++;
         }}
         assert(n4b == 1U);
+    }}
+    /* The kept 0x2000 is logged as dropped too: it gates a reopen but is never replayed. */
+    {{
+        bool logged_2000 = false;
+
+        for (u32 di = 0U; di < drop_n; di++)
+            if (dropped[di][0] == 0x10U && dropped[di][4] == 0x2000U)
+                logged_2000 = true;
+        assert(logged_2000);
     }}
     for (u32 ri = 0U; ri < NV_RS_KMS_MAX_RETAINED_DSC; ri++)
         assert(!nv_rs_retained_dsc_cleanups[ri].active);
