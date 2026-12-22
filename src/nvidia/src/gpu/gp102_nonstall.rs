@@ -368,15 +368,17 @@ pub struct RearmState {
     pub on: bool,
     pub tripped: bool,
     pub lost: bool,
+    pub stall_off: bool,
 }
 
 /// Whether `rearm_stall` must clear owned enables again after writing `PMC_INTR_EN_SET_STALL`.
 pub const fn rearm_needs_clear(state: RearmState) -> bool {
-    !state.lost && (state.tripped || !state.on)
+    !state.lost && (state.tripped || !state.on || state.stall_off)
 }
 
 /// Re-enables a parked GR stall bit only once its PMC stall bit is clear, then re-checks the
-/// live state so a concurrent storm trip or `stop` cannot leave owned enables armed.
+/// live state so a concurrent storm trip, GR stall storm guard or `stop` cannot leave owned
+/// enables armed. A `stall_off` re-check clears only the owned GR stall enable.
 /// Returns `true` when the bit is not left pending-parked.
 pub fn rearm_stall(
     io: &mut impl Bar0,
@@ -386,7 +388,7 @@ pub fn rearm_stall(
     mut mark_unparked: impl FnMut(),
 ) -> bool {
     let before = read_state();
-    if !before.on || before.tripped || before.lost || owned_stall == 0 {
+    if !before.on || before.tripped || before.lost || before.stall_off || owned_stall == 0 {
         return true;
     }
     let pending = io.rd(PMC_INTR_STALL);
@@ -396,8 +398,16 @@ pub fn rearm_stall(
     mark_unparked();
     io.wr(PMC_INTR_EN_SET_STALL, owned_stall);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    if rearm_needs_clear(read_state()) {
-        clear_owned(io, owned_nonstall, owned_stall);
+    let after = read_state();
+    if rearm_needs_clear(after) {
+        // A storm guard (`stall_off`) closes only the GR stall source; a trip or stop clears both
+        // owned enables.
+        let nonstall = if after.stall_off && after.on && !after.tripped {
+            0
+        } else {
+            owned_nonstall
+        };
+        clear_owned(io, nonstall, owned_stall);
     }
     true
 }
@@ -411,7 +421,6 @@ pub struct ParkedStallState {
     pub parked: bool,
     pub deferred: bool,
     pub pending: bool,
-    pub stall_off: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,9 +454,9 @@ pub const fn stall_recheck_due(last_ns: Option<u64>, now_ns: u64, interval_ns: u
 /// - re-arms the GR stall bit via [`rearm_stall`] if `PMC_INTR_STALL` no longer shows it pending,
 ///   calling `set_parked(false)` before enabling;
 /// - if `PMC_INTR_STALL` is still pending (or `u32::MAX`), leaves the bit parked;
-/// - if `stall_off` flipped `true` concurrently with the enable write, calls `set_parked(true)`
-///   and (unless `lost` or already cleared by `rearm_stall`) clears `owned_stall` again so the GR
-///   stall storm guard is never bypassed.
+/// - if `stall_off` flipped `true` concurrently with the enable write, calls `set_parked(true)`;
+///   [`rearm_stall`] has already cleared `owned_stall` so the GR stall storm guard is never
+///   bypassed.
 pub fn recheck_parked_stall(
     io: &mut impl Bar0,
     owned_nonstall: u32,
@@ -462,7 +471,7 @@ pub fn recheck_parked_stall(
         || !before.parked
         || before.deferred
         || before.pending
-        || before.stall_off
+        || before.rearm.stall_off
         || !before.rearm.on
         || before.rearm.tripped
         || before.rearm.lost
@@ -494,11 +503,8 @@ pub fn recheck_parked_stall(
     if !unparked {
         return ParkedRecheck::Skipped;
     }
-    if after.stall_off {
+    if after.rearm.stall_off {
         set_parked(true);
-        if !after.rearm.lost && !rearm_needs_clear(after.rearm) {
-            clear_owned(io, 0, owned_stall);
-        }
         return ParkedRecheck::Skipped;
     }
     if !after.rearm.on || after.rearm.tripped || after.rearm.lost {

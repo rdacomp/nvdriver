@@ -674,8 +674,20 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 
     nv_rs_modeset_notify_suspend(gpu_id);
     if (nv_rs_gpu_owner_is_gp107(owner)) {
-        if (!nv_rs_gpu_owner_gp107_suspend_runtime(owner, gpu_id, &lost)) {
-            nv_rs_gpu_pm_suspend_rollback(gpu);
+        bool stop_requested = false;
+
+        if (!nv_rs_gpu_owner_gp107_suspend_runtime(owner, gpu_id, &lost, &stop_requested)) {
+            if (stop_requested) {
+                /* Runtime teardown was requested and its worker may finish
+                 * after this callback returns. Keep the suspend state and the
+                 * restart intent, and reconcile runtime PM so the next wakeup
+                 * resumes and restarts the runtime instead of returning
+                 * AlreadyRunning. */
+                nv_rs_gpu_pm_resume_fail(gpu);
+                nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
+            } else {
+                nv_rs_gpu_pm_suspend_rollback(gpu);
+            }
             if (!lost)
                 nv_rs_modeset_notify_resume(gpu_id);
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
@@ -719,11 +731,15 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
 
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
-    error = pci_enable_device_mem(pdev);
-    if (error) {
-        dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
-        nv_rs_pm_return_to_d3hot(pdev, false);
-        return -EIO;
+    /* A resume whose pre-suspend suspend failed before D3hot still has the
+     * device enabled; do not take a second enable reference for it. */
+    if (!pci_is_enabled(pdev)) {
+        error = pci_enable_device_mem(pdev);
+        if (error) {
+            dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+            nv_rs_pm_return_to_d3hot(pdev, false);
+            return -EIO;
+        }
     }
     pci_clear_master(pdev);
     error = nv_rs_gpu_pm_verify_alive(gpu);
@@ -799,6 +815,17 @@ static int nv_rs_pm_do_resume(struct device *dev)
         return -EIO;
     if (decision == 0)
         return 0;
+
+    /* Never touch the GPU while a pre-suspend runtime worker still has not
+     * finished draining; defer the resume until it retires. */
+    if (nv_rs_gpu_owner_runtime_stop_pending(owner)) {
+        dev_warn(dev,
+                 "pre-suspend runtime worker still draining on PM resume (gpu_id=0x%08x); deferring resume\n",
+                 gpu_id);
+        nv_rs_gpu_pm_resume_fail(gpu);
+        nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
+        return -EIO;
+    }
 
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
@@ -965,8 +992,18 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         bool lost;
 
         if (nv_rs_gpu_owner_is_gp107(owner)) {
-            if (!nv_rs_gpu_owner_gp107_suspend_runtime(owner, gpu_id, &lost)) {
-                nv_rs_gpu_pm_suspend_rollback(gpu);
+            bool stop_requested = false;
+
+            if (!nv_rs_gpu_owner_gp107_suspend_runtime(owner, gpu_id, &lost, &stop_requested)) {
+                if (stop_requested) {
+                    /* The runtime worker is still draining after its stop
+                     * request. Keep the runtime-suspended/restart intent and
+                     * schedule PM error recovery so the next runtime resume
+                     * restarts the engines. */
+                    nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
+                } else {
+                    nv_rs_gpu_pm_suspend_rollback(gpu);
+                }
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
                 return -EBUSY;
             }
@@ -1004,6 +1041,15 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (!owner)
         return 0;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
+    /* Never touch the GPU while a pre-suspend runtime worker still has not
+     * finished draining; retry once it retires. */
+    if (nv_rs_gpu_owner_runtime_stop_pending(owner)) {
+        dev_warn(dev,
+                 "pre-suspend runtime worker still draining on runtime PM resume (gpu_id=0x%08x); deferring resume\n",
+                 gpu_id);
+        nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
+        return -EIO;
+    }
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);

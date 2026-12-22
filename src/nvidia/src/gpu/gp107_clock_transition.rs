@@ -346,6 +346,11 @@ pub fn boost_operating_point(
 /// video clock with CLK `0x0d` fn `0x0c` first, so `p8_min_operating_point`
 /// evaluates video at the P8 minimum (405 MHz); `p8_fallback_operating_point`
 /// keeps the video nominal for the fallback when the client request fails.
+/// `p8_host_divider_operating_point` also evaluates the video domain at its
+/// nominal clock: the stock P8 divider write targets internal clock domain 8
+/// (`0x137270`) while the video V/F program is domain 7 (`0x13726c`), and the
+/// physical routing is not measurable on this board, so an assumed halved
+/// video clock may not lower the video V/F requirement.
 /// The video 1080 MHz V/F point equals the boot rail (693.75 mV), so the
 /// fallback keeps the baseline rail; it drops the rail only when every parked
 /// domain's V/F point is below it. The GPC-only
@@ -362,14 +367,23 @@ pub fn p8_min_operating_point(
     p8_min_point(rom, fll, baseline, status, ParkedVideo::P8Minimum, None)
 }
 
-/// The P8 minimum point with the non-FLL host clock divider halved, at the
-/// stock P8 rail. Stock's P8 state writes [`P8_HOST_DIVIDER_PARKED`] and a
-/// 650.0 mV rail; the PMU's own video clock client (`CLK 0x0d` fn `0x0c`) is
-/// not supported by the signed runtime, so the host divider step is the only
-/// reproducible way to lower the non-FLL domain before the rail. The V/F
-/// guard evaluates every parked domain at its post-step clock and the rail is
-/// the stock-measured 650 mV: `minimum_uv` is the binding V/F point and
-/// `target_uv` the stock value clamped to the boot rail.
+/// The P8 minimum point with the stock P8 host divider and rail. Stock's P8
+/// state writes [`P8_HOST_DIVIDER_PARKED`] at `0x137270` and a 650.0 mV rail;
+/// the PMU's own video clock client (`CLK 0x0d` fn `0x0c`) is not supported by
+/// the signed runtime, so the host divider step is the only reproducible way
+/// to lower a non-FLL domain before the rail. The divider write targets
+/// internal clock domain 8 (`_nv020462rm`: 7 -> `0x13726c`, 8 -> `0x137270`),
+/// while the VBIOS video V/F program is domain 7, and the physical routing is
+/// not measurable on this board (the NVD NAFLL word `0x136658` reads as a PRI
+/// error). Stock's P8 also lowers the video domain through the PMU/PERF VFE
+/// path the runtime does not carry, so the guard evaluates the video domain at
+/// its **nominal** P8 clock, not at an assumed halved clock. The rail is the
+/// stock-measured 650 mV: `minimum_uv` is the binding V/F point and `target_uv`
+/// the stock value. On the GTX 1080 Ti the video 1080 MHz V/F point equals the
+/// boot rail (693.75 mV), so the guard refuses the 650 mV divider point and
+/// the deep park keeps the boot rail (stock divergence SD-32); a future
+/// REA-verified video-clock path could lower the nominal floor and unlock the
+/// stock 650 mV step.
 ///
 /// Returns `Ok(None)` when no domain is below the baseline, and
 /// `NOT_SUPPORTED` when the stock rail is below the evaluated V/F maximum or
@@ -385,7 +399,7 @@ pub fn p8_host_divider_operating_point(
         fll,
         baseline,
         status,
-        ParkedVideo::HalfNominal,
+        ParkedVideo::Nominal,
         Some(STOCK_P8_RAIL_UV),
     )
 }
@@ -412,16 +426,12 @@ enum ParkedVideo {
     Nominal,
     /// The park lowers it with CLK `0x0d` fn `0x0c` to the P8 minimum.
     P8Minimum,
-    /// The park halves the non-FLL host divider, so the video domain runs at
-    /// half its P8 nominal clock.
-    HalfNominal,
 }
 
 fn parked_video_mhz(bounds: &ClockBounds, video: ParkedVideo) -> u16 {
     match video {
         ParkedVideo::Nominal => bounds.nominal_mhz,
         ParkedVideo::P8Minimum => bounds.min_mhz,
-        ParkedVideo::HalfNominal => bounds.nominal_mhz / 2,
     }
 }
 
@@ -515,10 +525,14 @@ fn p8_min_rail(
             (gpc_uv.max(minimum_uv).min(baseline.target_uv), floor)
         }
         None => {
-            if minimum_uv > baseline.target_uv {
+            // The no-divider park lowers the rail to the combined V/F floor of
+            // every parked domain; a GPC point above the boot rail must refuse
+            // the point instead of returning a rail under its requirement.
+            let floor = gpc_uv.max(minimum_uv);
+            if floor > baseline.target_uv {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
-            (gpc_uv.max(minimum_uv).min(baseline.target_uv), minimum_uv)
+            (floor, minimum_uv)
         }
     };
     Ok(LogicRail {
@@ -1350,6 +1364,16 @@ mod tests {
             p8_min_operating_point(&rom, &fll, baseline, &high),
             Err(NvStatus::NOT_SUPPORTED)
         );
+        // A GPC V/F point above the boot rail refuses the no-divider point even
+        // when the non-GPC masters' floor is below it: the park would otherwise
+        // lower the rail under the GPC requirement.
+        let mut gpc_high = p8_rail_status(600_000);
+        gpc_high[0x110 + 16..0x110 + 20].copy_from_slice(&700_000u32.to_le_bytes());
+        assert_eq!(
+            p8_min_operating_point(&rom, &fll, baseline, &gpc_high),
+            Err(NvStatus::NOT_SUPPORTED),
+            "the combined GPC and non-GPC floor must fit under the boot rail"
+        );
         // The FLL-only fallback does not lower the rail, so it keeps the boot
         // rail instead of refusing when a parked domain's point is above it.
         let clamped = p8_fallback_operating_point(&rom, &fll, baseline, &high)
@@ -1381,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn p8_host_divider_point_halves_the_video_clock_and_uses_the_stock_rail() {
+    fn p8_host_divider_point_uses_the_nominal_video_floor_and_stock_rail() {
         let rom = p8_rail_rom();
         let fll = p8_rail_fll();
         let baseline = OperatingPoint {
@@ -1407,27 +1431,27 @@ mod tests {
                 sys_khz: 1_088_000,
             }
         );
-        // The video domain runs at half its 1080 MHz P8 nominal (540 MHz, the
-        // 610 mV V/F point): that is the binding floor, and the stock 650 mV
-        // rail sits above it and below the 693.75 mV boot rail.
+        // The video domain is evaluated at its 1080 MHz P8 nominal (650 mV V/F
+        // point here, the 650 mV V/F point is the binding floor): the stock
+        // 650 mV rail is accepted only when the nominal video point also fits.
         assert_eq!(
             point.rail,
             LogicRail {
                 target_uv: STOCK_P8_RAIL_UV,
-                minimum_uv: 610_000,
+                minimum_uv: 650_000,
             }
+        );
+        // A nominal video V/F point above the stock rail refuses the point
+        // instead of lowering the rail under the guard.
+        let high = p8_rail_status(605_000);
+        assert_eq!(
+            p8_host_divider_operating_point(&rom, &fll, baseline, &high),
+            Err(NvStatus::NOT_SUPPORTED)
         );
         // The host divider values are the ones the stock P8 BAR0 state has.
         assert_ne!(P8_HOST_DIVIDER_NOMINAL, P8_HOST_DIVIDER_PARKED);
         assert_eq!(P8_HOST_DIVIDER_REGISTER, 0x0013_7270);
         assert_eq!(STOCK_P8_RAIL_UV, 650_000);
-        // A half-nominal video V/F point above the stock rail refuses the point
-        // instead of lowering the rail under the guard.
-        let high = p8_rail_status(645_000);
-        assert_eq!(
-            p8_host_divider_operating_point(&rom, &fll, baseline, &high),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
         // A GPC V/F point above the stock rail refuses the point even when the
         // non-GPC masters' floor is below it: the host divider does not change
         // the GPC frequency.

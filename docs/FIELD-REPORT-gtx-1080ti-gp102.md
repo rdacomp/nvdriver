@@ -859,6 +859,16 @@ park stays at the verified `17.6-18.1 W` P8-minimum FLL point.
 
 ## Follow-up: stock 580.95.05 P8 BAR0 comparison and the stock P8 divider/650 mV step (2026-12-21) `[A]`/`[O]`
 
+> **Current behavior (2026-12-22).** The 650 mV host-divider park measured in
+> this section came from a guard that evaluated the video domain at half its P8
+> nominal clock. That assumption is retracted: the divider register `0x137270`
+> is internal clock domain 8 while the VBIOS video V/F program is domain 7
+> (`0x13726c`), the routing is not measurable here, and stock's 650 mV P8 also
+> lowers video through the PMU/PERF VFE path the runtime does not carry.
+> `p8_host_divider_operating_point` now evaluates the nominal video clock and
+> refuses the 650 mV point on this board; deep idle stays at 693.75 mV and
+> ~17.8 W. The measurements below are retained as historical evidence.
+
 The stock P8 function comes from BAR0: a clean stock 580.95.05 P8 dump taken in a
 disposable test VM (resident CUDA context, idle; `0..0x430000`, PTHERM VID period
 `0xa0`, duty `0x38` = 650.0 mV) compared word-for-word with the same-range nvdriver
@@ -892,35 +902,51 @@ park dump.
   0x87100202` that stock has while a context is open are part of the same
   ClockManager state.
 
-**Implemented `[A]`/`[O]`.** `p8_host_divider_operating_point` evaluates the V/F
-guard with the non-FLL domain at half its P8 nominal clock (540 MHz on the GTX
-1080 Ti) and selects the stock-measured 650 mV rail, refusing the point when the
-rail is below the evaluated V/F floor or above the boot rail. The FLL-only
-fallback point now keeps the boot rail when a parked V/F point is above it (the
-fallback never lowers the rail). `enter_deep_idle` writes `0x137270` with
-readback verification, then applies the rail with the VOLT `0x0e` fn `0x05`/`0x02`
-requests and verifies the VID duty; any mismatch raises the rail back first and
-restores the nominal divider. Wake, raise and teardown restore the nominal
-divider after the rail is back and before the FLL raise. New notes `02e6`..`02e9`.
-Unit test `p8_host_divider_point_halves_the_video_clock_and_uses_the_stock_rail`
-covers the half-video V/F floor, the stock rail, the refusal below the floor or
-above the boot rail and the fallback clamp.
+**Implemented `[A]`/`[O]` (revised 2026-12-22).** `p8_host_divider_operating_point`
+evaluates the V/F guard with the video domain at its **nominal** P8 clock and
+selects the stock-measured 650 mV rail, refusing the point when the rail is
+below the evaluated V/F floor or above the boot rail. The video domain is not
+evaluated at an assumed half clock: the stock P8 divider write targets internal
+clock domain 8 (`0x137270`; `_nv020462rm` maps 7 -> `0x13726c`, 8 -> `0x137270`)
+while the VBIOS video V/F program is domain 7, and the physical routing cannot
+be measured on this board (the NVD NAFLL word `0x136658` reads as a PRI error).
+Stock's own 650 mV P8 is only reachable because its P8 transition also lowers
+the video/display domain through the PMU/PERF VFE path the signed runtime does
+not carry. On the GTX 1080 Ti the video 1080 MHz V/F point equals the boot rail
+(693.75 mV), so the guard refuses the stock 650 mV divider point and the deep
+park stays at 693.75 mV. The FLL-only fallback point keeps the boot rail when a
+parked V/F point is above it (the fallback never lowers the rail).
+`enter_deep_idle` writes `0x137270` with readback verification, then applies the
+rail with the VOLT `0x0e` fn `0x05`/`0x02` requests and verifies the VID duty;
+any mismatch raises the rail back first and restores the nominal divider. Wake,
+raise and teardown restore the nominal divider after the rail is back and before
+the FLL raise. New notes `02e6`..`02e9` (the divider/rail pair is absent on this
+board while the nominal-video guard refuses it). Unit test
+`p8_host_divider_point_uses_the_nominal_video_floor_and_stock_rail` covers the
+nominal-video floor, the stock rail, the refusal above the floor or the boot rail
+and the fallback clamp. A future REA-verified video-clock path that proves the
+divider lowers the video domain could re-enable the stock 650 mV step.
 
-`[O]` Test VM: `139 MHz / 405 MHz`, VID duty `0x38` = 650.0 mV, stable **17.39 W**
-(was 17.89 W at 693.75 mV), notes `02e6 87100006`, `02e7 0009eb10`, `02c4
-00043df0`, `02d5 0009eb10`; a context wake logged `02e9 87100003`, raised and
-re-parked to `02e6`/`02e7`; clean unload rc 0 with `02e9 87100003` and
-`01a8 3f`. Test system after the change: `139 / 405 MHz`, **17.39 W** at 20 C, same notes.
+`[O]` Under the retired half-nominal evaluation (2026-12-21), a test VM measured
+`139 MHz / 405 MHz`, VID duty `0x38` = 650.0 mV, stable **17.39 W** (was 17.89 W
+at 693.75 mV), notes `02e6 87100006`, `02e7 0009eb10`, `02c4 00043df0`, `02d5
+0009eb10`; a context wake logged `02e9 87100003`, raised and re-parked to
+`02e6`/`02e7`; clean unload rc 0 with `02e9 87100003` and `01a8 3f`. Current
+behavior refuses that rail on this board: deep idle is `139 / 405 MHz`,
+**693.75 mV**, Gen1, ~17.8 W.
 
-**Remaining gap `[A]`.** At the stock 650 mV rail the park is 17.39 W against
-stock's 10.6-11.1 W. The other stock-only host differences are the six per-GPC
-NAFLL requests, the host-PLL source/divider bits and the CLK `0x03` fn `0x12`
-commit; none is a safe subset without the stock ClockManager/PERF VFE state, and
+**Remaining gap `[A]`.** Stock's P8 park is 10.6-11.1 W at 650 mV. The other
+stock-only host differences are the six per-GPC NAFLL requests, the host-PLL
+source/divider bits, the CLK `0x03` fn `0x12` commit and the PMU/PERF VFE video
+target; none is a safe subset without the stock ClockManager/PERF VFE state, and
 the signed 580.178.04 PMU rejects the P-state notification RPCs. The remaining
-~6.3 W therefore tracks the 580.95.05 PMU/ClockManager P8 state, not a missing
-host clock register.
+idle-power gap therefore tracks the 580.95.05 PMU/ClockManager P8 state, not a
+missing host clock register.
 
 ## Follow-up: full-BAR0 comparison, stock P8 payload decodes and the `power.draw` basis (2026-12-21) `[A]`/`[O]`
+
+> The 650 mV / `0x137270` park states below are historical (see the note in the
+> previous follow-up); the current nominal-video guard refuses that rail here.
 
 The last idle-power follow-up asked three things: compare the full BAR0 of our park
 against stock's P8 state, decode the remaining stock P8 RPC payloads, and check
@@ -1135,7 +1161,7 @@ anywhere; read only known implemented offsets, and skip
 
 **Recovery:** a reboot was required to clear the quarantined state. After the
 reboot the test system was verified: hwmon name `nvdriver`, `139 / 405 MHz`,
-~17.1 W, `nvidia-smi` 375 W. Then, before any further idle-power work: (1) in
+~17.1 W (then-current 650 mV park), `nvidia-smi` 375 W. Then, before any further idle-power work: (1) in
 the test VM, read the known implemented GPC `0x500000` and FBPA `0x900000` /
 `0x9a0000` P8 registers from stock 580.95.05 (quiet, no nvidia-smi in the 30 s
 before the reads) and compare them with ours; (2) measure both drivers on a
@@ -1226,7 +1252,7 @@ cold POST then failed `44490004 0000ffff` with the PMU Falcon halted and
 `0x10a3c4 = 0x07`). A VM restart does not reset the GPU, so the test VM could
 not be recovered by module reload alone. Recovery required a real PCIe bus
 reset; the clean card then initialized under stock or cold-POSTed under nvdriver
-(`44490004 00000000`) and the test system was restored (`139/405 MHz`, `650 mV`,
+(`44490004 00000000`) and the test system was restored (`139/405 MHz`, then-current `650 mV` park,
 Gen1, `17.16 W`, no Xid/boot quarantine). Procedure rule: never linear-sweep
 BAR0, even in a test VM; read only known implemented registers, and skip
 `0x10a000..0x10e000` and PRAMIN `0x700000..0x800000`.

@@ -1768,6 +1768,11 @@ impl Transport {
         };
         self.last_sequence = sequence;
         self.last_execute_published = true;
+        // The sequence is now posted again, synchronously or asynchronously:
+        // an earlier async reply for this id must not answer for it.
+        if let Some(bit) = Self::sequence_bit(sequence) {
+            self.async_status_valid &= !bit;
+        }
         self.elements[queue as usize].in_use |= Elements::bit(slot.index);
         if asynchronous {
             // `_nv052441rm` returns as soon as the doorbell store is issued
@@ -1884,12 +1889,8 @@ impl Transport {
         self.async_slots.contains(&0)
     }
 
-    /// Records an asynchronous request's slot until its reply arrives and
-    /// clears any earlier completion of the same sequence id.
+    /// Records an asynchronous request's slot until its reply arrives.
     fn reserve_async(&mut self, sequence: u8, record: Slot) {
-        if let Some(bit) = Self::sequence_bit(sequence) {
-            self.async_status_valid &= !bit;
-        }
         let queue_bit = match record.queue {
             Queue::High => 0,
             Queue::Low => ASYNC_LOW_QUEUE,

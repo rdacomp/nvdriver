@@ -23,6 +23,8 @@ cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nv
 "$TASK_OUT/rebar-fixture-vga"
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/relaxed_ordering_fixture.c -o "$TASK_OUT/relaxed-ordering-fixture"
 "$TASK_OUT/relaxed-ordering-fixture"
+cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/irq_freeze_fixture.c -o "$TASK_OUT/irq-freeze-fixture"
+"$TASK_OUT/irq-freeze-fixture"
 cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 # hwmon_adapter.c freshness and source-dating semantics, with and without CONFIG_HWMON

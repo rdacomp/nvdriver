@@ -387,15 +387,22 @@ struct ClockHardware {
     /// The park's video client clock is currently applied.
     video_lowered: bool,
     /// The stock P8 host-divider point: the FLL-only fallback clocks with the
-    /// non-FLL divider halved and the stock 650 mV rail. `None` when the board
-    /// disables the step or its stock rail fails the V/F guard.
+    /// non-FLL divider parked and the stock 650 mV rail. `None` when the board
+    /// disables the step or its stock rail fails the V/F guard. The guard
+    /// evaluates the video domain at its nominal clock because the divider's
+    /// physical routing (internal domain 8) to the video V/F program (domain 7)
+    /// is not established; on the GTX 1080 Ti that refuses the 650 mV point.
     deep_idle_divider: Option<OperatingPoint>,
-    /// The non-FLL host clock divider is at its parked (halved) value.
+    /// The non-FLL host clock divider (`0x137270`) is at its parked value.
     host_divider_parked: bool,
     /// Core FLL is at a verified deep idle point (`deep_idle_point`,
     /// `deep_idle_fallback` or `deep_idle_divider`); `baseline` still holds the
     /// boot point.
     deep_idle: bool,
+    /// A descending FLL request may have left the clocks below the boot
+    /// baseline: the next baseline restore uses the ascending order until a
+    /// verified baseline request clears this upward-recovery obligation.
+    upward_restore_pending: bool,
     /// Boosted point to resume when waking from the idle P8 park.
     park_resume: Option<OperatingPoint>,
     /// The one-shot deep-idle domain clocks and P8 bounds note has been logged.
@@ -2170,8 +2177,12 @@ impl Session {
             io.note(0x4c47_0273, status.0);
         }
         let published = self.transport.last_execute_published();
+        // A published LOAD that timed out unanswered may still complete in
+        // firmware: keep PMGR ownership so teardown unloads it or resets the
+        // Falcon instead of skipping PMGR_UNLOAD.
+        let unanswered = self.transport.last_execute_unanswered();
         let unhealthy = self.transport_unhealthy();
-        self.pmgr.record_load(load_res, published, unhealthy)?;
+        self.pmgr.record_load(load_res, published, unanswered, unhealthy)?;
 
         let queried = Self::query_pmgr_power_mw(
             io,
@@ -3194,6 +3205,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).deep_idle_divider).write(deep_idle_divider);
             core::ptr::addr_of_mut!((*hardware).host_divider_parked).write(false);
             core::ptr::addr_of_mut!((*hardware).deep_idle).write(false);
+            core::ptr::addr_of_mut!((*hardware).upward_restore_pending).write(false);
             core::ptr::addr_of_mut!((*hardware).park_resume).write(None);
             core::ptr::addr_of_mut!((*hardware).deep_idle_notes_logged).write(false);
             core::ptr::addr_of_mut!((*hardware).saved_idle_pcie_gen).write(None);
@@ -3348,6 +3360,7 @@ struct FailedParkState {
     video_lowered: bool,
     clock_changed: bool,
     voltage_changed: bool,
+    upward_restore_pending: bool,
 }
 
 impl FailedParkState {
@@ -3356,6 +3369,7 @@ impl FailedParkState {
             video_lowered: video_moved,
             clock_changed: !baseline_recovered,
             voltage_changed: !baseline_recovered,
+            upward_restore_pending: !baseline_recovered,
         }
     }
 
@@ -3363,15 +3377,17 @@ impl FailedParkState {
         hardware.video_lowered = self.video_lowered;
         hardware.clock_changed = self.clock_changed;
         hardware.voltage_changed = self.voltage_changed;
+        hardware.upward_restore_pending = self.upward_restore_pending;
     }
 }
 
 /// Whether the baseline FLL restore must use the ascending order: the FLLs are
-/// at a verified deep-idle point below the baseline. `deep_idle` is recorded
-/// before the host-divider transaction, so an unconfirmed divider rollback
-/// still restores ascending.
-const fn restore_fll_ascending(deep_idle: bool) -> bool {
-    deep_idle
+/// at a verified deep-idle point below the baseline, or a descending request
+/// left them below it without a verified baseline recovery. `deep_idle` is
+/// recorded before the host-divider transaction, so an unconfirmed divider
+/// rollback still restores ascending.
+const fn restore_fll_ascending(deep_idle: bool, upward_restore_pending: bool) -> bool {
+    deep_idle || upward_restore_pending
 }
 
 /// True when the park lowered the video client clock and no deep-idle park
@@ -3960,7 +3976,10 @@ impl ClockHardware {
     /// MHz hung the GP102 with a PCIe completion timeout and PMU error 0x40 on
     /// 2026-12-20) and never above the boot baseline rail. The stock P8
     /// host-divider step then applies the stock-measured 650 mV rail when that rail
-    /// is between the evaluated V/F floor and the boot rail.
+    /// is between the evaluated V/F floor and the boot rail. The guard evaluates the
+    /// video domain at its nominal clock (the divider's video routing is not
+    /// established), so the GTX 1080 Ti's video 1080 MHz point equals the boot rail
+    /// and the stock 650 mV step is refused there; the deep park keeps the boot rail.
     #[inline(never)]
     fn enter_deep_idle(
         &mut self,
@@ -4017,6 +4036,9 @@ impl ClockHardware {
             }
             let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                 self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+            // Retain the upward-recovery obligation before the descending request:
+            // only a verified baseline restore clears it.
+            self.upward_restore_pending = true;
             BoardGroups::request_fll(io, transport, target, false, packet)?;
             BoardGroups::verify_fll(io, fll, target.clocks, gp102)?;
             if rail_changed {
@@ -4081,6 +4103,7 @@ impl ClockHardware {
                     let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                         self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                     let retried: Result<(), NvStatus> = (|| {
+                        self.upward_restore_pending = true;
                         BoardGroups::request_fll(io, transport, fallback, false, packet)?;
                         BoardGroups::verify_fll(io, fll, fallback.clocks, gp102)?;
                         if fallback_rail_changed {
@@ -4125,14 +4148,17 @@ impl ClockHardware {
                 let fallback =
                     BoardGroups::set_fll_requests(io, transport, fll, baseline, true, packet);
                 let rail_verified = !rail_changed
-                    || BoardGroups::verify_voltage(
-                        io,
-                        transport,
-                        &self.vid,
-                        self.vid.expected_duty(baseline.rail.target_uv)?,
-                        baseline.rail.target_uv,
-                    )
-                    .is_ok();
+                    || match self.vid.expected_duty(baseline.rail.target_uv) {
+                        Ok(duty) => BoardGroups::verify_voltage(
+                            io,
+                            transport,
+                            &self.vid,
+                            duty,
+                            baseline.rail.target_uv,
+                        )
+                        .is_ok(),
+                        Err(_) => false,
+                    };
                 FailedParkState::terminal(video_moved, fallback.is_ok() && rail_verified).apply(self);
                 Err(status)
             }
@@ -4142,7 +4168,10 @@ impl ClockHardware {
     /// Applies the stock P8 non-FLL host-divider step and rail once the FLL-only
     /// point is verified. Stock's P8 state has `0x8710_0006` in
     /// [`gp107_clock_transition::P8_HOST_DIVIDER_REGISTER`] (the nominal value is
-    /// `0x8710_0003`) and a 650.0 mV rail; the signed runtime's own video clock
+    /// `0x8710_0003`) and a 650.0 mV rail. The step only runs when the V/F guard
+    /// accepts the stock rail with the video domain at its nominal clock; on the
+    /// GTX 1080 Ti that rail is below the video 1080 MHz point, so the step is
+    /// refused. The signed runtime's own video clock
     /// client is not supported, so this pair is the reproducible P8 lowering.
     /// Both writes are readback-verified. On failure the baseline rail is
     /// restored and verified first (voltage before frequency), and the nominal
@@ -4538,6 +4567,7 @@ impl ClockHardware {
         self.raised = true;
         self.current = target;
         self.deep_idle = false;
+        self.upward_restore_pending = false;
         if video_lowered {
             self.video_lowered = false;
         }
@@ -4725,10 +4755,31 @@ impl ClockHardware {
         // restore steps so the boot clocks and rail come back before the baseline
         // readback. The baseline clocks are above the deep-idle clocks, so the
         // baseline CLK_0b request uses the ascending order.
-        let restoring_from_deep = restore_fll_ascending(self.deep_idle);
+        let restoring_from_deep =
+            restore_fll_ascending(self.deep_idle, self.upward_restore_pending);
         if restoring_from_deep {
             self.clock_changed = true;
             self.voltage_changed = true;
+        }
+        // Voltage before frequency: when the stock P8 host-divider step was accepted
+        // it left the rail at 650.0 mV, below the boot baseline. The baseline CLK_0b
+        // request's ascending order only orders the host clock domains, so raise and
+        // settle the rail first; the baseline FLL request then cannot run under the
+        // parked rail. (The GTX 1080 Ti refuses that step, so its park is at baseline.)
+        if restoring_from_deep && self.host_divider_parked {
+            let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+            let mut voltage_set = false;
+            let duty = BoardGroups::set_verified_voltage(
+                io,
+                transport,
+                &self.vid,
+                self.baseline.rail,
+                packet,
+                &mut voltage_set,
+                self.gp102,
+            )?;
+            io.note(0x4c47_01a8, duty);
         }
         let transport_failed = transport.has_failed();
         let mclk_p0_active = self.mclk_p0_active;
@@ -4779,6 +4830,7 @@ impl ClockHardware {
             // below leaves a pending video rollback for the worker to retry.
             self.current = self.baseline;
             self.deep_idle = false;
+            self.upward_restore_pending = false;
             if self.video_lowered {
                 if let Some(client) = self.video_client {
                     match Self::set_video_client(io_ref, transport_ref, client, true, 0)
@@ -5589,7 +5641,8 @@ impl ClockHardware {
     ) -> gp10x_mclk_p0::TeardownOutcome {
         let transport_failed = transport.has_failed();
         let retry_mclk = latched_before && self.mclk_p0_active;
-        let restoring_from_deep = restore_fll_ascending(self.deep_idle);
+        let restoring_from_deep =
+            restore_fll_ascending(self.deep_idle, self.upward_restore_pending);
         let fll = self.fll.bytes();
         let vid = &self.vid;
         let baseline = self.baseline;
@@ -7290,7 +7343,7 @@ mod tests {
                     );
                 }
                 assert!(
-                    restore_fll_ascending(record.deep_idle),
+                    restore_fll_ascending(record.deep_idle, false),
                     "the baseline FLL restore must use the ascending order"
                 );
                 // The recovery flags keep `has_pending_rollback()` true while
@@ -7587,8 +7640,18 @@ mod tests {
                 );
                 assert_eq!(state.clock_changed, !baseline_recovered);
                 assert_eq!(state.voltage_changed, !baseline_recovered);
+                assert_eq!(state.upward_restore_pending, !baseline_recovered);
+                assert_eq!(
+                    restore_fll_ascending(false, state.upward_restore_pending),
+                    !baseline_recovered,
+                    "an unrecovered failed park keeps the upward baseline restore order"
+                );
             }
         }
+        // A normal boost-to-baseline restore keeps the descending order.
+        assert!(!restore_fll_ascending(false, false));
+        assert!(restore_fll_ascending(true, false));
+        assert!(restore_fll_ascending(false, true));
     }
 
     #[test]

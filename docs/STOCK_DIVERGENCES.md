@@ -163,6 +163,20 @@ a new entry starts at SD-26.
 
 ---
 
+## GPU clocks
+
+### SD-32 — The GP102 P8 host-divider/650 mV step is gated by the nominal-video V/F guard
+
+- **Stock**: 580.95.05 (and 580.178.04) P8 transition writes host divider `0x137270` `0x87100003` -> `0x87100006` and selects the stock 650.0 mV logic rail (VID duty `0x38`); a stock P8 BAR0 capture has both `[A]`/`[O]` (`docs/FIELD-REPORT-gtx-1080ti-gp102.md`, 2026-12-21 follow-up). Stock's P8 also updates the video/display domain through its PMU/PERF VFE state.
+- **nvdriver**: `p8_host_divider_operating_point` evaluates the V/F guard with the video domain at its **nominal** P8 clock (not an assumed halved clock), and accepts the stock 650 mV rail only when the combined GPC/non-GPC floor fits under it. `enter_deep_idle` then writes `0x137270` and applies the rail with the VOLT `0x0e` fn `0x05`/`0x02` requests. On the GTX 1080 Ti the video 1080 MHz V/F point equals the boot rail (693.75 mV), so the guard refuses the 650 mV step and the deep park stays at 693.75 mV; boards whose nominal-video point fits the stock rail still apply it.
+- **Why**: The divider register is internal clock domain 8 (`_nv020462rm`) while the VBIOS video V/F program is domain 7 (`0x13726c`), and the physical routing is not measurable on this board (NVD NAFLL `0x136658` reads as a PRI error). Stock reaches 650 mV because its P8 transition also lowers video through the PMU/PERF VFE path the signed runtime does not carry; lowering our rail on the unproven assumption that the divider halves the video clock could run the video domain below its V/F requirement.
+- **Stock's likely reason**: Guess: stock's P8 PERF/VFE state lowers the video/display domain before selecting the `+0x154c` 650 mV rail record.
+- **Suspect it when**: GP102/GP107 deep idle stays at the boot rail and notes `4c4702e6`/`02e7` are absent while a stock P8 BAR0 dump has `0x137270 = 0x87100006` and VID duty `0x38`; or a board whose nominal-video V/F point is below the stock rail should apply the step but does not.
+- **Code**: `src/nvidia/src/gpu/gp107_clock_transition.rs` (`p8_host_divider_operating_point`, comment `stock divergence SD-32`), `src/nvidia/kernel/gp107_pmu.rs` (`deep_idle_divider`, `enter_deep_idle`, `restore_gp102`).
+- **Status**: Open. A future REA-verified video-clock path that proves the divider lowers the video domain could re-enable the stock 650 mV step.
+
+---
+
 ## Memory and BAR1
 
 ### SD-26: Prepend a 4 KiB guard page to large AMD-Vi translating scatterlists to avoid `NextLevel=7` IOTLB cliffs

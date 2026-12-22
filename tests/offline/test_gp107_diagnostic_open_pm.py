@@ -637,7 +637,7 @@ class Gp107DiagnosticOpenPmTest(unittest.TestCase):
             extract_function(source, "void", "nv_rs_gpu_owner_unlock_diagnostic_open"),
             extract_function(source, "bool", "nv_rs_gpu_owner_runtime_reclaim_locked"),
             extract_function(source, "int", "nv_rs_gpu_owner_runtime_start"),
-            extract_function(source, "bool", "nv_rs_runtime_stop_pending"),
+            extract_function(source, "bool", "nv_rs_gpu_owner_runtime_stop_pending"),
             extract_function(source, "int", "open_gpu_locked"),
             extract_function(source, "int", "open_gpu"),
         ))

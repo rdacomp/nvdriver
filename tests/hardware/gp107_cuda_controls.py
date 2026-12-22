@@ -154,6 +154,19 @@ def decode(payload):
     return bytes.fromhex(payload.replace(r"\x", "").replace(" ", "")).hex()
 
 
+def reap_capture(run):
+    """Kills the tracer's process group and reaps it. Idempotent; no-op once it exited."""
+    if run.returncode is None:
+        try:
+            os.killpg(run.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        run.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def capture(args):
     command = args.command
     if command and command[0] == "--":
@@ -183,22 +196,36 @@ def capture(args):
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            try:
-                run.wait(timeout=45)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            cancelled = []
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def on_sigterm(sig, _frame):
+                # Kill the tracer's process group here; it runs in a new session,
+                # so terminating this process alone would leave it tracing. The
+                # reap happens on the normal path: Popen.wait must not re-enter
+                # from its own signal handler.
+                cancelled.append(sig)
                 try:
                     os.killpg(run.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+            signal.signal(signal.SIGTERM, on_sigterm)
+            try:
                 try:
-                    run.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
-                # A blocked workload can retain stdout after the tracer exits.
-                # A file keeps the partial trace without waiting for pipe EOF.
-                if isinstance(error, KeyboardInterrupt):
-                    raise
-                raise ValueError(f"CUDA trace timed out, see {args.log}") from error
+                    run.wait(timeout=45)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                    reap_capture(run)
+                    # A blocked workload can retain stdout after the tracer exits.
+                    # A file keeps the partial trace without waiting for pipe EOF.
+                    if isinstance(error, KeyboardInterrupt):
+                        raise
+                    raise ValueError(f"CUDA trace timed out, see {args.log}") from error
+            finally:
+                reap_capture(run)
+                signal.signal(signal.SIGTERM, previous_sigterm)
+        if cancelled:
+            raise SystemExit(128 + cancelled[0])
         output = args.log.read_text()
         if (
             run.returncode
