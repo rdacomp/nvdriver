@@ -22,6 +22,24 @@ replace_gpu_binding() {
   rm -rf "$driver/$bdf"
   mkdir -p "$driver/$bdf"
 }
+# A native /dev/nvidia0 node is a bind of /dev/null; stat reports the c3:0
+# device number so is_native_gpu_node accepts it.
+stat() {
+  if [ "$1" = -Lc ] && [ "$3" = /dev/nvidia0 ]; then
+    # Replace the rebound binding with a same-address, same-minor, same-attribute
+    # successor before the final native-node check consumes it.
+    if [ -n "${REPLACE_NATIVE_BINDING:-}" ] &&
+       [ ! -e /work/native-binding-replaced ] &&
+       grep -q "^bind:$REPLACE_NATIVE_BINDING$" /work/events; then
+      replace_gpu_binding "$REPLACE_NATIVE_BINDING"
+      printf 'replace-native-binding:%s\n' "$REPLACE_NATIVE_BINDING" >> /work/events
+      touch /work/native-binding-replaced
+    fi
+    printf 'c3:0\n'
+    return 0
+  fi
+  command stat "$@"
+}
 # A different PCI device instance at the same address: the attributes
 # install.sh snapshots no longer match.
 replace_pci_device() {
@@ -237,7 +255,8 @@ class InstallPrepareRollback(unittest.TestCase):
                  replace_legacy_on_unbind='', replace_on_first_bind='',
                  replace_after_bind='', replace_on_post_bind_minor='',
                  fail_alias_bind='0', record_bind_binding='0',
-                 fail_unbind_after_effect=''):
+                 fail_unbind_after_effect='', native_nodes=False,
+                 replace_native_binding=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -263,7 +282,10 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
                        '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
                        '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
-                       '--bind', str(work), '/work', '--bind', str(work / 'sys'), '/sys',
+                       '--bind', str(work), '/work', '--bind', str(work / 'sys'), '/sys']
+            if native_nodes:
+                command += ['--dev-bind', '/dev/null', '/dev/nvidia0']
+            command += [
                        '--chdir', '/work', '--clearenv',
                        '--setenv', 'PATH', '/usr/bin:/bin',
                        '--setenv', 'BASH_ENV', '/work/hooks.sh',
@@ -292,6 +314,8 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'RECORD_BIND_BINDING', record_bind_binding,
                        '--setenv', 'FAIL_UNBIND_AFTER_EFFECT',
                        fail_unbind_after_effect,
+                       '--setenv', 'REPLACE_NATIVE_BINDING',
+                       replace_native_binding,
                        '--setenv', 'BUILD_BRIDGES', '0',
                        '--setenv', 'SKIP_VOLTA_FOREVER', '1',
                        '--setenv', 'EXTRACT_FIRMWARE', '0',
@@ -547,6 +571,40 @@ class InstallPrepareRollback(unittest.TestCase):
         self.assertIn('bind:0000:02:00.0', events)
         self.assertIn('bind:0000:01:00.0', events)
         self.assertIn('Rebound device 0000:01:00.0.', proc.stderr)
+
+    def test_rollback_restarts_persistenced_when_native_binding_is_verified(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            native_nodes=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('Rebound device 0000:01:00.0.', proc.stderr)
+        self.assertIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_rejects_native_successor_with_changed_binding_identity(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            native_nodes=True,
+            replace_native_binding='0000:01:00.0',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('replace-native-binding:0000:01:00.0', events)
+        self.assertIn(
+            'Leaving /dev/nvidia0 unverified: the PCI binding at '
+            '0000:01:00.0 changed since it was verified.',
+            proc.stderr,
+        )
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
 
     def test_rollback_pins_each_restored_gpu_alias_to_its_snapshotted_instance(self):
         proc, events = self.exercise(
