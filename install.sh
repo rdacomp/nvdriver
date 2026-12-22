@@ -419,6 +419,17 @@ binding_matches_identity() {
   current_binding=$(binding_identity "$dev") || return 1
   [ "$current_binding" = "$expected" ]
 }
+# The pin both the pre-teardown alias preflight and rollback hand to
+# tools/bind_dev_nodes.sh for one saved GPU alias.
+gpu_alias_pin_spec() {
+  local alias=$1 bdf=${alias_bdfs[$1]:-} dev expected_binding
+  [ -n "$bdf" ] && [ -n "${saved_pci_identities[$bdf]:-}" ] || return 1
+  dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+  expected_binding=$(expected_binding_identity "$dev") || return 1
+  binding_matches_identity "$dev" "$expected_binding" || return 1
+  printf '%s=%s,%s,%s,%s\n' "$alias" "$bdf" "$expected_binding" \
+    "${saved_pci_identities[$bdf]}" "${alias#nvidia}"
+}
 # The PCI attributes identify the device behind the driver link. Unlike the
 # link inode they stay readable after an unbind, so rollback can tell the
 # snapshotted device from a replacement at the same address.
@@ -648,7 +659,6 @@ restore_prepared_devices() {
   local layout_conflict=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
   local alias_pins=() alias_bind_args=() pin
-  local expected_binding
   local -A restore_by_minor=() draining_prepared=() layout_changed=()
   if ! loaded=$(lsmod); then
     echo "Could not check which modules remain loaded. Verify driver state before restarting workloads." >&2
@@ -832,13 +842,12 @@ restore_prepared_devices() {
             nodes_ok=0
             continue
           fi
-          expected_binding=$(expected_binding_identity "$alias_dev")
-          if ! binding_matches_identity "$alias_dev" "$expected_binding"; then
+          if ! pin=$(gpu_alias_pin_spec "$alias"); then
             echo "Could not pin /dev/$alias: the PCI binding at $bdf changed since it was verified." >&2
             nodes_ok=0
             continue
           fi
-          alias_pins+=("$alias=$bdf,$expected_binding,${saved_pci_identities[$bdf]},${alias#nvidia}") ;;
+          alias_pins+=("$pin") ;;
       esac
       aliases_to_restore+=("$alias")
     fi
@@ -855,35 +864,73 @@ restore_prepared_devices() {
       nodes_ok=0
     fi
   fi
-  for name in "${!native_bdfs[@]}"; do
-    bdf=${native_bdfs[$name]}
-    dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
-    if [ -n "${layout_changed[$dev]:-}" ]; then
-      nodes_ok=0
-      continue
-    fi
-    if ! is_native_gpu_node "$name" || [ "$(registered_minor "$bdf" 2>/dev/null)" != "${name#nvidia}" ]; then
-      echo "Could not verify /dev/$name: $bdf no longer has its original GPU minor or device node." >&2
-      nodes_ok=0
-    elif ! pci_device_matches_snapshot "$bdf"; then
-      echo "Leaving /dev/$name unverified: the PCI device at $bdf changed since the rollback snapshot." >&2
-      nodes_ok=0
-    # The native open path selects the live GPU by minor, so the saved minor
-    # is only safe while the binding that owns it is still the snapshotted or
-    # verified one.
-    elif ! expected_binding=$(expected_binding_identity "$dev") ||
+  # Re-verify every restored GPU binding, native node and DRM card. Called
+  # after alias publication and again immediately before starting
+  # nvidia-persistenced so a concurrent rebind cannot slip in between.
+  restored_nodes_verified() {
+    local ok=1 name bdf dev expected_binding native_node
+    for name in "${!native_bdfs[@]}"; do
+      bdf=${native_bdfs[$name]}
+      dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+      if [ -n "${layout_changed[$dev]:-}" ]; then
+        ok=0
+        continue
+      fi
+      if ! is_native_gpu_node "$name" || [ "$(registered_minor "$bdf" 2>/dev/null)" != "${name#nvidia}" ]; then
+        echo "Could not verify /dev/$name: $bdf no longer has its original GPU minor or device node." >&2
+        ok=0
+      elif ! pci_device_matches_snapshot "$bdf"; then
+        echo "Leaving /dev/$name unverified: the PCI device at $bdf changed since the rollback snapshot." >&2
+        ok=0
+      # The native open path selects the live GPU by minor, so the saved minor
+      # is only safe while the binding that owns it is still the snapshotted or
+      # verified one.
+      elif ! expected_binding=$(expected_binding_identity "$dev") ||
+           ! binding_matches_identity "$dev" "$expected_binding"; then
+        echo "Leaving /dev/$name unverified: the PCI binding at $bdf changed since it was verified." >&2
+        ok=0
+      fi
+    done
+    for dev in "${!saved_bindings[@]}"; do
+      bdf=${dev##*/}
+      native_node=0
+      for name in "${!native_bdfs[@]}"; do
+        [ "${native_bdfs[$name]}" = "$bdf" ] && native_node=1
+      done
+      [ "$native_node" = 0 ] || continue
+      if [ -n "${layout_changed[$dev]:-}" ]; then
+        ok=0
+        continue
+      fi
+      if ! expected_binding=$(expected_binding_identity "$dev") ||
          ! binding_matches_identity "$dev" "$expected_binding"; then
-      echo "Leaving /dev/$name unverified: the PCI binding at $bdf changed since it was verified." >&2
+        echo "Leaving device nodes unverified: the PCI binding at $bdf changed since it was verified." >&2
+        ok=0
+      elif ! pci_device_matches_snapshot "$bdf"; then
+        echo "Leaving device nodes unverified: the PCI device at $bdf changed since the rollback snapshot." >&2
+        ok=0
+      elif [ "$(registered_minor "$bdf" 2>/dev/null)" != "${saved_minors[$dev]:-}" ]; then
+        echo "Leaving device nodes unverified: $bdf no longer has its original GPU minor." >&2
+        ok=0
+      fi
+    done
+    for dev in "${!saved_drm_cards[@]}"; do
+      [ -z "${layout_changed[$dev]:-}" ] || continue
+      if ! has_drm_card "$dev"; then
+        echo "Could not restore the DRM device for ${dev##*/}. Check the driver's registration log." >&2
+        ok=0
+      fi
+    done
+    [ "$ok" = 1 ]
+  }
+  if ! restored_nodes_verified; then
+    nodes_ok=0
+  fi
+  if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ] && [ "$nodes_ok" = "1" ]; then
+    if ! restored_nodes_verified; then
       nodes_ok=0
     fi
-  done
-  for dev in "${!saved_drm_cards[@]}"; do
-    [ -z "${layout_changed[$dev]:-}" ] || continue
-    if ! has_drm_card "$dev"; then
-      echo "Could not restore the DRM device for ${dev##*/}. Check the driver's registration log." >&2
-      nodes_ok=0
-    fi
-  done
+  fi
   if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ] && [ "$nodes_ok" = "1" ]; then
     if ! sudo systemctl start nvidia-persistenced; then
       echo "Could not restart nvidia-persistenced after restoring the device nodes. Check systemctl status nvidia-persistenced." >&2
@@ -899,10 +946,6 @@ fi
 aliases=()
 if [ -n "$alias_list" ]; then
   mapfile -t aliases <<<"$alias_list"
-  if ! sudo bash tools/bind_dev_nodes.sh --check-bind --only "${aliases[@]}"; then
-    echo "ABORT: could not verify rollback restoration of the mounted /dev/nvidia aliases." >&2
-    exit 1
-  fi
 fi
 declare -A minor_devices=()
 for dev in "${bound[@]}"; do
@@ -967,6 +1010,27 @@ for dev in "${bound[@]}"; do
     exit 1
   fi
 done
+# The alias preflight exercises the same pin/identity verification rollback
+# uses, so a layout that cannot restore its saved aliases stops before any
+# alias is removed.
+alias_preflight_args=()
+for alias in "${aliases[@]}"; do
+  case "$alias" in
+    nvidia[0-9]*)
+      if ! pin=$(gpu_alias_pin_spec "$alias"); then
+        echo "ABORT: could not pin /dev/$alias to its verified PCI device." >&2
+        exit 1
+      fi
+      alias_preflight_args+=(--pin "$pin") ;;
+  esac
+done
+if [ "${#aliases[@]}" -ne 0 ]; then
+  if ! sudo bash tools/bind_dev_nodes.sh --check-bind --only "${aliases[@]}" \
+       "${alias_preflight_args[@]}"; then
+    echo "ABORT: could not verify rollback restoration of the mounted /dev/nvidia aliases." >&2
+    exit 1
+  fi
+fi
 stock_companions=(nvidia_drm nvidia_modeset nvidia_uvm)
 if [ "$UNLOAD_STOCK" = "1" ]; then
   module_list=$(lsmod)

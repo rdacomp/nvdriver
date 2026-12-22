@@ -11,7 +11,7 @@ usage() {
     echo "       $0 --bind|--unbind --only [ALIAS...]"
     echo "       $0 --bind --only ALIAS [ALIAS...] --pin ALIAS=BDF,BINDING,PCI,MINOR"
     echo "       $0 --list-bound [--only ALIAS...] | -h | --help"
-    echo "       $0 --check-bind --only ALIAS [ALIAS...]"
+    echo "       $0 --check-bind --only ALIAS [ALIAS...] [--pin ALIAS=BDF,BINDING,PCI,MINOR]"
     echo "Default: --bind. --only binds caps only when control or UVM is selected."
     echo "ALIAS: nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
 }
@@ -81,7 +81,7 @@ while [ "$#" -ne 0 ]; do
                 shift
             done ;;
         --pin)
-            [ "$MODE" = --bind ] || { usage >&2; exit 2; }
+            [ "$MODE" = --bind ] || [ "$MODE" = --check-bind ] || { usage >&2; exit 2; }
             [ "$#" -ge 2 ] || { usage >&2; exit 2; }
             add_pin "$2" || { usage >&2; exit 2; }
             shift 2 ;;
@@ -121,14 +121,41 @@ stale_alias_mount() {
         END { exit !(n == 1 && dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
 }
 
+# Resolve the registered GPU minor for a pinned alias. install.sh's
+# registered_minor() uses the same procfs page first and falls back to RMAPI
+# CARD_INFO; the copy stays local because this helper is installed standalone as
+# /usr/local/sbin/nvdriver-bind-dev-nodes without install.sh.
+gpu_registered_minor() {
+    local bdf=$1 info=/proc/driver/nvidia/gpus/$1/information minor helper
+    if [ -r "$info" ]; then
+        minor=$(awk '/^Device Minor:[[:space:]]/ { print $3 }' "$info" 2>/dev/null || true)
+        if [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            printf '%s\n' "$minor"
+            return 0
+        fi
+    fi
+    helper=${BASH_SOURCE[0]%/*}/nvdriver_gpu_minor.py
+    if [ "$helper" = "${BASH_SOURCE[0]}" ] || [ ! -r "$helper" ]; then
+        return 1
+    fi
+    if [ -r /dev/nvidia-rs-rmapi-ctl ] && [ -w /dev/nvidia-rs-rmapi-ctl ]; then
+        minor=$(timeout -k 1 5 python3 "$helper" "$bdf" 2>/dev/null) || return 1
+    else
+        minor=$(timeout -k 1 5 sudo -- /usr/bin/python3 -I -B "$helper" "$bdf" 2>/dev/null) || return 1
+    fi
+    [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+    printf '%s\n' "$minor"
+}
+
 # Refuses to publish a GPU alias whose pinned PCI binding, PCI device identity,
 # registered minor or character device no longer belongs to the snapshotted GPU
-# instance. install.sh rollback supplies a pin for every GPU alias it republishes.
+# instance. install.sh preflight and rollback supply a pin for every GPU alias
+# they verify or republish.
 gpu_alias_pin_matches() {
     local alias=$1
     [ -n "${PINNED[$alias]:-}" ] || return 0
     local bdf=${PIN_BDF[$alias]} minor=${PIN_MINOR[$alias]}
-    local link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir info node misc_dev
+    local link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir node misc_dev
     local binding pci vendor device subsystem_vendor subsystem_device minor_read
     local major minor_num expected actual
     if [ ! -e "$link" ]; then
@@ -155,10 +182,9 @@ gpu_alias_pin_matches() {
         echo "refusing $alias: PCI device at $bdf changed since the rollback snapshot" >&2
         return 1
     fi
-    info=/proc/driver/nvidia/gpus/$bdf/information
-    minor_read=
-    if [ -r "$info" ]; then
-        minor_read=$(awk '/^Device Minor:[[:space:]]/ { print $3 }' "$info" 2>/dev/null || true)
+    if ! minor_read=$(gpu_registered_minor "$bdf"); then
+        echo "refusing $alias: cannot verify the GPU minor of $bdf" >&2
+        return 1
     fi
     if [ "$minor_read" != "$minor" ]; then
         echo "refusing $alias: PCI device at $bdf no longer owns GPU minor $minor" >&2
@@ -403,6 +429,13 @@ case "$MODE" in
             done
         fi
         if [ "$MODE" = --check-bind ]; then
+            # Preflight runs the same pin/identity check rollback uses before
+            # install.sh removes any device alias.
+            for alias in "${!PINNED[@]}"; do
+                if ! gpu_alias_pin_matches "$alias"; then
+                    ALIAS_FAILED=1
+                fi
+            done
             exit "$ALIAS_FAILED"
         fi
         if [ "$SELECTIVE" -eq 0 ] && [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
