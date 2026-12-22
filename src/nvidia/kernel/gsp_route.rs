@@ -6604,16 +6604,7 @@ fn pre_free_virtual_sparse(
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
         // reservation remains live awaiting a retry.
         let _ = g.mem.sparsify_range(root, range.base, len); // preflight-allow: best-effort restore; failure already returned, reservation retained
-        // Publish the restore without repeating a step that already failed: a stuck FB flush (on GH100 and
-        // GB10x a GSP control with the full RPC limit) is replaced by the BAR1 WC drain.
-        if flush_ok {
-            let _ = g.fb_flush(); // preflight-allow: best-effort publish; failure already returned, reservation retained
-        } else {
-            let _ = g.mem.drain_bar1_wc(); // preflight-allow: best-effort publish; failure already returned, reservation retained
-        }
-        if tlb_ok {
-            let _ = g.mem.tlb_invalidate(root); // preflight-allow: best-effort publish; failure already returned, reservation retained
-        }
+        g.republish_restored(root, flush_ok, tlb_ok);
         Some(if res.is_err() {
             ST_NO_MEMORY
         } else {

@@ -2796,8 +2796,9 @@ impl Ga10xGpu {
         self.downgrade_steps(pdb, membar, retry).2
     }
 
-    /// [`Self::flush_and_invalidate`] in its downgrade form, also saying whether the FB flush and the invalidate
-    /// each completed, for a caller that republishes entries it restores on an error.
+    /// [`Self::flush_and_invalidate`] in its downgrade form, also saying whether the FB flushes (the first one and the
+    /// one opening the L2 evict; any failed evict counts) and the invalidate each completed, for
+    /// [`Self::republish_restored`].
     #[inline(never)]
     pub(crate) fn downgrade_flush_steps(&mut self, pdb: u64) -> (bool, bool, Result<(), i32>) {
         self.downgrade_steps(pdb, self.mem.rm_downgrade_membar, false)
@@ -2811,7 +2812,23 @@ impl Ga10xGpu {
         if all.is_ok() && self.mem.l2_cached_sysmem.load(Ordering::Relaxed) {
             all = self.flush_l2_sysmem();
         }
-        (f, i, all)
+        (f && (all.is_ok() || !i), i, all)
+    }
+
+    /// Publishes entries restored after [`Self::downgrade_flush_steps`] failed, repeating only the steps that
+    /// completed: a failed FB flush (on GH100 and GB10x a GSP control with the full RPC limit) is replaced by the BAR1
+    /// WC drain and a failed invalidate is not repeated, so a stuck GPU costs no second full wait. Best effort: the
+    /// caller has already failed and kept what the entries cover.
+    #[inline(never)]
+    pub(crate) fn republish_restored(&mut self, pdb: u64, flush_ok: bool, tlb_ok: bool) {
+        if flush_ok {
+            let _ = self.fb_flush(); // preflight-allow: best-effort publish; the caller already failed and retains
+        } else {
+            let _ = self.mem.drain_bar1_wc(); // preflight-allow: best-effort publish; the caller already failed and retains
+        }
+        if tlb_ok {
+            let _ = self.mem.tlb_invalidate(pdb); // preflight-allow: best-effort publish; the caller already failed and retains
+        }
     }
 }
 
@@ -2979,6 +2996,32 @@ mod tests {
                 assert_eq!(release(g), Ok(()));
                 assert_eq!((fb_flushes(), invalidates(), evicts()), (2, 1, 1));
             }
+        });
+    }
+
+    #[test]
+    fn a_restore_after_a_failed_downgrade_repeats_only_the_steps_that_completed() {
+        with_regs(|| {
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            g.mem.l2_cached_sysmem.store(true, Ordering::Relaxed);
+            // stuck first flush: the invalidate completed and is repeated, the flush is not
+            set_stuck(fw::UFLUSH_FB_FLUSH);
+            let (f, i, r) = g.downgrade_flush_steps(0x1000);
+            assert_eq!((f, i, r), (false, true, Err(ETIMEDOUT)));
+            g.republish_restored(0x1000, f, i);
+            assert_eq!((fb_flushes(), invalidates(), evicts()), (1, 2, 0));
+            // stuck evict: its opening flush may be the stuck step, so no flush is repeated either
+            set_stuck(fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE);
+            let (f, i, r) = g.downgrade_flush_steps(0x1000);
+            assert_eq!((f, i, r), (false, true, Err(ETIMEDOUT)));
+            let flushes = fb_flushes();
+            g.republish_restored(0x1000, f, i);
+            assert_eq!((fb_flushes(), invalidates()), (flushes, 2));
+            // nothing stuck: every step ran once
+            set_stuck(0);
+            assert_eq!(g.downgrade_flush_steps(0x1000), (true, true, Ok(())));
+            assert_eq!((fb_flushes(), invalidates(), evicts()), (2, 1, 1));
         });
     }
 
