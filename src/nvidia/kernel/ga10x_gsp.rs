@@ -473,9 +473,20 @@ fn copy_log_seg(seg: &[u8], pos: &mut u64, off: u64, done: &mut usize, dst: &mut
     *pos = end;
 }
 
+/// `put` of a live DMA ring, which GSP-RM writes concurrently.
+///
+/// # Safety
+/// `cpu` is the 8-byte aligned start of a mapped ring.
+unsafe fn live_log_put(cpu: *const u8) -> u64 {
+    // SAFETY: by this function's contract.
+    u64::from_le(unsafe { core::ptr::read_volatile(cpu.cast::<u64>()) })
+}
+
+/// Emits `ring` with `put` in place of its first qword: a live ring's `put` moves on while its slots are copied.
 fn emit_log_ring(
     name: &[u8],
     ring: &[u8],
+    put: u64,
     lost: u64,
     pos: &mut u64,
     off: u64,
@@ -488,7 +499,8 @@ fn emit_log_ring(
         return;
     }
     copy_log_seg(&hdr, pos, off, done, dst);
-    copy_log_seg(ring, pos, off, done, dst);
+    copy_log_seg(&put.to_le_bytes(), pos, off, done, dst);
+    copy_log_seg(&ring[8..], pos, off, done, dst);
 }
 
 /// Host mirrors kept after GSP-RM teardown so debugfs can still read the capture. Caller holds the RM API
@@ -577,7 +589,7 @@ pub(crate) fn retained_log_read(gpu_id: u32, off: u64, dst: &mut [u8]) -> Option
         // SAFETY: the mirror is a live `LOG_MIRROR_BYTES` allocation retained until remove or the next boot;
         // the caller holds the RM API node lock.
         let ring = unsafe { core::slice::from_raw_parts(slot.mirror[i].cast_const(), LOG_MIRROR_BYTES) };
-        emit_log_ring(name, ring, slot.lost[i], &mut pos, off, &mut done, dst);
+        emit_log_ring(name, ring, nv_rs_core::le::idx::u64(ring, 0), slot.lost[i], &mut pos, off, &mut done, dst);
     }
     Some(done)
 }
@@ -1558,7 +1570,7 @@ impl Ga10xGsp {
             };
             // SAFETY: the mapping is `bytes` long and 8-byte aligned (page-aligned DMA allocation); GSP writes it
             // concurrently, so `put` is read volatile and the slots only after a `dma_rmb` (`sync_cpu_shared`).
-            let read_put = || unsafe { u64::from_le(core::ptr::read_volatile(cpu.cast::<u64>())) };
+            let read_put = || unsafe { live_log_put(cpu) };
             // SAFETY: as above; the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
             let (ring, mirror) = unsafe {
                 (core::slice::from_raw_parts(cpu.cast_const(), bytes), core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES))
@@ -1582,7 +1594,9 @@ impl Ga10xGsp {
             }
             let put_after = read_put();
             if put_after < put {
-                continue; // booted again during the copy; the next drain starts over
+                // booted again during the copy: the next drain starts over, also when `put` has passed `seen` by then
+                self.log_seen[i] = 0;
+                continue;
             }
             self.log_lost[i] += log_commit_lost(mirror, seen, from, put, put_after, cap);
             let _ = fw::wr64(mirror, 0, put);
@@ -1613,20 +1627,26 @@ impl Ga10xGsp {
                 continue;
             };
             let log = &self.logs[i];
-            let ring: &[u8] = if !self.log_mirror[i].is_null() {
+            let (ring, put): (&[u8], u64) = if !self.log_mirror[i].is_null() {
                 // SAFETY: the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
-                unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) }
+                let mirror = unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) };
+                (mirror, nv_rs_core::le::idx::u64(mirror, 0))
             } else if log.live
                 // SAFETY: the ring is live (mapped) for the rest of this call, which holds `&mut self`.
                 && let Ok((cpu, bytes)) = (unsafe { self.dma.shared_cpu_ptr(&log.backing, &log.mapping) })
-                && self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_ok()
             {
+                // `put` before the `dma_rmb` and the slots after it, or arm64 may pair a new `put` with old slots
+                // SAFETY: `cpu` maps the ring, page-aligned.
+                let put = unsafe { live_log_put(cpu) };
+                if self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err() {
+                    continue;
+                }
                 // SAFETY: `cpu` maps `bytes` bytes; GSP-RM may still write them (a live ring is a best-effort view).
-                unsafe { core::slice::from_raw_parts(cpu.cast_const(), bytes) }
+                (unsafe { core::slice::from_raw_parts(cpu.cast_const(), bytes) }, put)
             } else {
                 continue;
             };
-            emit_log_ring(name, ring, self.log_lost[i], &mut pos, off, &mut done, dst);
+            emit_log_ring(name, ring, put, self.log_lost[i], &mut pos, off, &mut done, dst);
         }
         done
     }
@@ -8025,14 +8045,18 @@ fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
 }
 
 #[cfg(test)]
-#[test]
-fn teardown_keeps_records_logged_after_the_last_drain() {
+mod log_ring_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_on_dma_rmb(hook: Option<extern "C" fn()>);
     }
-    // `fini` frees the rings; a skipped teardown (`release_os` alone) leaves them mapped
-    for freed in [true, false] {
+
+    /// A GSP-RM state whose only log ring is mapped, with a host mirror if `mirror`.
+    fn open_ring(mirror: bool) -> (*mut c_void, Heap<Ga10xGsp>) {
         let pci = unsafe { fixture_pci_create() };
         assert!(!pci.is_null());
         let mut state = alloc_state().unwrap();
@@ -8041,30 +8065,112 @@ fn teardown_keeps_records_logged_after_the_last_drain() {
         gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.ok().unwrap();
         gsp.dma_open = true;
         gsp.logs[0].alloc_into(&mut gsp.dma, fw::LIBOS_LOG_BYTES).unwrap();
-        gsp.log_mirror[0] = alloc_zeroed(LOG_MIRROR_BYTES);
-        let log = |gsp: &mut Ga10xGsp, put: u64, word: u64| {
-            gsp.logs[0].write(&mut gsp.dma, 8 * put, &word.to_le_bytes()).unwrap();
-            gsp.logs[0].write(&mut gsp.dma, 0, &put.to_le_bytes()).unwrap();
-        };
-        log(gsp, 1, 0x11);
-        gsp.drain_logs();
-        log(gsp, 2, 0x22);
-        if freed {
-            assert!(gsp.fini().dma_closed);
-        } else {
-            gsp.release_os();
-            gsp.logs[0].free(&mut gsp.dma);
-            assert!(gsp.dma.close_in_place().is_ok());
+        if mirror {
+            gsp.log_mirror[0] = alloc_zeroed(LOG_MIRROR_BYTES);
         }
-        // the 24-byte stream header, `put`, then the two qwords
-        let mut out = [0u8; 48];
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-        assert_eq!(retained_log_read(gpu_id, 0, &mut out), Some(48));
-        let qword = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
-        assert_eq!([qword(16), qword(24), qword(32), qword(40)], [0, 2, 0x11, 0x22]);
-        drop_retained_logs(gpu_id);
+        (pci, state)
+    }
+
+    fn close_ring(pci: *mut c_void, state: Heap<Ga10xGsp>) {
+        drop_retained_logs(unsafe { nv_rs_pci_gpu_id(pci) });
         drop(state);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// GSP-RM writes `word` as the ring's qword `put - 1` and publishes `put`.
+    fn log(gsp: &mut Ga10xGsp, put: u64, word: u64) {
+        gsp.logs[0].write(&mut gsp.dma, 8 * put, &word.to_le_bytes()).unwrap();
+        gsp.logs[0].write(&mut gsp.dma, 0, &put.to_le_bytes()).unwrap();
+    }
+
+    /// The ring a [`publish_at_barrier`] hook writes, and how many barriers it lets pass first.
+    static RING: AtomicPtr<u64> = AtomicPtr::new(ptr::null_mut());
+    static SKIP: AtomicU32 = AtomicU32::new(0);
+
+    /// Runs `body` with `hook`, GSP-RM's writes, called at each `dma_rmb`; [`SKIP`] starts at `skip`.
+    fn publish_at_barrier(gsp: &mut Ga10xGsp, skip: u32, hook: extern "C" fn(), body: impl FnOnce(&mut Ga10xGsp)) {
+        let ring = &gsp.logs[0];
+        let (cpu, _) = unsafe { gsp.dma.shared_cpu_ptr(&ring.backing, &ring.mapping) }.ok().unwrap();
+        RING.store(cpu.cast(), Ordering::Relaxed);
+        SKIP.store(skip, Ordering::Relaxed);
+        unsafe { fixture_on_dma_rmb(Some(hook)) };
+        body(gsp);
+        unsafe { fixture_on_dma_rmb(None) };
+    }
+
+    #[test]
+    fn live_ring_read_pairs_put_with_the_slots_behind_the_barrier() {
+        extern "C" fn second_record() {
+            let ring = RING.load(Ordering::Relaxed);
+            unsafe {
+                ring.add(2).write_volatile(0x22);
+                ring.write_volatile(2);
+            }
+        }
+        let (pci, mut state) = open_ring(false);
+        let gsp = state.get();
+        log(gsp, 1, 0x11);
+        let mut out = [0u8; 40];
+        publish_at_barrier(gsp, 0, second_record, |gsp| assert_eq!(gsp.log_read(0, &mut out), 40));
+        // `put` was read before the barrier, so it does not count the record published at it
+        assert_eq!(out[24..], [1u64.to_le_bytes(), 0x11u64.to_le_bytes()].concat());
+        assert!(gsp.fini().dma_closed);
+        close_ring(pci, state);
+    }
+
+    #[test]
+    fn restart_during_a_drain_recopies_the_new_log_from_its_start() {
+        extern "C" fn restart() {
+            if SKIP.fetch_sub(1, Ordering::Relaxed) == 0 {
+                let ring = RING.load(Ordering::Relaxed);
+                unsafe {
+                    ring.add(1).write_volatile(0x33);
+                    ring.write_volatile(1);
+                }
+            }
+        }
+        let (pci, mut state) = open_ring(true);
+        let gsp = state.get();
+        log(gsp, 1, 0x11);
+        log(gsp, 2, 0x22);
+        gsp.drain_logs();
+        log(gsp, 3, 0x23);
+        publish_at_barrier(gsp, 1, restart, Ga10xGsp::drain_logs);
+        // the new log passes the old position before the next drain
+        for (put, word) in [(2, 0x34), (3, 0x35), (4, 0x36)] {
+            log(gsp, put, word);
+        }
+        let mut out = [0u8; 64];
+        assert_eq!(gsp.log_read(0, &mut out), 64);
+        assert_eq!(out[24..], [4u64, 0x33, 0x34, 0x35, 0x36].map(u64::to_le_bytes).concat());
+        assert!(gsp.fini().dma_closed);
+        close_ring(pci, state);
+    }
+
+    #[test]
+    fn teardown_keeps_records_logged_after_the_last_drain() {
+        // `fini` frees the rings; a skipped teardown (`release_os` alone) leaves them mapped
+        for freed in [true, false] {
+            let (pci, mut state) = open_ring(true);
+            let gsp = state.get();
+            log(gsp, 1, 0x11);
+            gsp.drain_logs();
+            log(gsp, 2, 0x22);
+            if freed {
+                assert!(gsp.fini().dma_closed);
+            } else {
+                gsp.release_os();
+                gsp.logs[0].free(&mut gsp.dma);
+                assert!(gsp.dma.close_in_place().is_ok());
+            }
+            // the 24-byte stream header, `put`, then the two qwords
+            let mut out = [0u8; 48];
+            let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+            assert_eq!(retained_log_read(gpu_id, 0, &mut out), Some(48));
+            let qword = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+            assert_eq!([qword(16), qword(24), qword(32), qword(40)], [0, 2, 0x11, 0x22]);
+            close_ring(pci, state);
+        }
     }
 }
 
