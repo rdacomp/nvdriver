@@ -151,23 +151,30 @@ static int gate_checks(void)
         pid_t pid = fork();
         CHECK(pid >= 0);
         if (!pid) {
-            if (what == 0 && write(ready[1], "", 1) == 1)
-                _exit(open(NODE, O_RDWR | O_CLOEXEC) >= 0 ? 0 : 1);
-            if (what == 1 && write(ready[1], "", 1) == 1)
-                _exit(ioctl(fd, ESC(0xd2, sizeof v), &v) == 0 ? 0 : 1);
-            int own = -1;
-            if (gate(0) == 0)
-                own = open(NODE, O_RDWR | O_CLOEXEC);
-            if (own < 0 || gate(1) != 0 || write(ready[1], "", 1) != 1)
+            /* one byte right before the call and one when it returned */
+            int own = -1, ok = 0;
+            if (what == 2 && (gate(0) != 0 || (own = open(NODE, O_RDWR | O_CLOEXEC)) < 0 || gate(1) != 0))
                 _exit(1);
-            _exit(close(own) == 0 ? 0 : 1);
+            if (write(ready[1], "", 1) != 1)
+                _exit(1);
+            if (what == 0)
+                ok = open(NODE, O_RDWR | O_CLOEXEC) >= 0;
+            else if (what == 1)
+                ok = ioctl(fd, ESC(0xd2, sizeof v), &v) == 0;
+            else
+                ok = close(own) == 0;
+            _exit(ok && write(ready[1], "", 1) == 1 ? 0 : 1);
         }
-        /* the child is about to make its call; it must go to sleep there, and stay */
-        CHECK(close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1 && close(ready[0]) == 0);
+        /* it must go to sleep in that call: asleep alone does not say so, an open that got through would sleep in the
+         * close at its exit */
+        CHECK(close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1);
         for (int n = 0; n < 1000 && asleep(pid) != 1; n++)
             nanosleep(&tick, NULL);
         nanosleep(&tick, NULL);
         CHECK(waitpid(pid, &status, WNOHANG) == 0 && asleep(pid) == 1);
+        CHECK(fcntl(ready[0], F_SETFL, O_NONBLOCK) == 0);
+        CHECK(read(ready[0], &byte, 1) == -1 && errno == EAGAIN);
+        CHECK(close(ready[0]) == 0);
         CHECK(gate(0) == 0);
         CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         CHECK(gate(1) == 0);
