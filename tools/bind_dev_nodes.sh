@@ -147,17 +147,11 @@ gpu_registered_minor() {
     printf '%s\n' "$minor"
 }
 
-# Refuses to publish a GPU alias whose pinned PCI binding, PCI device identity,
-# registered minor or character device no longer belongs to the snapshotted GPU
-# instance. install.sh preflight and rollback supply a pin for every GPU alias
-# they verify or republish.
-gpu_alias_pin_matches() {
+# Checks a GPU alias's pinned driver-link identity and PCI attributes.
+gpu_alias_identity_matches() {
     local alias=$1
-    [ -n "${PINNED[$alias]:-}" ] || return 0
-    local bdf=${PIN_BDF[$alias]} minor=${PIN_MINOR[$alias]}
-    local link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir node misc_dev
-    local binding pci vendor device subsystem_vendor subsystem_device minor_read
-    local major minor_num expected actual
+    local bdf=${PIN_BDF[$alias]} link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir
+    local binding pci vendor device subsystem_vendor subsystem_device
     if [ ! -e "$link" ]; then
         echo "refusing $alias: no PCI binding at $bdf" >&2
         return 1
@@ -182,6 +176,19 @@ gpu_alias_pin_matches() {
         echo "refusing $alias: PCI device at $bdf changed since the rollback snapshot" >&2
         return 1
     fi
+    return 0
+}
+
+# Refuses to publish a GPU alias whose pinned PCI binding, PCI device identity,
+# registered minor or character device no longer belongs to the snapshotted GPU
+# instance. install.sh preflight and rollback supply a pin for every GPU alias
+# they verify or republish.
+gpu_alias_pin_matches() {
+    local alias=$1
+    [ -n "${PINNED[$alias]:-}" ] || return 0
+    local bdf=${PIN_BDF[$alias]} minor=${PIN_MINOR[$alias]}
+    local node misc_dev minor_read major minor_num expected actual
+    gpu_alias_identity_matches "$alias" || return 1
     if ! minor_read=$(gpu_registered_minor "$bdf"); then
         echo "refusing $alias: cannot verify the GPU minor of $bdf" >&2
         return 1
@@ -207,6 +214,10 @@ gpu_alias_pin_matches() {
         echo "refusing $alias: /dev/nvidia-rs-rmapi-gpu$minor does not match its device node" >&2
         return 1
     fi
+    # The RMAPI fallback can run for seconds before the device node is read:
+    # recheck the pinned binding and PCI identity so a successor that took over
+    # the address mid-check cannot pass on its own node.
+    gpu_alias_identity_matches "$alias" || return 1
     return 0
 }
 
