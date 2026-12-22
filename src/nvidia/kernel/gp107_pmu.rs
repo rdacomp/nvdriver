@@ -3444,6 +3444,19 @@ const fn restore_fll_ascending(deep_idle: bool, upward_restore_pending: bool) ->
     deep_idle || upward_restore_pending
 }
 
+/// Clears the deep-idle restore direction once a wake has verified the boosted
+/// FLLs above the baseline. The retained flags describe a below-baseline FLL
+/// state; keeping them would make a failed wake (a latched MCLK failure followed
+/// by a rejected ordinary restore) raise the baseline rail before restoring the
+/// boosted FLLs in last-resort teardown.
+fn clear_deep_park_after_verified_boost(
+    deep_idle: &mut bool,
+    upward_restore_pending: &mut bool,
+) {
+    *deep_idle = false;
+    *upward_restore_pending = false;
+}
+
 /// True when the park lowered the video client clock and no deep-idle park
 /// still owns it: the restore path must put the nominal video clock back.
 const fn pending_video_restore(video_lowered: bool, deep_idle: bool) -> bool {
@@ -4608,6 +4621,7 @@ impl ClockHardware {
                 if let Some(client) = video_client {
                     Self::set_video_client(io, transport, client, true, 0)?.applied()?;
                 }
+                self.video_lowered = false;
             }
             self.clock_changed = true;
             BoardGroups::request_fll(io, transport, target, true, packet)?;
@@ -4620,6 +4634,14 @@ impl ClockHardware {
             let rollback = self.restore_with_retries(io, transport);
             return Err(gp107_boost::failed_acquire_status(error, rollback));
         }
+        // The boosted FLLs are verified above the baseline: the deep park is over.
+        // Clear its retained restore direction before the MCLK operation so a
+        // latched MCLK failure and a rejected ordinary restore cannot make the
+        // last-resort teardown raise the baseline rail under the boosted FLLs.
+        clear_deep_park_after_verified_boost(
+            &mut self.deep_idle,
+            &mut self.upward_restore_pending,
+        );
         if mclk_p0 {
             // An untouched failure leaves `mclk_restore_failed` clear, so this restore
             // lowers the core clocks and the rail again; a touched one refuses to, and the
@@ -4635,11 +4657,6 @@ impl ClockHardware {
         }
         self.raised = true;
         self.current = target;
-        self.deep_idle = false;
-        self.upward_restore_pending = false;
-        if video_lowered {
-            self.video_lowered = false;
-        }
         if let Some(b3) = self.boost3.as_mut() {
             if !b3.faulted {
                 let rated_idx = b3.ladder().rated_idx();
@@ -7731,6 +7748,145 @@ mod tests {
         );
         assert!(!early_baseline_rail_restore(false, true, false));
         assert!(!early_baseline_rail_restore(true, false, false));
+    }
+
+    #[test]
+    fn verified_boost_wake_does_not_restore_the_deep_park_direction() {
+        // Wake from a verified deep park: the boosted rail and FLLs are verified,
+        // then the MCLK operation fails after touching DRAM and the ordinary
+        // restore rejects on the MCLK latch before restoring those FLLs.
+        let mut deep_idle = true;
+        let mut upward_restore_pending = true;
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let mut raised = false;
+        let mut mclk_restore_failed = true;
+        clear_deep_park_after_verified_boost(&mut deep_idle, &mut upward_restore_pending);
+        assert!(!deep_idle && !upward_restore_pending);
+        assert!(
+            !restore_fll_ascending(deep_idle, upward_restore_pending),
+            "the verified boosted FLLs restore to the baseline descending"
+        );
+        let mut events = [""; 6];
+        let mut n = 0usize;
+        let restored = gp10x_mclk_p0::restore_mclk_clock_and_voltage(
+            &mut (&mut events, &mut n),
+            false,
+            gp10x_mclk_p0::RestoreFlags {
+                mclk_restore_failed: &mut mclk_restore_failed,
+                mclk_p0_active: false,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |(ev, len)| {
+                ev[**len] = "mclk";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "clock";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "voltage";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(restored, Err(INVALID_STATE));
+        assert_eq!(n, 0, "the ordinary restore rejects before the boosted FLLs move");
+        assert!(clock_changed && voltage_changed && mclk_restore_failed);
+
+        // Last-resort teardown must not raise (lower) the baseline rail while
+        // the FLLs are still boosted: the rail follows the baseline FLL restore.
+        let mut events = [""; 6];
+        let mut n = 0usize;
+        let outcome = gp10x_mclk_p0::teardown_last_resort(
+            &mut (&mut events, &mut n),
+            gp10x_mclk_p0::TeardownFlags {
+                transport_failed: false,
+                retry_mclk: false,
+                restore_rail_before_clock: restore_fll_ascending(
+                    deep_idle,
+                    upward_restore_pending,
+                ),
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+            },
+            |_| false,
+            |_| Ok(()),
+            |(ev, len)| {
+                ev[**len] = "readback";
+                **len += 1;
+                true
+            },
+            |(ev, len)| {
+                ev[**len] = "rail";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "core";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "voltage";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, gp10x_mclk_p0::TeardownOutcome::Restored);
+        assert_eq!(
+            &events[..n],
+            &["readback", "core", "voltage"],
+            "no baseline rail transition before the boosted FLLs come down"
+        );
+        assert!(!clock_changed && !voltage_changed);
+
+        // A genuine below-baseline park keeps the deep direction: the baseline
+        // rail is raised and verified before the ascending baseline FLL request.
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let mut events = [""; 6];
+        let mut n = 0usize;
+        let outcome = gp10x_mclk_p0::teardown_last_resort(
+            &mut (&mut events, &mut n),
+            gp10x_mclk_p0::TeardownFlags {
+                transport_failed: false,
+                retry_mclk: false,
+                restore_rail_before_clock: restore_fll_ascending(true, true),
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+            },
+            |_| false,
+            |_| Ok(()),
+            |(ev, len)| {
+                ev[**len] = "readback";
+                **len += 1;
+                true
+            },
+            |(ev, len)| {
+                ev[**len] = "rail";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "core";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "voltage";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, gp10x_mclk_p0::TeardownOutcome::Restored);
+        assert_eq!(&events[..n], &["readback", "rail", "core", "voltage"]);
+        assert!(!clock_changed && !voltage_changed);
     }
 
     #[test]

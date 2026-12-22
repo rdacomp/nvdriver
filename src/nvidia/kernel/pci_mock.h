@@ -420,6 +420,8 @@ static inline void *ioremap_wc(resource_size_t phys, unsigned long bytes)
     return (char *)mmio + (phys - current->start);
 }
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#ifndef NV_RS_PCI_MOCK_COND_RESCHED
 static inline void cond_resched(void) {}
+#endif
 static inline void iounmap(void *addr) { (void)addr; }
 static inline void wmb(void) {}
