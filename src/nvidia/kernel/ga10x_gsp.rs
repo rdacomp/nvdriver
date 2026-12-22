@@ -1105,6 +1105,8 @@ pub(crate) struct Ga10xGsp {
     /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`, too many RPC timeouts): no RPC is sent any more
     /// (`_kgspRpcSanityCheck` returns `NV_ERR_RESET_REQUIRED`).
     pub fatal: bool,
+    /// The last RPC ended in a timeout: GSP-RM may be stuck, and a further RPC would wait up to `RPC_TIMEOUT_MS` again.
+    pub rpc_timed_out: bool,
     /// The recovery state `RECOVERY_ACTION` sets (`_kgspRpcGspEventRecoveryAction`), by the member name the release
     /// gives the type: GPU_DRAIN_P2P, then GPU_REBOOT (580.178.04) / GPU_BUS_RESET (615.71.09+), SYS_REBOOT
     /// (580.178.04) / SYS_OS_REBOOT, SYS_SYSTEM_REBOOT (615.71.09+); and the number of REFRESH requests.
@@ -3837,6 +3839,7 @@ impl Ga10xGsp {
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, tx, seq)?;
         let r = self.wait(function, seq, rx, RPC_TIMEOUT_MS);
+        self.rpc_timed_out = matches!(r, Err(ETIMEDOUT));
         self.flush_async();
         r
     }
@@ -3883,6 +3886,7 @@ impl Ga10xGsp {
                     .map_err(|e| (e, true)),
             }
         };
+        self.rpc_timed_out = matches!(r, Err((ETIMEDOUT, _)));
         // an `ECC_NOTIFIER_WRITE_ACK` a record read during the wait raised (`_issueRpcAsync` from the handler)
         self.flush_async();
         r
@@ -6982,6 +6986,15 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
 
 #[cfg(test)]
 impl Ga10xGsp {
+    pub(crate) fn set_test_boot42(&mut self, boot42: u32) {
+        self.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot42, boot42);
+    }
+
+    /// A full command queue: the next RPC waits for room and times out.
+    pub(crate) fn set_test_cmdq_full(&mut self, full: bool) {
+        self.shm_wr32(self.queues.cmdq_read_ptr(), u32::from(full)).unwrap();
+    }
+
     /// Number of CMDQ pages written since test transport initialization.
     pub(crate) fn test_cmdq_writes(&self) -> u32 {
         self.shm_rd32(self.queues.cmdq_write_ptr())
