@@ -332,9 +332,29 @@ if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DE
 fi
 
 echo "== unload =="
+node_policy_state_dir=${NVDRIVER_NODE_POLICY_STATE_DIR:-/run/nvdriver/device-node-policy}
+node_policy_state_loaded=0
+node_policy_state_saved=0
+node_policy_rollback_verified=0
+node_policy_teardown_started=0
+node_policy_commit=0
+clear_node_policy_snapshot() {
+  if [ "$node_policy_state_saved" = 1 ] || [ "$node_policy_state_loaded" = 1 ]; then
+    if ! sudo rm -rf -- "$node_policy_state_dir" 2>/dev/null; then
+      echo "WARN: could not remove the device-node policy snapshot at $node_policy_state_dir." >&2
+    fi
+  fi
+  node_policy_state_saved=0
+  node_policy_state_loaded=0
+}
 rollback_dir=$(mktemp -d) || exit 1
 clear_rollback_images() {
   rm -rf -- "$rollback_dir"
+  if [ "$node_policy_teardown_started" != 1 ] ||
+     [ "$node_policy_rollback_verified" = 1 ] ||
+     [ "$node_policy_commit" = 1 ]; then
+    clear_node_policy_snapshot
+  fi
 }
 trap 'set +e; ( set -e; clear_rollback_images ); release_policy_lock' EXIT
 PERSISTENCED_WAS_ACTIVE=0
@@ -554,6 +574,73 @@ snapshot_node_policy() {
     esac
   fi
 }
+# A failed node-policy replay leaves its snapshot under a root-only directory
+# so a retry restores the recorded policy instead of adopting the restricted
+# node state as its new baseline. It is removed only after recovery is
+# verified (or once the old modules are unloaded and no rollback can run).
+load_node_policy_snapshot() {
+  local meta path policy acl_state acl_name guard drm_bdf acl_file
+  meta=$(sudo cat -- "$node_policy_state_dir/snapshot" 2>/dev/null) || return 1
+  [ -n "$meta" ] || return 1
+  while IFS='|' read -r path policy acl_state acl_name guard drm_bdf; do
+    [ -n "$path" ] || continue
+    [[ "$path" == /dev/* ]] || return 1
+    [[ "$policy" =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]] || return 1
+    saved_node_policies[$path]=$policy
+    if [ -n "$guard" ]; then
+      saved_node_guards[$path]=$guard
+    fi
+    if [ -n "$drm_bdf" ]; then
+      saved_node_drm_bdfs[$path]=$drm_bdf
+    fi
+    case "$acl_state" in
+      saved)
+        [ -n "$acl_name" ] || return 1
+        acl_file="$rollback_dir/$acl_name"
+        sudo cat -- "$node_policy_state_dir/$acl_name" > "$acl_file" || return 1
+        saved_node_acl_states[$path]=saved
+        saved_node_acl_files[$path]=$acl_file ;;
+      none|unavailable)
+        saved_node_acl_states[$path]=$acl_state ;;
+      *) return 1 ;;
+    esac
+  done <<<"$meta"
+  node_policy_state_loaded=1
+}
+persist_node_policy_snapshot() {
+  local path acl_state acl_file acl_name meta='' meta_file
+  [ "${#saved_node_policies[@]}" -gt 0 ] || return 0
+  if [ "$node_policy_state_loaded" != 1 ]; then
+    sudo rm -rf -- "$node_policy_state_dir" || return 1
+  fi
+  if ! sudo install -d -m 0700 -- "$node_policy_state_dir"; then
+    echo "ABORT: could not create the device-node policy snapshot directory." >&2
+    return 1
+  fi
+  for path in "${!saved_node_policies[@]}"; do
+    acl_state=${saved_node_acl_states[$path]:-none}
+    acl_name=-
+    if [ "$acl_state" = saved ]; then
+      acl_file=${saved_node_acl_files[$path]}
+      acl_name=${acl_file##*/}
+      if ! sudo install -m 0600 /dev/null "$node_policy_state_dir/$acl_name" >/dev/null ||
+         ! sudo tee "$node_policy_state_dir/$acl_name" < "$acl_file" >/dev/null; then
+        echo "ABORT: could not save the device-node ACL snapshot for $path." >&2
+        return 1
+      fi
+    fi
+    meta+="${path}|${saved_node_policies[$path]}|${acl_state}|${acl_name}|${saved_node_guards[$path]:-}|${saved_node_drm_bdfs[$path]:-}"$'\n'
+  done
+  meta_file="$rollback_dir/node-policy-snapshot"
+  if ! printf '%s' "$meta" > "$meta_file" ||
+     ! sudo install -m 0600 /dev/null "$node_policy_state_dir/snapshot.tmp" >/dev/null ||
+     ! sudo tee "$node_policy_state_dir/snapshot.tmp" < "$meta_file" >/dev/null ||
+     ! sudo mv -f -- "$node_policy_state_dir/snapshot.tmp" "$node_policy_state_dir/snapshot"; then
+    echo "ABORT: could not save the device-node policy snapshot." >&2
+    return 1
+  fi
+  node_policy_state_saved=1
+}
 add_node_policy_path() {
   local path=$1 guard=${2:-}
   node_policy_paths+=("$path")
@@ -585,6 +672,13 @@ collect_drm_node_policy_paths() {
 }
 snapshot_node_policies() {
   local name path dev minor guard bdf
+  if ! load_node_policy_snapshot; then
+    saved_node_policies=()
+    saved_node_acl_states=()
+    saved_node_acl_files=()
+    saved_node_guards=()
+    saved_node_drm_bdfs=()
+  fi
   node_policy_paths=()
   for name in "${!native_bdfs[@]}"; do
     add_node_policy_path "/dev/$name" "/sys/bus/pci/drivers/nvidia_rs/${native_bdfs[$name]}"
@@ -629,8 +723,12 @@ snapshot_node_policies() {
   done
   collect_drm_node_policy_paths
   for path in "${node_policy_paths[@]}"; do
+    if [ -n "${saved_node_policies[$path]:-}" ]; then
+      continue
+    fi
     snapshot_node_policy "$path" || return 1
   done
+  persist_node_policy_snapshot
 }
 node_policy_drm_matches() {
   local path=$1 bdf=$2 name=${1##*/} device_dir drm_dev major minor expected
@@ -692,14 +790,37 @@ verify_node_policy() {
       return 1 ;;
   esac
 }
+node_policy_relock() {
+  local path=$1
+  if ! sudo chmod 0000 -- "$path"; then
+    echo "Could not restrict the device-node mode for $path." >&2
+    return 1
+  fi
+}
+# A queued replay must not touch a replacement DRM node; the replacement can
+# also lack the original node's mode-0000 restriction, so re-lock it on a
+# mismatch instead of leaving whatever mode its creator assigned.
+node_policy_drm_recheck() {
+  local path=$1 drm_bdf=${saved_node_drm_bdfs[$1]:-}
+  if [ -n "$drm_bdf" ] && ! node_policy_drm_matches "$path" "$drm_bdf"; then
+    echo "Could not restore the device-node policy for $path: the DRM device changed." >&2
+    node_policy_relock "$path" || true
+    return 1
+  fi
+  return 0
+}
 # The node's caller has verified its binding and, for a node that differed
 # from the snapshot, locked it to mode 0000 already. Reproduce the recorded
-# ownership, extended ACL (or its absence) and mode, then verify the result.
+# ownership, extended ACL (or its absence) and mode, rechecking the DRM
+# binding before ownership changes and again before restoring the mode, then
+# verify the result. A failed mode restore re-locks the node instead of
+# assuming it kept that earlier restriction.
 restore_node_policy() {
   local path=$1 policy=${saved_node_policies[$1]} uid gid mode
   local acl_state=${saved_node_acl_states[$1]:-none} acl_file=${saved_node_acl_files[$1]:-}
   local acl_status=0
   IFS=: read -r uid gid mode <<<"$policy"
+  node_policy_drm_recheck "$path" || return 1
   case "$acl_state" in
     unavailable)
       echo "Could not restore the device-node ACL for $path: no ACL tooling was available before teardown." >&2
@@ -733,11 +854,14 @@ restore_node_policy() {
   if [ "$acl_state" = saved ]; then
     if ! sudo setfacl --set-file="$acl_file" -- "$path"; then
       echo "Could not restore the device-node ACL for $path." >&2
+      node_policy_relock "$path" || true
       return 1
     fi
   fi
+  node_policy_drm_recheck "$path" || return 1
   if ! sudo chmod "$mode" -- "$path"; then
     echo "Could not restore the device-node mode for $path." >&2
+    node_policy_relock "$path" || true
     return 1
   fi
   verify_node_policy "$path"
@@ -784,9 +908,7 @@ restore_node_policies() {
         continue
       fi
       if ! node_policy_guard_verified "$guard"; then
-        if ! sudo chmod 0000 -- "$path"; then
-          echo "Could not restrict the device-node mode for $path." >&2
-        fi
+        node_policy_relock "$path" || true
         echo "Could not restore the device-node policy for $path: the PCI binding at ${guard##*/} is unverified." >&2
         ok=0
         continue
@@ -801,8 +923,7 @@ restore_node_policies() {
     if verify_node_policy "$path" 2>/dev/null; then
       continue
     fi
-    if ! sudo chmod 0000 -- "$path"; then
-      echo "Could not restrict the device-node mode for $path." >&2
+    if ! node_policy_relock "$path"; then
       ok=0
       continue
     fi
@@ -1025,6 +1146,7 @@ restore_prepared_devices() {
   fi
   # The core may already be gone if a signal arrived just after rmmod.
   if [ "$core_removal_pending" = "1" ] && ! grep -q '^nvidia_rs ' <<<"$loaded"; then
+    node_policy_commit=1
     return
   fi
   if [ -n "$preparing" ]; then
@@ -1318,6 +1440,9 @@ restore_prepared_devices() {
   elif [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
     echo "Leaving nvidia-persistenced stopped until the device nodes are restored." >&2
   fi
+  if [ "$nodes_ok" = 1 ]; then
+    node_policy_rollback_verified=1
+  fi
 }
 if ! alias_list=$(sudo bash tools/bind_dev_nodes.sh --list-bound); then
   echo "ABORT: could not snapshot the /dev/nvidia device aliases." >&2
@@ -1503,6 +1628,9 @@ for dev in "${bound[@]}"; do
     exit 1
   fi
 done
+# From here on the nodes can be recreated; a failed rollback must keep the
+# recorded node policy until recovery is verified.
+node_policy_teardown_started=1
 # Drop the aliases before preparing any GPU. Rollback may rebind a prepared
 # device, and a surviving bind mount would still pin its old misc node.
 for alias in "${aliases[@]}"; do
@@ -1617,6 +1745,7 @@ for m in "${replacement_companions[@]}" nvidia_rs; do
     if [ "$m" = nvidia_rs ]; then
       core_removal_pending=1
       sudo rmmod "$m"
+      node_policy_commit=1
       trap 'set +e; ( set -e; clear_rollback_images ); release_policy_lock' EXIT
     else
       if [ -z "${replacement_images[$m]:-}" ]; then
@@ -1634,6 +1763,7 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1
 fi
+node_policy_commit=1
 clear_rollback_images
 # Keep the policy lock released on exit, as acquire_policy_lock arranged.
 trap release_policy_lock EXIT
