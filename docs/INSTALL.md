@@ -263,19 +263,23 @@ policy instead of adopting the restricted node state as its baseline; the
 snapshot is removed once rollback is verified or the old modules are unloaded.
 A retry that stops before teardown keeps an inherited snapshot, and it stages
 ACL files in a new generation so an interrupted retry leaves the committed
-snapshot intact. Each guarded policy records the PCI device identity it was
-captured from and is replayed only while that device is still at the recorded
-address; a retained policy whose current guard no longer matches the recorded
-PCI device aborts before the snapshot is published. A saved alias and its live
-source that would be bound to one inode must carry the same ownership, mode
-and ACL, and a mismatch aborts before teardown instead of letting the alias
-replay overwrite the source restriction. The snapshot also records each alias
-publication obligation (source, PCI device, identity and minor), validates it
-on retry, and requires rollback to republish and verify every saved alias
-before treating recovery as complete. A node whose recorded policy cannot be
-verified leaves rollback
-incomplete with `nvidia-persistenced` stopped instead of accepting the driver's
-default creation mode.
+snapshot intact. Each guarded policy records the PCI device identity (vendor,
+device and subsystem attributes) it was captured from and is replayed only
+while that device is still at the recorded address with the same attributes; a
+retained policy whose current guard or live attributes no longer match the
+recorded PCI device aborts before the snapshot is published or teardown
+begins. A saved alias and its live source that would be bound to one inode
+must carry the same ownership, mode and ACL, and a mismatch aborts before
+teardown instead of letting the alias replay overwrite the source restriction.
+The snapshot also records each alias publication obligation (source, PCI
+device, identity and minor), validates it on retry, and requires rollback to
+republish and verify every saved alias before treating recovery as complete.
+If a failed rollback left the original GPU unbound, a retry rebinds it only
+while that PCI device still matches the recorded identity and the saved minor
+is still the next free one; a replacement device at the address is refused. A
+node whose recorded policy cannot be verified leaves rollback incomplete with
+`nvidia-persistenced` stopped instead of accepting the driver's default
+creation mode.
 
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo

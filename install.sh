@@ -434,6 +434,12 @@ is_native_gpu_node() {
   hex_minor=$(printf '%x' "${name#nvidia}")
   [ -c "$node" ] && [ "$(stat -Lc '%t:%T' "$node" 2>/dev/null)" = "c3:$hex_minor" ]
 }
+record_native_gpu_binding() {
+  local bdf=$1 name=nvidia$2
+  if is_native_gpu_node "$name"; then
+    native_bdfs[$name]=$bdf
+  fi
+}
 # The driver link identifies the binding. Its PCI device target can survive
 # an unbind and rebind at the same address, so stat the link itself.
 binding_identity() {
@@ -813,10 +819,37 @@ collect_drm_node_policy_paths() {
     saved_node_drm_bdfs[$path]=$bdf
   done
 }
+# A rollback that exhausts its bind attempts leaves the original GPU
+# unbound while its retained alias obligation and policy snapshot remain. A
+# retry recovers that state by rebinding the PCI device only while its
+# attributes still match the snapshotted identity and its saved minor is still
+# the next free one; a replacement device at the address stays refused.
+recover_retained_alias_binding() {
+  local alias=$1 bdf=$2 minor=$3 identity=$4
+  local dev=/sys/bus/pci/drivers/nvidia_rs/$bdf recovered_binding
+  saved_pci_identities[$bdf]=$identity
+  saved_minors[$dev]=$minor
+  # restore_gpu_binding verifies the PCI identity, the next free minor and the
+  # resulting binding before the recovered device joins this run's snapshot.
+  if ! restore_gpu_binding "$dev" "$minor"; then
+    echo "ABORT: the retained device alias /dev/$alias could not be recovered to $bdf." >&2
+    return 1
+  fi
+  if ! recovered_binding=$(binding_identity "$dev"); then
+    echo "ABORT: could not identify the recovered PCI binding for $bdf." >&2
+    return 1
+  fi
+  saved_bindings[$dev]=$recovered_binding
+  bound+=("$dev")
+  minor_devices[$minor]=$dev
+  record_native_gpu_binding "$bdf" "$minor"
+}
 # Retained alias obligations must still match the bound devices and PCI
 # attributes they were recorded for. An alias the retry no longer lists as
 # mounted still owes publication and is queued for restoration; a fresh
-# snapshot records the same association for every mounted alias.
+# snapshot records the same association for every mounted alias. An original
+# GPU left unbound by a failed rollback is rebound through the verified
+# recovery path above instead of being mistaken for a replacement device.
 validate_alias_obligations() {
   local alias path source bdf minor identity dev
   local -A current_aliases=()
@@ -831,9 +864,10 @@ validate_alias_obligations() {
       minor=${saved_alias_minors[$alias]}
       identity=${saved_alias_pci_identities[$alias]}
       dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
-      if [ -z "${saved_bindings[$dev]:-}" ] ||
-         [ "${saved_minors[$dev]:-}" != "$minor" ] ||
-         [ "$(pci_device_identity "$bdf" 2>/dev/null || true)" != "$identity" ]; then
+      if [ -z "${saved_bindings[$dev]:-}" ]; then
+        recover_retained_alias_binding "$alias" "$bdf" "$minor" "$identity" || return 1
+      elif [ "${saved_minors[$dev]:-}" != "$minor" ] ||
+           [ "$(pci_device_identity "$bdf" 2>/dev/null || true)" != "$identity" ]; then
         echo "ABORT: the retained device alias $path no longer matches its snapshotted PCI device." >&2
         return 1
       fi
@@ -934,11 +968,26 @@ validate_alias_policy_conflicts() {
   done
   return 0
 }
+# A retained guarded policy belongs to the PCI attributes it was captured
+# from. Compare them live before the retry publishes the snapshot or starts
+# teardown, so a different device at the same address is never detached or
+# replayed under the old policy through the fresh binding baseline.
+validate_retained_pci_devices() {
+  local path
+  for path in "${!saved_node_policies[@]}"; do
+    [ -n "${saved_node_pci_bdfs[$path]:-}" ] || continue
+    if ! node_policy_pci_matches "$path"; then
+      echo "ABORT: the retained device-node policy for $path no longer matches the PCI device at ${saved_node_pci_bdfs[$path]}." >&2
+      return 1
+    fi
+  done
+  return 0
+}
 snapshot_node_policies() {
   local name path dev minor guard bdf
   if ! load_node_policy_snapshot; then
     if sudo test -e "$node_policy_state_dir/snapshot"; then
-      echo "ABORT: could not load the retained device-node policy snapshot." >&2
+      echo "ABORT: could not load the retained device-node policy snapshot at $node_policy_state_dir/snapshot; its recovery state remains unchanged and must be preserved until rollback recovery is verified." >&2
       return 1
     fi
     saved_node_policies=()
@@ -1007,6 +1056,7 @@ snapshot_node_policies() {
     snapshot_node_policy "$path" || return 1
   done
   validate_alias_policy_conflicts || return 1
+  validate_retained_pci_devices || return 1
   persist_node_policy_snapshot
 }
 node_policy_drm_matches() {
@@ -1837,10 +1887,7 @@ for dev in "${bound[@]}"; do
     fi
     saved_vf_counts[$dev]=$num_vfs
   fi
-  name=nvidia$minor
-  if is_native_gpu_node "$name"; then
-    native_bdfs[$name]=${dev##*/}
-  fi
+  record_native_gpu_binding "${dev##*/}" "$minor"
 done
 # All bound devices may be detached, leaving a first-free allocator at minor 0.
 for ((minor=0; minor<${#saved_minors[@]}; minor++)); do
