@@ -542,7 +542,7 @@ typedef struct { int v; } atomic_t;
 #define atomic_set(a, x) ((a)->v = (x))
 #define atomic_xchg(a, x) ({ int _o = (a)->v; (a)->v = (x); _o; })
 struct nv_rs_kms_head_state { int vblank_work_lock, vblank_work; atomic_t hw_vblank_seen, vblank_enabled;
-                              bool hw_active, hw_detach_pending; struct nv_rs_kms_accepted_mode accepted; bool accepted_warned; };
+                              bool hw_active, hw_detach_pending; struct nv_rs_kms_accepted_mode accepted; bool accepted_10bpc, accepted_warned; };
 static int queued, nv_rs_kms_wq_obj, *nv_rs_kms_wq = &nv_rs_kms_wq_obj;
 #define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d), queued++)
 #define kms_vblank_delay_jiffies(hs) ((void)(hs), 1)
@@ -554,6 +554,7 @@ static int locked;
 #define mutex_lock(m) ((void)(m), locked += LOCK_WEIGHT(m))
 #define mutex_unlock(m) ((void)(m), locked -= LOCK_WEIGHT(m))
 static int rm_frees, vram_frees, unmaps, zaps, iounmaps, vunmaps, puts, pin_releases, syncs, validated, validate_rc;
+static bool validate_10bpc;
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; zaps++; }
 static void iounmap(void *p) { (void)p; iounmaps++; }
 static void vunmap(void *p) { (void)p; vunmaps++; }
@@ -580,10 +581,9 @@ static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 a, u32
                                           const struct nv_rs_kms_mode_timings *m, u32 f, bool *out_10bpc) {
     (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; assert(locked == 1); validated++;
     if (validate_rc == 0 && out_10bpc)
-        *out_10bpc = false;
+        *out_10bpc = validate_10bpc;
     return validate_rc;
 }
-static bool ca_use_rgb8(struct nv_rs_kms_device *d, u32 dpy_id, u32 type) { (void)d; (void)dpy_id; (void)type; return false; }
 %s
 static struct nv_rs_kms_mem_entry *vid_entry(void) {
     struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
@@ -677,6 +677,25 @@ int main(void) {
     other.head = 1;
     validated = 0;
     assert(kms_validate_commit(&dev, &other) == -EINVAL && validated == 0); /* no such head */
+    /* A 10 bpc fb accepted only through the 10->8 fallback relights at 8 bpc, and a 10 bpc
+     * acceptance relights at 10: the depth comes from the acceptance, not the framebuffer. */
+    for (int depth = 0; depth < 2; depth++) {
+        struct nv_rs_kms_head_commit c10 = c;
+        bool got = depth == 0;
+
+        c10.fb_format = 1;
+        hs->hw_active = false;
+        validate_rc = 0;
+        validate_10bpc = depth == 1;
+        locked = 1;
+        assert(kms_validate_commit_locked(&dev, &c10, &got) == 0 && got == (depth == 1));
+        validate_rc = -EINVAL;
+        validate_10bpc = !validate_10bpc;
+        got = depth == 0;
+        assert(kms_validate_commit_locked(&dev, &c10, &got) == 0 && got == (depth == 1));
+        locked = 0;
+    }
+    validated = 0;
     dev.gpu_removed = true;
     assert(kms_validate_commit(&dev, &c) == -ENODEV && validated == 0 && locked == 0);
     return 0;
@@ -1277,7 +1296,7 @@ struct nv_rs_drm_device { struct list_head link; struct drm_device *dev; struct 
 struct nv_rs_inflight_fb { struct list_head link; struct drm_framebuffer *fb; };
 /* The KMS head state the accepted-mode rule reads, with the real rule on top. */
 %ACCEPTED_STRUCT%
-struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, accepted_warned; struct nv_rs_kms_accepted_mode accepted; };
+struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, accepted_10bpc, accepted_warned; struct nv_rs_kms_accepted_mode accepted; };
 struct nv_rs_kms_device { struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
 #define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
 static int warned;
@@ -1323,7 +1342,6 @@ static int moves, move_rc;
 static s32 hw_x, hw_y; /* where the hardware cursor is */
 #define hw (kms.heads[1])
 #define dark (!hw.hw_active || hw.hw_detach_pending)
-static bool ca_use_rgb8(struct nv_rs_kms_device *k, u32 dpy_id, u32 type) { (void)k; (void)dpy_id; (void)type; return false; }
 static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *k, u32 dpy_id, u32 type, u32 sor,
                                           const struct nv_rs_kms_mode_timings *m, u32 format, bool *out_10bpc)
 {

@@ -4441,6 +4441,7 @@ struct nv_rs_kms_head_state {{
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_kms_accepted_mode accepted;
+    bool accepted_10bpc;
     bool accepted_warned;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
 }};
