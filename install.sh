@@ -373,7 +373,7 @@ legacy_unbind_attempts=()
 module_unload_attempts=()
 stock_unload_attempts=()
 stock_unload_images=()
-alias_unmount_attempts=()
+alias_restore_attempts=()
 declare -A alias_bdfs=()
 declare -A native_bdfs=()
 declare -A saved_drm_cards=()
@@ -392,7 +392,12 @@ declare -A saved_node_guards=()
 declare -A saved_node_drm_bdfs=()
 declare -A saved_node_pci_bdfs=()
 declare -A saved_node_pci_identities=()
+declare -A saved_alias_sources=()
+declare -A saved_alias_bdfs=()
+declare -A saved_alias_minors=()
+declare -A saved_alias_pci_identities=()
 node_policy_paths=()
+node_policy_association_conflict=0
 preparing=
 core_removal_pending=0
 registered_minor() {
@@ -598,61 +603,118 @@ snapshot_node_policy() {
     saved_node_pci_identities[$path]=$pci_identity
   fi
 }
+# Mirrors tools/bind_dev_nodes.sh alias_source(); the helper is installed
+# standalone, so the mapping stays local.
+alias_source_path() {
+  case "$1" in
+    nvidiactl) printf '%s\n' /dev/nvidia-rs-rmapi-ctl ;;
+    nvidia-uvm) printf '%s\n' /dev/nvidia-rs-uvm ;;
+    nvidia-modeset) printf '%s\n' /dev/nvidia-rs-modeset ;;
+    nvidia[0-9]*)
+      [[ "${1#nvidia}" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+      printf '/dev/nvidia-rs-rmapi-gpu%s\n' "${1#nvidia}" ;;
+    *) return 1 ;;
+  esac
+}
 # A failed node-policy replay leaves its snapshot under a root-only directory
 # so a retry restores the recorded policy instead of adopting the restricted
 # node state as its new baseline. It is removed only after recovery is
 # verified (or once the old modules are unloaded and no rollback can run).
 load_node_policy_snapshot() {
-  local meta path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity acl_file
+  local meta line rec path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity acl_file
+  local alias source alias_bdf alias_minor alias_identity extra expected_source version_seen=0
   meta=$(sudo cat -- "$node_policy_state_dir/snapshot" 2>/dev/null) || return 1
   [ -n "$meta" ] || return 1
-  while IFS='|' read -r path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity; do
-    [ -n "$path" ] || continue
-    [[ "$path" == /dev/* ]] || return 1
-    [[ "$policy" =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]] || return 1
-    saved_node_policies[$path]=$policy
-    if [ -n "$guard" ]; then
-      saved_node_guards[$path]=$guard
-    fi
-    if [ -n "$drm_bdf" ]; then
-      saved_node_drm_bdfs[$path]=$drm_bdf
-    fi
-    # A guarded policy is only replayable while the PCI device it was
-    # captured from is still at the recorded address.
-    if [ -n "$pci_bdf" ]; then
-      [[ "$pci_bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
-      [[ "$pci_identity" =~ ^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$ ]] || return 1
-      if [ -n "$guard" ] && [ "${guard##*/}" != "$pci_bdf" ]; then
-        return 1
-      fi
-      if [ -n "$drm_bdf" ] && [ "$drm_bdf" != "$pci_bdf" ]; then
-        return 1
-      fi
-      saved_node_pci_bdfs[$path]=$pci_bdf
-      saved_node_pci_identities[$path]=$pci_identity
-    elif [ -n "$guard" ] || [ -n "$drm_bdf" ] || [ -n "$pci_identity" ]; then
-      return 1
-    fi
-    case "$acl_state" in
-      saved)
-        [[ "$acl_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
-        acl_file="$rollback_dir/$acl_name"
-        sudo cat -- "$node_policy_state_dir/$acl_name" > "$acl_file" || return 1
-        saved_node_acl_states[$path]=saved
-        saved_node_acl_files[$path]=$acl_file
-        node_policy_loaded_acl_names+=("$acl_name") ;;
-      none|unavailable)
-        saved_node_acl_states[$path]=$acl_state ;;
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      version\|*)
+        IFS='|' read -r rec version extra <<<"$line"
+        if [ "$version_seen" != 0 ] || [ "$version" != 1 ] || [ -n "${extra:-}" ]; then
+          return 1
+        fi
+        version_seen=1 ;;
+      alias\|*)
+        IFS='|' read -r rec alias source alias_bdf alias_minor alias_identity extra <<<"$line"
+        [ -z "${extra:-}" ] || return 1
+        [[ "$alias" =~ ^(nvidiactl|nvidia-uvm|nvidia-modeset|nvidia(0|[1-9][0-9]*))$ ]] || return 1
+        [ -z "${saved_alias_sources[$alias]:-}" ] || return 1
+        expected_source=$(alias_source_path "$alias") || return 1
+        [ "$source" = "$expected_source" ] || return 1
+        case "$alias" in
+          nvidia[0-9]*)
+            [[ "$alias_bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
+            [ "$alias_minor" = "${alias#nvidia}" ] || return 1
+            [[ "$alias_identity" =~ ^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$ ]] || return 1
+            saved_alias_bdfs[$alias]=$alias_bdf
+            saved_alias_minors[$alias]=$alias_minor
+            saved_alias_pci_identities[$alias]=$alias_identity ;;
+          *)
+            if [ -n "$alias_bdf" ] || [ -n "$alias_minor" ] || [ -n "$alias_identity" ]; then
+              return 1
+            fi ;;
+        esac
+        saved_alias_sources[$alias]=$source ;;
+      /*)
+        IFS='|' read -r path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity extra <<<"$line"
+        [ -z "${extra:-}" ] || return 1
+        [[ "$path" == /dev/* ]] || return 1
+        [[ "$policy" =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]] || return 1
+        saved_node_policies[$path]=$policy
+        if [ -n "$guard" ]; then
+          saved_node_guards[$path]=$guard
+        fi
+        if [ -n "$drm_bdf" ]; then
+          saved_node_drm_bdfs[$path]=$drm_bdf
+        fi
+        # A guarded policy is only replayable while the PCI device it was
+        # captured from is still at the recorded address.
+        if [ -n "$pci_bdf" ]; then
+          [[ "$pci_bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
+          [[ "$pci_identity" =~ ^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$ ]] || return 1
+          if [ -n "$guard" ] && [ "${guard##*/}" != "$pci_bdf" ]; then
+            return 1
+          fi
+          if [ -n "$drm_bdf" ] && [ "$drm_bdf" != "$pci_bdf" ]; then
+            return 1
+          fi
+          saved_node_pci_bdfs[$path]=$pci_bdf
+          saved_node_pci_identities[$path]=$pci_identity
+        elif [ -n "$guard" ] || [ -n "$drm_bdf" ] || [ -n "$pci_identity" ]; then
+          return 1
+        fi
+        case "$acl_state" in
+          saved)
+            [[ "$acl_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+            acl_file="$rollback_dir/$acl_name"
+            sudo cat -- "$node_policy_state_dir/$acl_name" > "$acl_file" || return 1
+            saved_node_acl_states[$path]=saved
+            saved_node_acl_files[$path]=$acl_file
+            node_policy_loaded_acl_names+=("$acl_name") ;;
+          none|unavailable)
+            saved_node_acl_states[$path]=$acl_state ;;
+          *) return 1 ;;
+        esac ;;
       *) return 1 ;;
     esac
   done <<<"$meta"
+  [ "$version_seen" = 1 ] || return 1
+  for alias in "${!saved_alias_sources[@]}"; do
+    path=/dev/$alias
+    [ -n "${saved_node_policies[$path]:-}" ] || continue
+    if [ -n "${saved_alias_bdfs[$alias]:-}" ]; then
+      [ "${saved_node_guards[$path]:-}" = "/sys/bus/pci/drivers/nvidia_rs/${saved_alias_bdfs[$alias]}" ] || return 1
+      [ "${saved_node_pci_bdfs[$path]:-}" = "${saved_alias_bdfs[$alias]}" ] || return 1
+      [ "${saved_node_pci_identities[$path]:-}" = "${saved_alias_pci_identities[$alias]}" ] || return 1
+    fi
+  done
   node_policy_state_loaded=1
   node_policy_recovery_pending=1
 }
 persist_node_policy_snapshot() {
-  local path acl_state acl_file acl_name meta='' meta_file old_name
+  local path acl_state acl_file acl_name alias meta=$'version|1\n' meta_file old_name
   local generation=a index=0
-  [ "${#saved_node_policies[@]}" -gt 0 ] || return 0
+  [ "${#saved_node_policies[@]}" -gt 0 ] || [ "${#saved_alias_sources[@]}" -gt 0 ] || return 0
   # Alternate between two complete ACL generations so a retry never truncates
   # an ACL file the committed snapshot still references.
   for old_name in "${node_policy_loaded_acl_names[@]}"; do
@@ -683,6 +745,9 @@ persist_node_policy_snapshot() {
     fi
     meta+="${path}|${saved_node_policies[$path]}|${acl_state}|${acl_name}|${saved_node_guards[$path]:-}|${saved_node_drm_bdfs[$path]:-}|${saved_node_pci_bdfs[$path]:-}|${saved_node_pci_identities[$path]:-}"$'\n'
   done
+  for alias in "${!saved_alias_sources[@]}"; do
+    meta+="alias|${alias}|${saved_alias_sources[$alias]}|${saved_alias_bdfs[$alias]:-}|${saved_alias_minors[$alias]:-}|${saved_alias_pci_identities[$alias]:-}"$'\n'
+  done
   meta_file="$rollback_dir/node-policy-snapshot"
   if ! printf '%s' "$meta" > "$meta_file" ||
      ! sudo install -m 0600 /dev/null "$node_policy_state_dir/snapshot.tmp" >/dev/null ||
@@ -707,7 +772,23 @@ add_node_policy_path() {
   local path=$1 guard=${2:-}
   node_policy_paths+=("$path")
   if [ -n "$guard" ]; then
+    if [ -n "${saved_node_policies[$path]:-}" ]; then
+      if [ -z "${saved_node_pci_bdfs[$path]:-}" ] ||
+         [ "${guard##*/}" != "${saved_node_pci_bdfs[$path]}" ]; then
+        if [ "$node_policy_association_conflict" != 1 ]; then
+          echo "ABORT: the retained device-node policy for $path no longer matches the PCI device at ${guard##*/}." >&2
+        fi
+        node_policy_association_conflict=1
+        return 0
+      fi
+    fi
     saved_node_guards[$path]=$guard
+  elif [ -n "${saved_node_policies[$path]:-}" ] &&
+       [ -n "${saved_node_guards[$path]:-}" ]; then
+    if [ "$node_policy_association_conflict" != 1 ]; then
+      echo "ABORT: the retained device-node policy for $path lost its PCI device association." >&2
+    fi
+    node_policy_association_conflict=1
   fi
 }
 collect_drm_node_policy_paths() {
@@ -732,6 +813,127 @@ collect_drm_node_policy_paths() {
     saved_node_drm_bdfs[$path]=$bdf
   done
 }
+# Retained alias obligations must still match the bound devices and PCI
+# attributes they were recorded for. An alias the retry no longer lists as
+# mounted still owes publication and is queued for restoration; a fresh
+# snapshot records the same association for every mounted alias.
+validate_alias_obligations() {
+  local alias path source bdf minor identity dev
+  local -A current_aliases=()
+  for alias in "${aliases[@]}"; do
+    current_aliases[$alias]=1
+  done
+  for alias in "${!saved_alias_sources[@]}"; do
+    path=/dev/$alias
+    source=${saved_alias_sources[$alias]}
+    bdf=${saved_alias_bdfs[$alias]:-}
+    if [ -n "$bdf" ]; then
+      minor=${saved_alias_minors[$alias]}
+      identity=${saved_alias_pci_identities[$alias]}
+      dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+      if [ -z "${saved_bindings[$dev]:-}" ] ||
+         [ "${saved_minors[$dev]:-}" != "$minor" ] ||
+         [ "$(pci_device_identity "$bdf" 2>/dev/null || true)" != "$identity" ]; then
+        echo "ABORT: the retained device alias $path no longer matches its snapshotted PCI device." >&2
+        return 1
+      fi
+      if [ -n "${current_aliases[$alias]:-}" ]; then
+        if [ "${alias_bdfs[$alias]:-}" != "$bdf" ]; then
+          echo "ABORT: the retained device alias $path no longer matches its snapshotted PCI device." >&2
+          return 1
+        fi
+      else
+        alias_bdfs[$alias]=$bdf
+        alias_restore_attempts+=("$alias")
+      fi
+      if [ -n "${saved_node_policies[$path]:-}" ]; then
+        if [ "${saved_node_guards[$path]:-}" != "$dev" ] ||
+           [ "${saved_node_pci_bdfs[$path]:-}" != "$bdf" ] ||
+           [ "${saved_node_pci_identities[$path]:-}" != "$identity" ]; then
+          echo "ABORT: the retained device-node policy for $path no longer matches its snapshotted PCI device." >&2
+          return 1
+        fi
+      fi
+    elif [ -n "${current_aliases[$alias]:-}" ]; then
+      if [ -n "${alias_bdfs[$alias]:-}" ]; then
+        echo "ABORT: the retained device alias $path changed its snapshotted PCI association." >&2
+        return 1
+      fi
+    else
+      alias_restore_attempts+=("$alias")
+    fi
+  done
+  for alias in "${aliases[@]}"; do
+    [ -z "${saved_alias_sources[$alias]:-}" ] || continue
+    if [ "$node_policy_state_loaded" = 1 ]; then
+      echo "ABORT: /dev/$alias is not part of the retained device-node policy snapshot." >&2
+      return 1
+    fi
+    source=$(alias_source_path "$alias") || return 1
+    bdf=
+    minor=
+    identity=
+    case "$alias" in
+      nvidia[0-9]*)
+        bdf=${alias_bdfs[$alias]:-}
+        if [ -z "$bdf" ]; then
+          echo "ABORT: could not verify the PCI device behind /dev/$alias." >&2
+          return 1
+        fi
+        minor=${alias#nvidia}
+        dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+        if [ "${saved_minors[$dev]:-}" != "$minor" ] ||
+           [ -z "${saved_pci_identities[$bdf]:-}" ]; then
+          echo "ABORT: could not verify the PCI device behind /dev/$alias." >&2
+          return 1
+        fi
+        identity=${saved_pci_identities[$bdf]} ;;
+    esac
+    saved_alias_sources[$alias]=$source
+    if [ -n "$bdf" ]; then
+      saved_alias_bdfs[$alias]=$bdf
+      saved_alias_minors[$alias]=$minor
+      saved_alias_pci_identities[$alias]=$identity
+    fi
+  done
+}
+node_policy_alias_is_native() {
+  local alias=$1 path=/dev/$1
+  case "$alias" in
+    nvidia[0-9]*) is_native_gpu_node "$alias" ;;
+    nvidiactl)
+      [ ! -L "$path" ] && [ -c "$path" ] &&
+        [ "$(stat -Lc '%t:%T' "$path" 2>/dev/null || true)" = "c3:ff" ] ;;
+    *) return 1 ;;
+  esac
+}
+node_policy_access_equal() {
+  local first=$1 second=$2
+  [ "${saved_node_policies[$first]}" = "${saved_node_policies[$second]}" ] || return 1
+  [ "${saved_node_acl_states[$first]:-none}" = "${saved_node_acl_states[$second]:-none}" ] || return 1
+  if [ "${saved_node_acl_states[$first]:-none}" = saved ]; then
+    cmp -s "${saved_node_acl_files[$first]}" "${saved_node_acl_files[$second]}" || return 1
+  fi
+  return 0
+}
+# A stale alias mount and its live source become one inode when rollback
+# republishes the alias from the live source. Conflicting access policies on
+# the two paths would let the final replay overwrite the source restriction.
+validate_alias_policy_conflicts() {
+  local alias path source
+  for alias in "${!saved_alias_sources[@]}"; do
+    path=/dev/$alias
+    source=${saved_alias_sources[$alias]}
+    [ -n "${saved_node_policies[$path]:-}" ] || continue
+    [ -n "${saved_node_policies[$source]:-}" ] || continue
+    node_policy_alias_is_native "$alias" && continue
+    if ! node_policy_access_equal "$path" "$source"; then
+      echo "ABORT: the saved alias $path and its source $source have conflicting access policies." >&2
+      return 1
+    fi
+  done
+  return 0
+}
 snapshot_node_policies() {
   local name path dev minor guard bdf
   if ! load_node_policy_snapshot; then
@@ -746,7 +948,12 @@ snapshot_node_policies() {
     saved_node_drm_bdfs=()
     saved_node_pci_bdfs=()
     saved_node_pci_identities=()
+    saved_alias_sources=()
+    saved_alias_bdfs=()
+    saved_alias_minors=()
+    saved_alias_pci_identities=()
   fi
+  validate_alias_obligations || return 1
   node_policy_paths=()
   for name in "${!native_bdfs[@]}"; do
     add_node_policy_path "/dev/$name" "/sys/bus/pci/drivers/nvidia_rs/${native_bdfs[$name]}"
@@ -790,12 +997,16 @@ snapshot_node_policies() {
     add_node_policy_path "$path"
   done
   collect_drm_node_policy_paths
+  if [ "$node_policy_association_conflict" = 1 ]; then
+    return 1
+  fi
   for path in "${node_policy_paths[@]}"; do
     if [ -n "${saved_node_policies[$path]:-}" ]; then
       continue
     fi
     snapshot_node_policy "$path" || return 1
   done
+  validate_alias_policy_conflicts || return 1
   persist_node_policy_snapshot
 }
 node_policy_drm_matches() {
@@ -967,6 +1178,7 @@ node_policy_pci_matches() {
 }
 node_policy_is_alias_path() {
   local path=$1 alias
+  [ -n "${saved_alias_sources[${path##*/}]:-}" ] && return 0
   for alias in "${aliases[@]}"; do
     [ "$path" = "/dev/$alias" ] && return 0
   done
@@ -1001,6 +1213,11 @@ restore_node_policies() {
     if [ -n "$guard" ]; then
       if [ -n "${layout_changed[$guard]:-}" ] ||
          ! pci_device_matches_snapshot "${guard##*/}"; then
+        continue
+      fi
+      if [ "${guard##*/}" != "${saved_node_pci_bdfs[$path]:-}" ]; then
+        echo "Could not restore the device-node policy for $path: its guard no longer matches the captured PCI device." >&2
+        ok=0
         continue
       fi
       if ! node_policy_guard_verified "$guard"; then
@@ -1400,7 +1617,7 @@ restore_prepared_devices() {
   if ! restore_node_policies early; then
     nodes_ok=0
   fi
-  for alias in "${alias_unmount_attempts[@]}"; do
+  for alias in "${alias_restore_attempts[@]}"; do
     bdf=${alias_bdfs[$alias]:-}
     alias_dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
     if [ -n "$bdf" ] && [ -n "${layout_changed[$alias_dev]:-}" ]; then
@@ -1462,6 +1679,7 @@ restore_prepared_devices() {
   # nvidia-persistenced so a concurrent rebind cannot slip in between.
   restored_nodes_verified() {
     local ok=1 name bdf dev expected_binding native_node
+    local alias path source minor alias_published
     for name in "${!native_bdfs[@]}"; do
       bdf=${native_bdfs[$name]}
       dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
@@ -1504,6 +1722,47 @@ restore_prepared_devices() {
         ok=0
       elif [ "$(registered_minor "$bdf" 2>/dev/null)" != "${saved_minors[$dev]:-}" ]; then
         echo "Leaving device nodes unverified: $bdf no longer has its original GPU minor." >&2
+        ok=0
+      fi
+    done
+    for alias in "${!saved_alias_sources[@]}"; do
+      path=/dev/$alias
+      source=${saved_alias_sources[$alias]}
+      bdf=${saved_alias_bdfs[$alias]:-}
+      if [ -n "$bdf" ]; then
+        minor=${saved_alias_minors[$alias]}
+        dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+        if [ -n "${layout_changed[$dev]:-}" ]; then
+          echo "Leaving /dev/$alias unverified: the PCI binding at $bdf changed since the rollback snapshot." >&2
+          ok=0
+          continue
+        fi
+        if ! expected_binding=$(expected_binding_identity "$dev") ||
+           ! binding_matches_identity "$dev" "$expected_binding"; then
+          echo "Leaving /dev/$alias unverified: the PCI binding at $bdf changed since it was verified." >&2
+          ok=0
+          continue
+        fi
+        if ! pci_device_matches_snapshot "$bdf" ||
+           [ "$(registered_minor "$bdf" 2>/dev/null || true)" != "$minor" ]; then
+          echo "Leaving /dev/$alias unverified: $bdf no longer has its original GPU minor or PCI device." >&2
+          ok=0
+          continue
+        fi
+        if [ "$(pci_device_identity "$bdf" 2>/dev/null || true)" != "${saved_alias_pci_identities[$alias]}" ]; then
+          echo "Leaving /dev/$alias unverified: the PCI device at $bdf changed since the rollback snapshot." >&2
+          ok=0
+          continue
+        fi
+      fi
+      alias_published=0
+      if node_policy_alias_is_native "$alias"; then
+        alias_published=1
+      elif [ -e "$source" ] && [ -e "$path" ] && [ "$path" -ef "$source" ]; then
+        alias_published=1
+      fi
+      if [ "$alias_published" != 1 ]; then
+        echo "Could not verify /dev/$alias: the saved alias was not republished from $source." >&2
         ok=0
       fi
     done
@@ -1730,7 +1989,7 @@ node_policy_teardown_started=1
 # Drop the aliases before preparing any GPU. Rollback may rebind a prepared
 # device, and a surviving bind mount would still pin its old misc node.
 for alias in "${aliases[@]}"; do
-  alias_unmount_attempts+=("$alias")
+  alias_restore_attempts+=("$alias")
   if ! sudo umount "/dev/$alias"; then
     echo "ABORT: could not unmount /dev/$alias." >&2
     exit 1
