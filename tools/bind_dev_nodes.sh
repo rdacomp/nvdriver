@@ -403,13 +403,23 @@ unbind_one() {
 }
 
 # Recheck the pinned binding after publishing a GPU alias. A rebind that
-# raced the publication must not leave the alias pointing at a successor, so
-# unmount it and report failure.
+# raced the publication must not leave the alias pointing at a successor:
+# unmount a bind-mount alias, or remove a native major-195 device node, and
+# report failure.
 verify_published_gpu_alias() {
-    local alias=$1 dst=/dev/$1
+    local alias=$1 dst=/dev/$1 kind=${2:-mount} minor hex_minor
     [ -n "${PINNED[$alias]:-}" ] || return 0
     gpu_alias_identity_matches "$alias" && return 0
-    if ! unbind_one "$dst"; then
+    if [ "$kind" = native ]; then
+        minor=${PIN_MINOR[$alias]}
+        hex_minor=$(printf '%x' "$minor")
+        if [ ! -L "$dst" ] && [ -c "$dst" ] &&
+           [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" = "c3:${hex_minor}" ]; then
+            if ! rm -f "$dst"; then
+                echo "could not remove $dst after its PCI binding changed" >&2
+            fi
+        fi
+    elif ! unbind_one "$dst"; then
         echo "could not unmount $dst after its PCI binding changed" >&2
     fi
     return 1
@@ -522,7 +532,7 @@ case "$MODE" in
                     record_alias_failure
                     continue
                 fi
-                if ! verify_published_gpu_alias "nvidia${idx}"; then
+                if ! verify_published_gpu_alias "nvidia${idx}" native; then
                     record_alias_failure
                 fi
             done

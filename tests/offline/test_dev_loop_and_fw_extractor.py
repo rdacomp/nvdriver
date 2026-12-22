@@ -867,15 +867,25 @@ class TestBindDevNodesArguments(unittest.TestCase):
                         check_bind=False, helper_present=True,
                         installed_layout=False,
                         replace_binding_during_lookup=False,
-                        replace_binding_on_mount=False):
+                        replace_binding_on_mount=False,
+                        native_major195=False,
+                        replace_binding_on_node=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
+        real_rm = shutil.which("rm")
+        real_stat = shutil.which("stat")
+        if native_major195 and (real_rm is None or real_stat is None):
+            self.skipTest("rm and stat not available")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
                 (root / name).mkdir()
             (root / "sys/module/nvidia_rs").mkdir(parents=True)
+            if native_major195:
+                (root / "proc/devices").write_text(
+                    "Character devices:\n195 nvidia-ctl\n195 nvidia-gpu\n"
+                )
             bdf = "0000:01:00.0"
             link = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
             link.mkdir(parents=True)
@@ -957,6 +967,46 @@ class TestBindDevNodesArguments(unittest.TestCase):
             )
             for command in (mountpoint, mount, umount):
                 command.chmod(0o755)
+            if native_major195:
+                for name in ("chown", "chmod"):
+                    command = root / "bin" / name
+                    command.write_text(
+                        '#!/bin/sh\n'
+                        'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                        'exit 0\n'
+                    )
+                    command.chmod(0o755)
+                mknod = root / "bin" / "mknod"
+                mknod.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    ': > "$3"\n'
+                    'if [ "$FIXTURE_REPLACE_BINDING_ON_NODE" = 1 ]; then\n'
+                    '  link="$FIXTURE_BINDING_LINK"\n'
+                    '  mv "$link" "$link.old"\n'
+                    '  mkdir "$link"\n'
+                    'fi\n'
+                    'exit 0\n'
+                )
+                mknod.chmod(0o755)
+                rm = root / "bin" / "rm"
+                rm.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    f'exec {real_rm} "$@"\n'
+                )
+                rm.chmod(0o755)
+                stat_script = root / "bin" / "stat"
+                stat_script.write_text(
+                    '#!/bin/sh\n'
+                    'for path do :; done\n'
+                    'if [ "$1" = -Lc ] && [ "${path##*/}" = nvidia0 ]; then\n'
+                    '  echo c3:0\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    f'exec {real_stat} "$@"\n'
+                )
+                stat_script.chmod(0o755)
             binding = (binding_override if binding_override is not None else
                        f"{link_stat.st_dev}:{link_stat.st_ino}")
             pci = pci_override
@@ -970,7 +1020,8 @@ class TestBindDevNodesArguments(unittest.TestCase):
                        FIXTURE_REPLACE_BINDING=str(int(replace_binding_during_lookup)),
                        FIXTURE_BINDING_LINK=str(link),
                        FIXTURE_MOUNTED_MARKER=str(marker),
-                       FIXTURE_REPLACE_BINDING_ON_MOUNT=str(int(replace_binding_on_mount)))
+                       FIXTURE_REPLACE_BINDING_ON_MOUNT=str(int(replace_binding_on_mount)),
+                       FIXTURE_REPLACE_BINDING_ON_NODE=str(int(replace_binding_on_node)))
             mode = "--check-bind" if check_bind else "--bind"
             proc = subprocess.run(
                 [bash, str(script), mode, "--only", "nvidia0",
@@ -1052,6 +1103,31 @@ class TestBindDevNodesArguments(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("mount --bind", calls)
         self.assertNotIn("umount", calls)
+
+    def test_native_alias_removes_node_when_binding_changes_after_publication(self):
+        proc, calls = self.run_pinned_bind(
+            native_major195=True, replace_binding_on_node=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(
+            "refusing nvidia0: PCI binding at 0000:01:00.0 changed since the rollback snapshot",
+            proc.stderr,
+        )
+        lines = calls.splitlines()
+        mknod_index = next(i for i, line in enumerate(lines) if line.startswith("mknod "))
+        rm_indices = [i for i, line in enumerate(lines)
+                      if line.startswith("rm -f ") and line.endswith("/dev/nvidia0")]
+        self.assertTrue(rm_indices, calls)
+        self.assertLess(mknod_index, rm_indices[-1], calls)
+
+    def test_native_alias_publication_recheck_keeps_an_unchanged_binding(self):
+        proc, calls = self.run_pinned_bind(native_major195=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("mknod ", calls)
+        lines = calls.splitlines()
+        mknod_index = next(i for i, line in enumerate(lines) if line.startswith("mknod "))
+        self.assertFalse([line for i, line in enumerate(lines)
+                          if i > mknod_index and line.startswith("rm -f ")
+                          and line.endswith("/dev/nvidia0")], calls)
 
     def test_pinned_alias_rechecks_binding_after_rmapi_fallback_lookup(self):
         for check_bind in (False, True):
