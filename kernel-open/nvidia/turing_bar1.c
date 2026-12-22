@@ -52,6 +52,10 @@ static int nv_rs_turing_bar1_rebar_ctrl(struct pci_dev *pdev, int bar1)
     /* A GPU that stopped answering has no findable capability either, which is not "no ReBAR". */
     if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX)
         return -EIO;
+    /* pci_find_ext_capability() returns 0 for a failed read too. */
+    if (pdev->cfg_size > PCI_CFG_SPACE_SIZE &&
+        (pci_read_config_dword(pdev, PCI_CFG_SPACE_SIZE, &ctrl) || ctrl == U32_MAX))
+        return -EIO;
     pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_REBAR);
     if (!pos)
         return 0;
@@ -97,17 +101,22 @@ static int nv_rs_turing_bar1_assigned_size_matches(struct pci_dev *pdev, int bar
     return FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, ctrl) == (u32)want;
 }
 
+static void nv_rs_turing_bar1_decode_off(struct pci_dev *pdev)
+{
+    u16 cmd;
+
+    if (!pci_read_config_word(pdev, PCI_COMMAND, &cmd))
+        pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+}
+
 /* Probe may continue when the stock aperture still matches the assigned
  * resource. Recovery after reset must not: an 8 GiB assignment can sit on a
  * 256 MiB hardware aperture if the strap restore was skipped. */
 static int nv_rs_turing_bar1_skip_unless_size_matches(struct pci_dev *pdev, int bar1)
 {
-    u16 cmd;
-
     if (nv_rs_turing_bar1_assigned_size_matches(pdev, bar1))
         return 0;
-    if (!pci_read_config_word(pdev, PCI_COMMAND, &cmd))
-        pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+    nv_rs_turing_bar1_decode_off(pdev);
     dev_err(&pdev->dev, "turing_bar1_straps: BAR1 hardware aperture is unreadable or does not match the assigned %llu MiB; memory decode left off\n",
             (unsigned long long)(pci_resource_len(pdev, bar1) >> 20));
     return -EIO;
@@ -328,6 +337,8 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
         dev_info(&pdev->dev, "turing_bar1_straps: BAR1 sizes up to %u MiB advertised (VRAM %u MiB)\n",
                  64u << sel, vram_mib);
     ret = nv_rs_turing_bar1_restore_ctrl(pdev, bar1);
+    if (ret)
+        nv_rs_turing_bar1_decode_off(pdev);
 unmap:
     iounmap(bar0);
 out:

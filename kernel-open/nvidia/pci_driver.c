@@ -1205,7 +1205,9 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
-    if (pci_enable_device_mem(pdev)) {
+    /* The probe's enable reference is still held unless the GPU was suspended. A second one would survive the
+     * single disable below and in nv_rs_reset_done(), and opens would still be admitted. */
+    if (!pci_is_enabled(pdev) && pci_enable_device_mem(pdev)) {
         pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
     }
