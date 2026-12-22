@@ -89,7 +89,7 @@ void nv_rs_rtd3_params(u32 *mode, u32 *vram_threshold_mib)
 
 /* Runtime-PM steps probe took (nv_rs_gpu_owner rtd3_flags); remove undoes exactly these. */
 #define NV_RS_RTD3_PUT        (1u << 0) /* probe's usage reference dropped, autosuspend on */
-#define NV_RS_RTD3_ALLOWED    (1u << 1) /* pm_runtime_allow (nv_allow_runtime_suspend) */
+#define NV_RS_RTD3_ALLOWED    (1u << 1) /* nv_allow_runtime_suspend: pm_runtime_allow */
 #define NV_RS_RTD3_AUDIO_LINK (1u << 2) /* runtime-PM device link from the HDA function */
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";

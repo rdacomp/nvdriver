@@ -8954,7 +8954,10 @@ mod tests {
     #[test]
     fn a_booted_gpu_holds_runtime_pm_while_runtime_suspend_forgets_heap_zero() {
         // Matched at an identifier boundary, so `__pm_runtime_idle(` is not counted as `pm_runtime_idle(`.
-        const CALLS: [&str; 27] = [
+        const CALLS: [&str; 30] = [
+            "ACQUIRE(pm_runtime_",
+            "CLASS(pm_runtime_",
+            "devm_pm_runtime_",
             "pm_runtime_dont_use_autosuspend(",
             "__pm_runtime_use_autosuspend(",
             "pm_generic_runtime_suspend(",
@@ -9081,6 +9084,27 @@ mod tests {
                 1,
             ),
         ];
+        // Calls that only take a reference, resume, query or change state while runtime PM is off.
+        const SAFE: [&str; 18] = [
+            "pm_runtime_get",
+            "pm_runtime_get_sync",
+            "pm_runtime_get_noresume",
+            "pm_runtime_get_if_active",
+            "pm_runtime_get_if_in_use",
+            "pm_runtime_resume",
+            "pm_runtime_resume_and_get",
+            "__pm_runtime_resume",
+            "pm_runtime_enable",
+            "pm_runtime_disable",
+            "__pm_runtime_disable",
+            "pm_runtime_forbid",
+            "pm_runtime_barrier",
+            "pm_runtime_set_active",
+            "pm_runtime_set_suspended",
+            "__pm_runtime_set_status",
+            "pm_runtime_status_suspended",
+            "pm_runtime_enabled",
+        ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -9109,6 +9133,51 @@ mod tests {
                 .replace('\\', "/");
             let bytes = std::fs::read(path).unwrap();
             let text = std::string::String::from_utf8_lossy(&bytes);
+            // Deny by default: every runtime-PM API call is either counted above or listed as safe.
+            // shortcut: a guard written `scoped_guard (pm_runtime_x, dev)` (space before the
+            // parenthesis) is not seen; the kernel writes guards without one.
+            let b = text.as_bytes();
+            let ident = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+            let mut i = 0;
+            while i < b.len() {
+                if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i;
+                while j < b.len() && ident(b[j]) {
+                    j += 1;
+                }
+                let name = &text[i..j];
+                let api = [
+                    "pm_runtime_",
+                    "__pm_runtime_",
+                    "pm_request_",
+                    "pm_schedule_",
+                ]
+                .iter()
+                .chain(["pm_generic_runtime_", "devm_pm_runtime_", "PM_RUNTIME_"].iter())
+                .any(|p| name.starts_with(p));
+                let mut k = j;
+                while b.get(k) == Some(&b' ') {
+                    k += 1;
+                }
+                if api && b.get(k) == Some(&b'(') {
+                    let counted = CALLS.iter().any(|c| match c.strip_suffix('(') {
+                        Some(call) => call == name,
+                        None => name.starts_with(c),
+                    });
+                    assert_eq!(
+                        k, j,
+                        "{rel} writes {name} ( with a space, which the counts miss"
+                    );
+                    assert!(
+                        counted || SAFE.contains(&name),
+                        "{rel} calls {name}( which is neither counted nor known not to drop the usage count"
+                    );
+                }
+                i = j;
+            }
             for call in CALLS {
                 let n = text
                     .match_indices(call)
