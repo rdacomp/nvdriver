@@ -19,12 +19,12 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      712
-    ],
-    [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
       616
+    ],
+    [
+      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
+      600
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -35,8 +35,8 @@
       408
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      392
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      376
     ],
     [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
@@ -44,19 +44,19 @@
     ],
     [
       "<nv_rs_codegen_audit::vram::VramOwner>::discover",
-      360
-    ],
-    [
-      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
       344
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       344
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
       344
+    ],
+    [
+      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
+      328
     ],
     [
       "nv_rs_codegen_audit::ga10x_kchan::build_inner",
@@ -87,11 +87,11 @@
       280
     ],
     [
-      "<nv_rs_codegen_audit::fault_owner::FaultOwner<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::prepare_default",
-      264
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
+      280
     ]
   ],
-  "object_sha256": "914286c0daa92d534ac3e4133011d8319ffc083c4c1526f2ca8737c2ca6a5332",
+  "object_sha256": "888081b84bc330a210966fd6dc0f86f7d0ee0fea4849c7b2a0925b0f5975ce6d",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -362,6 +362,7 @@
     "                 U nv_rs_rm_api_lock",
     "                 U nv_rs_rm_api_trylock",
     "                 U nv_rs_rm_api_unlock",
+    "                 U nv_rs_rmapi_bar1_static_clear",
     "                 U nv_rs_rmapi_bar1_static_ready",
     "                 U nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst",
     "                 U nv_rs_rmapi_current_tgid",
