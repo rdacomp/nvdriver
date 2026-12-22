@@ -274,12 +274,19 @@ teardown instead of letting the alias replay overwrite the source restriction.
 The snapshot also records each alias publication obligation (source, PCI
 device, identity and minor), validates it on retry, and requires rollback to
 republish and verify every saved alias before treating recovery as complete.
-If a failed rollback left the original GPU unbound, a retry rebinds it only
-while that PCI device still matches the recorded identity and the saved minor
-is still the next free one; a replacement device at the address is refused. A
-node whose recorded policy cannot be verified leaves rollback incomplete with
-`nvidia-persistenced` stopped instead of accepting the driver's default
-creation mode.
+A retry validates the entire retained layout before changing any live binding.
+If a failed rollback left one or more original GPUs unbound, a retry then
+rebinds them in saved-minor order only while each PCI device still matches its
+recorded identity and its saved minor is the next free one; a replacement
+device at the address is refused. The recovered binding identity verified by
+the bind becomes the snapshot baseline, so a successor binding is rejected
+instead of being prepared or detached. A recovered bind recreates its device
+nodes with the driver's creation policy, so every node that differs from its
+retained policy is locked to mode 0000 before the retry continues, and any
+exit after that bind rechecks and restricts those nodes independently of
+rollback. A node whose recorded policy cannot be verified leaves rollback
+incomplete with `nvidia-persistenced` stopped instead of accepting the
+driver's default creation mode.
 
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo
