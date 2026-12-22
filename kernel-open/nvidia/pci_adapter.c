@@ -666,7 +666,9 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
     nv_rs_pci_restore_relaxed_ordering(p);
-    pci_disable_device(p->pdev);
+    /* A failed PM resume, AER slot reset or BAR1 restore has already dropped this lease's enable reference. */
+    if (pci_is_enabled(p->pdev))
+        pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
         struct nv_rs_pci **link;

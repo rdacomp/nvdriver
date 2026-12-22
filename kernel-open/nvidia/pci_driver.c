@@ -1303,21 +1303,17 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
 }
 
 /* pci_error_handlers.reset_done: a bound reset whose BAR1 restore fails leaves
- * memory decode off. The hook cannot return that error, so disable the device
- * and schedule the same runtime error recovery as a failed PM power-on. */
+ * memory decode off, and the hook cannot return that error. A disabled device
+ * fails nv_rs_pci_power_get(), so new opens are refused. Nothing here retries:
+ * the reset also dropped the GPU state, which only a new probe builds again. */
 static void nv_rs_reset_done(struct pci_dev *pdev)
 {
-    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-
     if (!nv_rs_turing_bar1_straps(pdev))
         return;
     pci_clear_master(pdev);
-    pci_disable_device(pdev);
-    if (owner)
-        nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
-    else
-        dev_err(&pdev->dev, "turing_bar1_straps: BAR1 restore failed after reset with no GPU owner\n");
+    if (pci_is_enabled(pdev))
+        pci_disable_device(pdev);
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 restore failed after a reset; GPU disabled, unbind it from nvidia_rs and bind it again\n");
 }
 
 static const struct pci_error_handlers nv_rs_err_handlers = {

@@ -42,18 +42,25 @@ MODULE_PARM_DESC(turing_bar1_straps,
 /* VRAM in MiB when boot0 is a Turing chip, else 0 (rmapi_node.rs). */
 extern u32 nv_rs_turing_vram_mib(u32 boot0, u32 local_memory_range);
 
+/* Config offset of BAR1's ReBAR control, 0 when the GPU has none, -EIO when config space cannot be read. */
 static int nv_rs_turing_bar1_rebar_ctrl(struct pci_dev *pdev, int bar1)
 {
-    int pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_REBAR);
     u32 ctrl;
-    int i, nbars;
+    u16 cmd;
+    int pos, i, nbars;
 
-    if (!pos || pci_read_config_dword(pdev, pos + PCI_REBAR_CTRL, &ctrl))
+    /* A GPU that stopped answering has no findable capability either, which is not "no ReBAR". */
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX)
+        return -EIO;
+    pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_REBAR);
+    if (!pos)
         return 0;
+    if (pci_read_config_dword(pdev, pos + PCI_REBAR_CTRL, &ctrl) || ctrl == U32_MAX)
+        return -EIO;
     nbars = FIELD_GET(PCI_REBAR_CTRL_NBAR_MASK, ctrl);
     for (i = 0; i < nbars; i++, pos += 8) {
-        if (pci_read_config_dword(pdev, pos + PCI_REBAR_CTRL, &ctrl))
-            return 0;
+        if (pci_read_config_dword(pdev, pos + PCI_REBAR_CTRL, &ctrl) || ctrl == U32_MAX)
+            return -EIO;
         if (FIELD_GET(PCI_REBAR_CTRL_BAR_IDX, ctrl) == (u32)bar1)
             return pos + PCI_REBAR_CTRL;
     }
@@ -74,7 +81,8 @@ static void nv_rs_turing_bar1_assigned_addr(struct pci_dev *pdev, int bar1, u32 
 }
 
 /* True when BAR1's ReBAR control already advertises the assigned resource size,
- * or when there is no ReBAR control or no assigned BAR1 to compare. */
+ * or when there is no ReBAR control or no assigned BAR1 to compare. False when
+ * the control cannot be read: the aperture is then unknown. */
 static int nv_rs_turing_bar1_assigned_size_matches(struct pci_dev *pdev, int bar1)
 {
     int ctrl_pos = nv_rs_turing_bar1_rebar_ctrl(pdev, bar1);
@@ -84,7 +92,7 @@ static int nv_rs_turing_bar1_assigned_size_matches(struct pci_dev *pdev, int bar
 
     if (!ctrl_pos || want < 0)
         return 1;
-    if (pci_read_config_dword(pdev, ctrl_pos, &ctrl))
+    if (ctrl_pos < 0 || pci_read_config_dword(pdev, ctrl_pos, &ctrl))
         return 0;
     return FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, ctrl) == (u32)want;
 }
@@ -100,7 +108,7 @@ static int nv_rs_turing_bar1_skip_unless_size_matches(struct pci_dev *pdev, int 
         return 0;
     if (!pci_read_config_word(pdev, PCI_COMMAND, &cmd))
         pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
-    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 hardware aperture does not match the assigned %llu MiB; memory decode left off\n",
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 hardware aperture is unreadable or does not match the assigned %llu MiB; memory decode left off\n",
             (unsigned long long)(pci_resource_len(pdev, bar1) >> 20));
     return -EIO;
 }
@@ -126,7 +134,7 @@ static int nv_rs_turing_bar1_addr_matches(struct pci_dev *pdev, int bar1)
 static int nv_rs_turing_bar1_write_assigned_addr(struct pci_dev *pdev, int bar1)
 {
     int bar_reg = PCI_BASE_ADDRESS_0 + 4 * bar1;
-    u32 want_lo, want_hi, rd_lo, rd_hi = 0;
+    u32 want_lo, want_hi, rd_lo = 0, rd_hi = 0;
     bool is64;
     int err;
 
@@ -187,7 +195,7 @@ static int nv_rs_turing_bar1_restore_ctrl(struct pci_dev *pdev, int bar1)
 
     if (!ctrl_pos || want < 0)
         return 0;
-    if (pci_read_config_dword(pdev, ctrl_pos, &ctrl)) {
+    if (ctrl_pos < 0 || pci_read_config_dword(pdev, ctrl_pos, &ctrl)) {
         dev_err(&pdev->dev, "turing_bar1_straps: cannot read the ReBAR control\n");
         return -EIO;
     }
@@ -229,11 +237,8 @@ static int nv_rs_turing_bar1_restore_ctrl(struct pci_dev *pdev, int bar1)
     err = pci_write_config_dword(pdev, ctrl_pos, (ctrl & ~PCI_REBAR_CTRL_BAR_SIZE) |
                                                  FIELD_PREP(PCI_REBAR_CTRL_BAR_SIZE, want));
     if (err) {
-        /* Nothing was resized: BAR1 still holds its previous address, but the assigned size was not
-         * restored, so the caller must not treat resume or AER as successful. */
-        if (pci_write_config_word(pdev, PCI_COMMAND, cmd))
-            dev_warn(&pdev->dev, "turing_bar1_straps: cannot turn memory decode back on\n");
-        dev_err(&pdev->dev, "turing_bar1_straps: cannot write the ReBAR control (%d)\n", err);
+        /* BAR1 still decodes less than its assigned size, so decode stays off here too. */
+        dev_err(&pdev->dev, "turing_bar1_straps: cannot write the ReBAR control (%d); memory decode left off\n", err);
         return -EIO;
     }
     /* From here the size write has made BAR1's contents undefined: decode goes back on only once its address
@@ -267,7 +272,7 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
     if (!turing_bar1_straps)
         return 0;
     if (pci_resource_len(pdev, 0) < NV_TURING_BAR1_STRAPS1 + 4 ||
-        !nv_rs_turing_bar1_rebar_ctrl(pdev, bar1))
+        nv_rs_turing_bar1_rebar_ctrl(pdev, bar1) <= 0)
         return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
     if (pci_read_config_word(pdev, PCI_COMMAND, &cmd)) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot read the command register\n");
