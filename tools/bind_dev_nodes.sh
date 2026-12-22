@@ -591,8 +591,14 @@ case "$MODE" in
                 fi
                 if [ ! -c "$cap_node" ]; then
                     mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
+                    # Recovery only restores the saved aliases: a node created
+                    # here already has the stock mode from mknod.
+                    if [ "$RECOVER" -eq 0 ]; then
+                        chmod "$cap_mode" "$cap_node"
+                    fi
+                elif [ "$RECOVER" -eq 0 ]; then
+                    chmod "$cap_mode" "$cap_node"
                 fi
-                chmod "$cap_mode" "$cap_node"
             done
         fi
         ;;

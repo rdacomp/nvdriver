@@ -1774,10 +1774,15 @@ pub fn pwr_policy_tgp_limits_at(rom: &[u8], t: usize) -> Option<(u32, u32, u32)>
         return None;
     }
     let tgp_idx = usize::from(b(t + 0x0a)?);
-    if tgp_idx >= n {
+    let idx = if tgp_idx < n {
+        tgp_idx
+    } else if n == 1 {
+        // Older single-entry tables leave the TGP policy index zero/unused.
+        0
+    } else {
         return None;
-    }
-    let v = t + hs + tgp_idx * es;
+    };
+    let v = t + hs + idx * es;
     validate_tgp_limits((
         crate::le::get::u32(rom, v + 2)?,
         crate::le::get::u32(rom, v + 6)?,

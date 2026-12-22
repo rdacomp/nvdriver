@@ -94,6 +94,7 @@ int main(void){
  v = 0x12345678;
  CHECK(nv_rs_pci_read32_irq(lease, 4, &v) == -ENODEV && v == UINT32_MAX);
  CHECK(nv_rs_pci_write32_irq(lease, 4, 0) == -ENODEV);
+ CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0) == -ENODEV);
  u64 dma = 0x1000;
  CHECK(nv_rs_pci_bar0_fill32(lease, 0, 0, 1) == -ENODEV);
  CHECK(nv_rs_pci_bar0_write_sysmem_ptes(lease, 0, &dma, 0, 1) == -ENODEV);

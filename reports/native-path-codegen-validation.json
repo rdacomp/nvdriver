@@ -35,10 +35,6 @@
       408
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
-      408
-    ],
-    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
       376
     ],
@@ -71,6 +67,10 @@
       312
     ],
     [
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      312
+    ],
+    [
       "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "44295bbc7ecfd3586b0edcf378e87d8695330d4cd17642569cd0b75b436f7c8b",
+  "object_sha256": "403f709233a516010a6d96b8bce73388d1d686320e24504f406b2f7076a08272",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

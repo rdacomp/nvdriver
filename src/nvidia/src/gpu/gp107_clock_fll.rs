@@ -4,6 +4,7 @@ use super::{
     gp107_clock_domains::ClockDomains, gp107_voltage, pmu_pmgr::write_boardobjgrp_e32_header,
     rom_bit,
 };
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 const HEADER_BYTES: usize = 0x30;
@@ -89,7 +90,7 @@ pub fn frequency_scale(
     domain: u32,
     controller: Option<u8>,
 ) -> Result<FllScale, NvStatus> {
-    if group.len() != GROUP_BYTES || group[..3] != [1, 1, 4] {
+    if group.len() != GROUP_BYTES || !le::idx::eq(&group[..3], &[1, 1, 4]) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mut scale = None;
@@ -139,7 +140,7 @@ pub fn serialize_group(
     }
     let clock = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Clock)?;
     let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x10, 6, 15)?;
-    if header.len() != 6 || stride != 15 || header[4..6] != [0, 0] {
+    if header.len() != 6 || stride != 15 || !le::idx::eq(&header[4..6], &[0, 0]) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let zero = core::hint::black_box(0);
@@ -161,7 +162,7 @@ pub fn serialize_group(
             || record[6] == u8::MAX
             || record[7] & 0x1f == 0
             || record[8] != 0
-            || record[11..13] == [0, 0]
+            || le::idx::eq(&record[11..13], &[0, 0])
         {
             return Err(NvStatus::NOT_SUPPORTED);
         }

@@ -325,13 +325,19 @@ impl Entry {
             return true;
         }
         let mut io = Io::new(self.pci());
-        ns::rearm_stall(
+        let rearmed = ns::rearm_stall(
             &mut io,
             self.owned_nonstall(),
             self.owned_stall(),
             || self.rearm_state(),
             || self.set_stall_parked(false),
-        )
+        );
+        if !rearmed && io.failed() {
+            // The refused enable never armed the stall bit: keep the entry parked
+            // so the next interrupt or periodic recheck retries it.
+            self.set_stall_parked(true);
+        }
+        rearmed
     }
 
     fn recheck_parked_stall(&self) {

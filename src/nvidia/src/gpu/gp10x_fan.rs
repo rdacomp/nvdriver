@@ -268,7 +268,10 @@ fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
         .get(dcb_off..dcb_off.saturating_add(12))
         .filter(|_| dcb_off != 0)
         .ok_or(FanRefusal::DcbGpio)?;
-    if dcb_hdr[0] != 0x41 || dcb_hdr[1] < 12 || dcb_hdr[6..10] != [0xcb, 0xbd, 0xdc, 0x4e] {
+    if dcb_hdr[0] != 0x41
+        || dcb_hdr[1] < 12
+        || !le::idx::eq(&dcb_hdr[6..10], &[0xcb, 0xbd, 0xdc, 0x4e])
+    {
         return Err(FanRefusal::DcbGpio);
     }
     let gpio_off = usize::from(le::idx::u16(dcb_hdr, 10));

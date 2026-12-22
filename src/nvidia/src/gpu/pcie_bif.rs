@@ -28,6 +28,10 @@ const PEX_WIDTH_SHIFT: u32 = 20;
 const PEX_WIDTH_MASK: u32 = 0x7 << PEX_WIDTH_SHIFT;
 /// Low five bits of the command are the trigger/status field; zero means idle.
 const PEX_COMMAND_MASK: u32 = 31;
+/// Total poll budget shared by all eleven PEX training retries (one stock BIF
+/// timeout interval of 200 polls at 500 µs each).
+const PEX_TRAIN_POLL_BUDGET: u32 = 200;
+const PEX_POLL_DELAY_US: u32 = 500;
 
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
 pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
@@ -229,7 +233,10 @@ impl PcieBifState {
     /// Returns the speed observed after the attempt: a link that never reaches `target`
     /// is reported as the lower speed, not as an error. The XVE link-speed control word
     /// (`NV_XVE_LINK_SPEED_CONTROL` bit 2) is held for the attempt and restored on both
-    /// success and every error path.
+    /// success and every error path. A restore write that fails keeps the original word
+    /// (the hold bit stays visible in the register) so the next call retries clearing it
+    /// before touching the link again; the restore failure is returned even when the
+    /// link operation also failed.
     ///
     /// Deliberately omitted from the full `_nv017105` sequence: the
     /// `NV_XVE_PRIV_XV_0` bits 7/8 force-and-restore (the controls are already set on
@@ -244,15 +251,22 @@ impl PcieBifState {
         if !matches!(target, PcieSpeed::Gen1 | PcieSpeed::Gen2 | PcieSpeed::Gen3) {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
-        let saved = io.read32(NV_XVE_LINK_SPEED_CONTROL)?;
-        io.write32(NV_XVE_LINK_SPEED_CONTROL, saved | 4)?;
+        let current = io.read32(NV_XVE_LINK_SPEED_CONTROL)?;
+        // Bit 2 is the link-change hold bit (stock load clears it before touching
+        // the link). A prior call whose restore write failed leaves it set: clear
+        // it now to complete that pending restoration before a new operation.
+        let saved = current & !4;
+        if current & 4 != 0 {
+            io.write32(NV_XVE_LINK_SPEED_CONTROL, saved)?;
+        }
         let result = (|| -> Result<PcieSpeed, NvStatus> {
+            io.write32(NV_XVE_LINK_SPEED_CONTROL, saved | 4)?;
             let mut initial = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
             for _ in 0..200 {
                 if initial & PEX_COMMAND_MASK == 0 {
                     break;
                 }
-                delay_us(500);
+                delay_us(PEX_POLL_DELAY_US);
                 initial = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
             }
             let lanes = (io.read32(NV_XVE_LINK_CONTROL_STATUS)? >> 20) & 0x3f;
@@ -272,22 +286,29 @@ impl PcieBifState {
                 if io.read32(NV_XVE_PEX_LINK_CONTROL)? == command {
                     break;
                 }
-                delay_us(500);
+                delay_us(PEX_POLL_DELAY_US);
             }
             // Stock clears bits[3:0] only before setting the trigger bit (gv100_link.rs).
             let trigger = (command & !15) | 1;
             let mut observed = self.read_link_status(io)?.speed;
+            let mut budget = PEX_TRAIN_POLL_BUDGET;
             for _ in 0..11 {
                 io.write32(NV_XVE_PEX_LINK_CONTROL, trigger)?;
-                for _ in 0..200 {
+                let mut expired = false;
+                loop {
+                    if budget == 0 {
+                        expired = true;
+                        break;
+                    }
+                    budget -= 1;
                     let value = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
                     if value != u32::MAX && value & PEX_COMMAND_MASK == 0 {
                         break;
                     }
-                    delay_us(500);
+                    delay_us(PEX_POLL_DELAY_US);
                 }
                 observed = self.read_link_status(io)?.speed;
-                if observed == target {
+                if observed == target || expired {
                     break;
                 }
             }
@@ -302,11 +323,11 @@ impl PcieBifState {
             }
             Ok(observed)
         })();
-        let restore = io.write32(NV_XVE_LINK_SPEED_CONTROL, saved);
-        match result {
-            Ok(observed) => restore.map(|()| observed),
-            Err(err) => Err(err),
-        }
+        // Attempt the control-word restore on every path. Its failure is the
+        // status returned even when the link operation also failed: the hold bit
+        // was not cleared and remains pending in the register.
+        io.write32(NV_XVE_LINK_SPEED_CONTROL, saved)?;
+        result
     }
 
     /// Programs target PCIe generation in `NV_XVE_LINK_CONTROL_STATUS_2` and triggers link retrain.
@@ -941,6 +962,8 @@ mod tests {
         trigger_value: u32,
         /// PEX reads that report the command register still busy before it goes idle.
         busy_reads: u32,
+        /// PEX reads after a trigger that report the command register still busy.
+        trigger_busy_reads: u32,
         /// Whether a trigger trains the link to the commanded generation.
         train_speed: bool,
     }
@@ -954,6 +977,7 @@ mod tests {
                 trigger_writes: 0,
                 trigger_value: 0,
                 busy_reads: 0,
+                trigger_busy_reads: 0,
                 train_speed: true,
             }
         }
@@ -968,6 +992,9 @@ mod tests {
                     if self.busy_reads > 0 {
                         self.busy_reads -= 1;
                         Ok(self.pex | 1)
+                    } else if self.trigger_busy_reads > 0 && self.trigger_writes > 0 {
+                        self.trigger_busy_reads -= 1;
+                        Ok(self.pex | 0x10)
                     } else {
                         Ok(self.pex)
                     }
@@ -1099,6 +1126,74 @@ mod tests {
         assert_eq!(regs.trigger_writes, 11);
         assert_eq!(regs.pex & PEX_SPEED_MASK, 2 << PEX_SPEED_SHIFT);
         assert_eq!(regs.link_control, 0x0064_0003);
+    }
+
+    struct FailingSpeedControl {
+        inner: MockPexRegs,
+        fail_write: u32,
+        speed_writes: u32,
+        fail_pex_read: bool,
+    }
+
+    impl RegisterIo for FailingSpeedControl {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == NV_XVE_PEX_LINK_CONTROL && self.fail_pex_read {
+                return Err(NvStatus(0x65));
+            }
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL {
+                self.speed_writes += 1;
+                if self.speed_writes == self.fail_write {
+                    return Err(NvStatus(0x20));
+                }
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn pex_training_shares_one_deadline_across_the_training_retries() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
+        regs.trigger_busy_reads = 10_000;
+        regs.train_speed = false;
+        let mut delays = 0u32;
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| delays += 1),
+            Ok(PcieSpeed::Gen1)
+        );
+        assert_eq!(delays, PEX_TRAIN_POLL_BUDGET, "one shared poll deadline");
+        assert_eq!(regs.trigger_writes, 1, "expiry stops the remaining retries");
+        assert_eq!(regs.link_control, 0x0064_0003);
+    }
+
+    #[test]
+    fn pex_training_retries_a_pending_control_restore_and_keeps_restore_errors() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // First call: the link operation fails and the restore write fails too.
+        // The restore error is returned and the hold bit stays pending.
+        let mut regs = FailingSpeedControl {
+            inner: MockPexRegs::new((16 << 20) | (3 << 16), 0x0064_0003),
+            fail_write: 2,
+            speed_writes: 0,
+            fail_pex_read: true,
+        };
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
+            Err(NvStatus(0x20))
+        );
+        assert_eq!(regs.inner.link_control & 4, 4, "hold bit pending");
+
+        // The next call clears the pending hold, runs normally, and restores the
+        // original word (bit 2 clear).
+        regs.fail_pex_read = false;
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
+            Ok(PcieSpeed::Gen1)
+        );
+        assert_eq!(regs.inner.link_control, 0x0064_0003);
     }
 
     #[test]

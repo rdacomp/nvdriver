@@ -397,6 +397,10 @@ pub fn rearm_stall(
     }
     mark_unparked();
     io.wr(PMC_INTR_EN_SET_STALL, owned_stall);
+    if io.failed() {
+        // The enable was refused; the caller restores parked state and retries.
+        return false;
+    }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let after = read_state();
     if rearm_needs_clear(after) {
@@ -498,6 +502,9 @@ pub fn recheck_parked_stall(
         },
     );
     if !rearmed {
+        if unparked {
+            set_parked(true);
+        }
         return ParkedRecheck::StillPending;
     }
     if !unparked {
