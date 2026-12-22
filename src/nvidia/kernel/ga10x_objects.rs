@@ -777,7 +777,7 @@ fn reconcile_retained_vas_inner(
         let (parent, old_gsp) = (g.objs.vas[i].parent, g.objs.vas[i].gsp_handle);
         match g.rm_free(client, parent, old_gsp) {
             Ok(0 | ST_OBJECT_NOT_FOUND) => {
-                vas_release(g, i);
+                let _ = vas_release(g, i); // preflight-allow: a failed retire is recorded by record_unretired_vas (quarantine)
             }
             _ => return Err(EBUSY),
         }
@@ -1041,6 +1041,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     if global {
         g.objs.unretired_vas_oom = false;
+        crate::ga10x_scrub::on_vas_retired(g, 0, 0);
     }
     if !remaining && !g.objs.unretired_vas_oom {
         // Keep pre-reserved quarantine capacity while VA roots may still be live so a later
@@ -1048,6 +1049,44 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
         g.objs.unretired_vas.clear();
     }
     matched.then_some(true)
+}
+
+/// Retries FB flush + TLB invalidation strictly for one non-zero `(root, space_id)` without
+/// widening to a global sweep on `root == 0` or `unretired_vas_oom`, so scrubber recovery can
+/// never drain unrelated clients' quarantined VA spaces.
+#[inline(never)]
+pub(crate) fn retry_unretired_vas_scoped(g: &mut Ga10xGpu, root: u64, space_id: u64) -> bool {
+    if root == 0 {
+        return false;
+    }
+    if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+        return false;
+    }
+    let n = g.objs.unretired_vas.len();
+    let mut remaining = false;
+    let mut matched = false;
+    for i in 0..n {
+        let (r, sid) = g.objs.unretired_vas.as_slice()[i];
+        if r == 0 {
+            continue;
+        }
+        if r == root && (space_id == 0 || sid == space_id) {
+            matched = true;
+            g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
+            retire_vas(g, r, sid);
+        } else {
+            remaining = true;
+        }
+    }
+    if !matched && g.objs.unretired_vas_oom {
+        // Overflowed past `unretired_vas` capacity while `unretired_vas_oom` was set; the
+        // targeted FB flush + TLB invalidate for `root` just succeeded, so retire only `root`.
+        retire_vas(g, root, space_id);
+    }
+    if !remaining && !g.objs.unretired_vas_oom {
+        g.objs.unretired_vas.clear();
+    }
+    true
 }
 
 #[inline(never)]
@@ -1284,6 +1323,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
         g.objs.retired_vas[slot] = (root, space_id);
         g.objs.next_retired_vas = (slot + 1) % MAX_VAS;
     }
+    crate::ga10x_scrub::on_vas_retired(g, root, space_id);
 }
 
 /// `false`: the root is quarantined, so the GPU may still reach what the space maps.
@@ -1316,22 +1356,43 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
 
 /// Releases all kernel-managed VA space entries (live or retained) tracked under
 /// `(client, handle)`, flushing FB and invalidating each root's TLB entries (or quarantining
+/// its root on invalidation failure). Returns `Ok(())` iff every released entry retired cleanly,
+/// or `Err((root, space_id))` with the first quarantined entry's identity so callers (including
+/// retained partial-init entries invisible to live lookups) can retry scoped retirement.
+#[inline(never)]
+pub(crate) fn release_kernel_vas_returning_quarantined(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+) -> Result<(), (u64, u64)> {
+    if handle == 0 {
+        return Ok(());
+    }
+    let mut quarantined: Option<(u64, u64)> = None;
+    let end = g.objs.vas_end;
+    for i in 0..end {
+        if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
+            let root = g.objs.vas[i].root;
+            let space_id = g.objs.vas[i].space_id;
+            if !vas_release(g, i) && quarantined.is_none() {
+                quarantined = Some((root, space_id));
+            }
+        }
+    }
+    match quarantined {
+        None => Ok(()),
+        Some(id) => Err(id),
+    }
+}
+
+/// Releases all kernel-managed VA space entries (live or retained) tracked under
+/// `(client, handle)`, flushing FB and invalidating each root's TLB entries (or quarantining
 /// its root on invalidation failure). `false`: a root was quarantined, so the caller must not free
 /// memory the space maps.
 #[inline(never)]
 #[must_use]
 pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) -> bool {
-    let mut retired = true;
-    if handle == 0 {
-        return retired;
-    }
-    let end = g.objs.vas_end;
-    for i in 0..end {
-        if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
-            retired &= vas_release(g, i);
-        }
-    }
-    retired
+    release_kernel_vas_returning_quarantined(g, client, handle).is_ok()
 }
 
 /// Takes the kernel-managed VA space entries tracked under `(client, handle)` out of the object tables without returning
@@ -2374,13 +2435,8 @@ fn map_ctx_buf(
     priv_only: bool,
     read_only: bool,
 ) -> Result<(), i32> {
-    let mut off = 0u64;
-    while off < sz && pa != 0 {
-        g.mem
-            .map4k_flags(root, va + off, pa + off, sys, 0, priv_only, read_only)?;
-        off += 0x1000;
-    }
-    Ok(())
+    g.mem
+        .map4k_range_ctx(root, va, pa, sz, sys, priv_only, read_only)
 }
 
 /// A GR object (compute / 3D / 2D / I2M) under a channel: promotes the group's GR context buffers
@@ -3687,6 +3743,54 @@ pub(crate) fn test_space(g: &mut Ga10xGpu, client: u32, handle: u32, root: u64) 
         space_id: 7,
     };
     g.objs.note_vas_used(0);
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_unretired_vas_oom(g: &mut Ga10xGpu, oom: bool) {
+    g.objs.unretired_vas_oom = oom;
+}
+
+#[cfg(test)]
+pub(crate) fn seed_test_vas(
+    g: &mut Ga10xGpu,
+    slot: usize,
+    client: u32,
+    parent: u32,
+    handle: u32,
+    root: u64,
+    space_id: u64,
+) {
+    g.objs.vas[slot] = Vas {
+        client,
+        parent,
+        handle,
+        gsp_handle: handle,
+        retained: false,
+        root,
+        space_id,
+    };
+    g.objs.note_vas_used(slot);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_test_retained_vas(
+    g: &mut Ga10xGpu,
+    slot: usize,
+    client: u32,
+    parent: u32,
+    handle: u32,
+    root: u64,
+) {
+    g.objs.vas[slot] = Vas {
+        client,
+        parent,
+        handle,
+        gsp_handle: handle,
+        retained: true,
+        root,
+        space_id: 0,
+    };
+    g.objs.note_vas_used(slot);
 }
 
 #[cfg(test)]
