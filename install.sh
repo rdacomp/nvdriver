@@ -335,24 +335,32 @@ echo "== unload =="
 node_policy_state_dir=${NVDRIVER_NODE_POLICY_STATE_DIR:-/run/nvdriver/device-node-policy}
 node_policy_state_loaded=0
 node_policy_state_saved=0
+node_policy_state_staged=0
+node_policy_recovery_pending=0
 node_policy_rollback_verified=0
 node_policy_teardown_started=0
 node_policy_commit=0
+node_policy_loaded_acl_names=()
 clear_node_policy_snapshot() {
-  if [ "$node_policy_state_saved" = 1 ] || [ "$node_policy_state_loaded" = 1 ]; then
+  if [ "$node_policy_state_saved" = 1 ] || [ "$node_policy_state_loaded" = 1 ] ||
+     [ "$node_policy_state_staged" = 1 ]; then
     if ! sudo rm -rf -- "$node_policy_state_dir" 2>/dev/null; then
       echo "WARN: could not remove the device-node policy snapshot at $node_policy_state_dir." >&2
     fi
   fi
   node_policy_state_saved=0
   node_policy_state_loaded=0
+  node_policy_state_staged=0
+  node_policy_recovery_pending=0
+  node_policy_loaded_acl_names=()
 }
 rollback_dir=$(mktemp -d) || exit 1
 clear_rollback_images() {
   rm -rf -- "$rollback_dir"
-  if [ "$node_policy_teardown_started" != 1 ] ||
+  if [ "$node_policy_commit" = 1 ] ||
      [ "$node_policy_rollback_verified" = 1 ] ||
-     [ "$node_policy_commit" = 1 ]; then
+     { [ "$node_policy_teardown_started" != 1 ] &&
+       [ "$node_policy_recovery_pending" != 1 ]; }; then
     clear_node_policy_snapshot
   fi
 }
@@ -382,6 +390,8 @@ declare -A saved_node_acl_states=()
 declare -A saved_node_acl_files=()
 declare -A saved_node_guards=()
 declare -A saved_node_drm_bdfs=()
+declare -A saved_node_pci_bdfs=()
+declare -A saved_node_pci_identities=()
 node_policy_paths=()
 preparing=
 core_removal_pending=0
@@ -537,7 +547,7 @@ node_policy_path_has_extended_acl() {
   return "$acl_status"
 }
 snapshot_node_policy() {
-  local path=$1 policy acl_text acl_file acl_status=0
+  local path=$1 policy acl_text acl_file acl_status=0 guard pci_bdf= pci_identity
   if [ ! -e "$path" ] && [ ! -L "$path" ]; then
     return 0
   fi
@@ -573,16 +583,30 @@ snapshot_node_policy() {
         return 1 ;;
     esac
   fi
+  guard=${saved_node_guards[$path]:-}
+  if [ -n "$guard" ]; then
+    pci_bdf=${guard##*/}
+  elif [ -n "${saved_node_drm_bdfs[$path]:-}" ]; then
+    pci_bdf=${saved_node_drm_bdfs[$path]}
+  fi
+  if [ -n "$pci_bdf" ]; then
+    if ! pci_identity=$(pci_device_identity "$pci_bdf"); then
+      echo "ABORT: could not identify the PCI device for $path." >&2
+      return 1
+    fi
+    saved_node_pci_bdfs[$path]=$pci_bdf
+    saved_node_pci_identities[$path]=$pci_identity
+  fi
 }
 # A failed node-policy replay leaves its snapshot under a root-only directory
 # so a retry restores the recorded policy instead of adopting the restricted
 # node state as its new baseline. It is removed only after recovery is
 # verified (or once the old modules are unloaded and no rollback can run).
 load_node_policy_snapshot() {
-  local meta path policy acl_state acl_name guard drm_bdf acl_file
+  local meta path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity acl_file
   meta=$(sudo cat -- "$node_policy_state_dir/snapshot" 2>/dev/null) || return 1
   [ -n "$meta" ] || return 1
-  while IFS='|' read -r path policy acl_state acl_name guard drm_bdf; do
+  while IFS='|' read -r path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity; do
     [ -n "$path" ] || continue
     [[ "$path" == /dev/* ]] || return 1
     [[ "$policy" =~ ^[0-9]+:[0-9]+:[0-7]{1,4}$ ]] || return 1
@@ -593,23 +617,49 @@ load_node_policy_snapshot() {
     if [ -n "$drm_bdf" ]; then
       saved_node_drm_bdfs[$path]=$drm_bdf
     fi
+    # A guarded policy is only replayable while the PCI device it was
+    # captured from is still at the recorded address.
+    if [ -n "$pci_bdf" ]; then
+      [[ "$pci_bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
+      [[ "$pci_identity" =~ ^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$ ]] || return 1
+      if [ -n "$guard" ] && [ "${guard##*/}" != "$pci_bdf" ]; then
+        return 1
+      fi
+      if [ -n "$drm_bdf" ] && [ "$drm_bdf" != "$pci_bdf" ]; then
+        return 1
+      fi
+      saved_node_pci_bdfs[$path]=$pci_bdf
+      saved_node_pci_identities[$path]=$pci_identity
+    elif [ -n "$guard" ] || [ -n "$drm_bdf" ] || [ -n "$pci_identity" ]; then
+      return 1
+    fi
     case "$acl_state" in
       saved)
-        [ -n "$acl_name" ] || return 1
+        [[ "$acl_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
         acl_file="$rollback_dir/$acl_name"
         sudo cat -- "$node_policy_state_dir/$acl_name" > "$acl_file" || return 1
         saved_node_acl_states[$path]=saved
-        saved_node_acl_files[$path]=$acl_file ;;
+        saved_node_acl_files[$path]=$acl_file
+        node_policy_loaded_acl_names+=("$acl_name") ;;
       none|unavailable)
         saved_node_acl_states[$path]=$acl_state ;;
       *) return 1 ;;
     esac
   done <<<"$meta"
   node_policy_state_loaded=1
+  node_policy_recovery_pending=1
 }
 persist_node_policy_snapshot() {
-  local path acl_state acl_file acl_name meta='' meta_file
+  local path acl_state acl_file acl_name meta='' meta_file old_name
+  local generation=a index=0
   [ "${#saved_node_policies[@]}" -gt 0 ] || return 0
+  # Alternate between two complete ACL generations so a retry never truncates
+  # an ACL file the committed snapshot still references.
+  for old_name in "${node_policy_loaded_acl_names[@]}"; do
+    case "$old_name" in
+      node-acl.a.*) generation=b ;;
+    esac
+  done
   if [ "$node_policy_state_loaded" != 1 ]; then
     sudo rm -rf -- "$node_policy_state_dir" || return 1
   fi
@@ -617,19 +667,21 @@ persist_node_policy_snapshot() {
     echo "ABORT: could not create the device-node policy snapshot directory." >&2
     return 1
   fi
+  node_policy_state_staged=1
   for path in "${!saved_node_policies[@]}"; do
     acl_state=${saved_node_acl_states[$path]:-none}
     acl_name=-
     if [ "$acl_state" = saved ]; then
       acl_file=${saved_node_acl_files[$path]}
-      acl_name=${acl_file##*/}
+      index=$((index + 1))
+      acl_name="node-acl.${generation}.${index}"
       if ! sudo install -m 0600 /dev/null "$node_policy_state_dir/$acl_name" >/dev/null ||
          ! sudo tee "$node_policy_state_dir/$acl_name" < "$acl_file" >/dev/null; then
         echo "ABORT: could not save the device-node ACL snapshot for $path." >&2
         return 1
       fi
     fi
-    meta+="${path}|${saved_node_policies[$path]}|${acl_state}|${acl_name}|${saved_node_guards[$path]:-}|${saved_node_drm_bdfs[$path]:-}"$'\n'
+    meta+="${path}|${saved_node_policies[$path]}|${acl_state}|${acl_name}|${saved_node_guards[$path]:-}|${saved_node_drm_bdfs[$path]:-}|${saved_node_pci_bdfs[$path]:-}|${saved_node_pci_identities[$path]:-}"$'\n'
   done
   meta_file="$rollback_dir/node-policy-snapshot"
   if ! printf '%s' "$meta" > "$meta_file" ||
@@ -640,6 +692,16 @@ persist_node_policy_snapshot() {
     return 1
   fi
   node_policy_state_saved=1
+  # The committed metadata now names the new generation; the previous one is
+  # no longer referenced.
+  for old_name in "${node_policy_loaded_acl_names[@]}"; do
+    [ -n "$old_name" ] || continue
+    case "$old_name" in
+      node-acl.${generation}.*) continue ;;
+    esac
+    sudo rm -f -- "$node_policy_state_dir/$old_name" 2>/dev/null || true
+  done
+  node_policy_loaded_acl_names=()
 }
 add_node_policy_path() {
   local path=$1 guard=${2:-}
@@ -673,11 +735,17 @@ collect_drm_node_policy_paths() {
 snapshot_node_policies() {
   local name path dev minor guard bdf
   if ! load_node_policy_snapshot; then
+    if sudo test -e "$node_policy_state_dir/snapshot"; then
+      echo "ABORT: could not load the retained device-node policy snapshot." >&2
+      return 1
+    fi
     saved_node_policies=()
     saved_node_acl_states=()
     saved_node_acl_files=()
     saved_node_guards=()
     saved_node_drm_bdfs=()
+    saved_node_pci_bdfs=()
+    saved_node_pci_identities=()
   fi
   node_policy_paths=()
   for name in "${!native_bdfs[@]}"; do
@@ -745,6 +813,10 @@ verify_node_policy() {
   local path=$1 policy=${saved_node_policies[$1]} current
   local acl_state=${saved_node_acl_states[$1]:-none} acl_text saved_acl
   local drm_bdf=${saved_node_drm_bdfs[$1]:-} acl_status=0
+  if ! node_policy_pci_matches "$path"; then
+    echo "Could not verify the device-node policy for $path: the PCI device changed." >&2
+    return 1
+  fi
   if [ -n "$drm_bdf" ] && ! node_policy_drm_matches "$path" "$drm_bdf"; then
     echo "Could not verify the device-node policy for $path: the DRM device changed." >&2
     return 1
@@ -807,6 +879,11 @@ node_policy_drm_recheck() {
     node_policy_relock "$path" || true
     return 1
   fi
+  if ! node_policy_pci_matches "$path"; then
+    echo "Could not restore the device-node policy for $path: the PCI device changed." >&2
+    node_policy_relock "$path" || true
+    return 1
+  fi
   return 0
 }
 # The node's caller has verified its binding and, for a node that differed
@@ -820,6 +897,10 @@ restore_node_policy() {
   local acl_state=${saved_node_acl_states[$1]:-none} acl_file=${saved_node_acl_files[$1]:-}
   local acl_status=0
   IFS=: read -r uid gid mode <<<"$policy"
+  if ! node_policy_pci_matches "$path"; then
+    echo "Could not restore the device-node policy for $path: the PCI device changed." >&2
+    return 1
+  fi
   node_policy_drm_recheck "$path" || return 1
   case "$acl_state" in
     unavailable)
@@ -874,6 +955,16 @@ node_policy_guard_verified() {
   [ -n "${verified_bindings[$guard]:-}" ] &&
     binding_matches_identity "$guard" "${verified_bindings[$guard]}"
 }
+# A retained policy belongs to the PCI address and device attributes it was
+# captured from; the driver-link inode changes when rollback rebinds the same
+# device, so the PCI identity is what must survive across retries. A different
+# device at the same address keeps its own policy.
+node_policy_pci_matches() {
+  local path=$1 bdf=${saved_node_pci_bdfs[$path]:-} identity=${saved_node_pci_identities[$path]:-}
+  [ -n "$bdf" ] || return 0
+  [ -n "$identity" ] || return 1
+  [ "$(pci_device_identity "$bdf" 2>/dev/null)" = "$identity" ]
+}
 node_policy_is_alias_path() {
   local path=$1 alias
   for alias in "${aliases[@]}"; do
@@ -898,6 +989,11 @@ restore_node_policies() {
         continue
       fi
       echo "Could not restore the device-node policy for $path: the device node is missing." >&2
+      ok=0
+      continue
+    fi
+    if ! node_policy_pci_matches "$path"; then
+      echo "Could not restore the device-node policy for $path: the PCI device changed." >&2
       ok=0
       continue
     fi
