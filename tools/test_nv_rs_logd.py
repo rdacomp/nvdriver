@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsp_log_decode as g  # noqa: E402
@@ -267,26 +268,20 @@ class Drain(unittest.TestCase):
     def test_live_ring_drops_an_in_flight_record(self):
         cap = 0x10000 // 8 - 1
         packed = Ring("LOGRM", cap, True)
-        packed.sites = [0x1000]
-        packed.nargs = {0x1000: 1}
         gpu = self.gpu()
         for i in range(cap):  # fill and wrap so the oldest slots can be overwritten in flight
             packed.record(0x1000, [i + 1])
+        # firmware has written two arguments of its next record, `put` not yet published: the second one lands on
+        # the argument of the oldest whole record, whose metadata and timestamp are still intact
+        oldest = packed.put - cap
+        self.assertEqual((oldest + 1) % 3, 0)
+        for i in (oldest, oldest + 1):
+            packed.slots[i % cap] = 0xABC
         write_stream(self.path, [packed])
-        oldest = packed.written[0]
-        read = gpu.qwords
-
-        def tear_oldest_arg(*args):
-            data = read(*args)
-            # firmware writes the next record's argument into the oldest slot before publishing put
-            packed.slots[(packed.put - packed.cap) % packed.cap] = 0xABC
-            write_stream(self.path, [packed])
-            return data
-        gpu.qwords = tear_oldest_arg
         recs, _ = parsed(gpu.poll())
-        torn = [args for _, _, _, args in recs if args == [0xABC]]
-        self.assertEqual(torn, [])
-        self.assertNotIn(oldest, [(ts, s, a) for _, ts, s, a in recs])
+        # records of three qwords; those reaching into the longest possible record in flight are dropped
+        first = -(-(oldest + g.RECORD_MAX_QWORDS) // 3)
+        self.assertEqual([(ts, s, a) for _, ts, s, a in recs], packed.written[first:])
         gpu.close()
 
     def test_lap_beyond_put_is_not_charged_twice(self):
@@ -315,9 +310,9 @@ class Drain(unittest.TestCase):
                 if "qwords overwritten" in line:
                     n += int(line.split("# ", 1)[1].split()[0])
             return n
-        # the first poll commits only its own `put`; the later lap is charged on the next poll, once
-        self.assertGreater(skipped_qwords(notes1), 0, notes1)
-        self.assertGreater(skipped_qwords(notes2), 0, notes2)
+        # the first poll commits only its own `put` (2..5, lapped); the later lap is charged on the next poll, once
+        self.assertEqual(skipped_qwords(notes1), 3, notes1)
+        self.assertEqual(skipped_qwords(notes2), packed.put - packed.cap - 5, notes2)
         _, notes3 = parsed(gpu.poll())
         self.assertEqual(skipped_qwords(notes3), 0, notes3)
         gpu.close()
@@ -396,6 +391,20 @@ class RotationBudget(unittest.TestCase):
             d.enforce_budget(root, 10)  # never the current file
             self.assertTrue(os.path.exists(cur))
             self.assertFalse(any(os.path.exists(p) for p in paths))
+
+    def test_leftover_segment_is_compressed_beside_its_stale_temporary(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = os.path.join(root, "gsp-1.log")
+            tmp = d.compress_tmp(src, ".zst" if d.ZSTD else ".gz")
+            for p in (src, tmp):
+                with open(p, "w") as f:
+                    f.write("hello\n")
+            # the listing order that names the segment first
+            listing = [(root, [], [os.path.basename(src), os.path.basename(tmp)])]
+            with unittest.mock.patch.object(d.os, "walk", return_value=listing):
+                d.finish_leftovers(root)
+            (done,) = os.listdir(root)
+            self.assertEqual(list(tl.open_text(os.path.join(root, done))), ["hello"])
 
     def test_compress_hides_the_archive_until_it_is_complete(self):
         saved = d.ZSTD

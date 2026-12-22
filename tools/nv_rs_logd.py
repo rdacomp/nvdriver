@@ -168,7 +168,8 @@ def finish_leftovers(root):
     """Compress segments a killed daemon renamed but did not compress, and drop trace-cmd's per-CPU temp files
     of a recording that was never merged, so the budget sees them."""
     for d, _, files in os.walk(root):
-        for f in files:
+        # stale temporaries first: compress() reuses the name for its segment and renames it away
+        for f in sorted(files, key=lambda f: not f.startswith(COMPRESS_TMP)):
             p = os.path.join(d, f)
             if f.startswith("gsp-") and f.endswith(".log") or f.startswith("trace-") and f.endswith(".dat"):
                 log(f"compressing leftover {p}")
