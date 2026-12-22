@@ -2465,11 +2465,20 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 	if (!dev)
 		return;
 	mutex_lock(&nv_rs_kms_lock);
-	sink = dev->dsc_teardown_sink_mask & ~exclude_mask;
-	fec = dev->dsc_teardown_fec_mask & ~exclude_mask;
-	fec_ready = dev->dsc_teardown_fec_ready_mask & ~exclude_mask;
-	power_off = dev->dsc_pending_power_off_mask & ~exclude_mask;
-	kms_dp_retain_masks_locked(dev->gpu_id, sink, fec, fec_ready, power_off);
+	/* Removal already ended this GPU's cleanup; the next device on the gpu_id may be another GPU. */
+	if (dev->gpu_removed) {
+		kms_dp_log_dropped_cleanup(dev->gpu_id, dev->dsc_teardown_sink_mask,
+					   dev->dsc_teardown_fec_mask,
+					   dev->dsc_teardown_fec_ready_mask,
+					   dev->dsc_pending_power_off_mask);
+		exclude_mask = 0U;
+	} else {
+		sink = dev->dsc_teardown_sink_mask & ~exclude_mask;
+		fec = dev->dsc_teardown_fec_mask & ~exclude_mask;
+		fec_ready = dev->dsc_teardown_fec_ready_mask & ~exclude_mask;
+		power_off = dev->dsc_pending_power_off_mask & ~exclude_mask;
+		kms_dp_retain_masks_locked(dev->gpu_id, sink, fec, fec_ready, power_off);
+	}
 	dev->dsc_teardown_sink_mask &= exclude_mask;
 	dev->dsc_teardown_fec_mask &= exclude_mask;
 	dev->dsc_teardown_fec_ready_mask &= exclude_mask;
@@ -3276,11 +3285,6 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
-	/* A GPU-removed session's RM client and BAR1 cookies belong to a dead instance whose
-	 * gpu_id a re-probe may reuse: drop only CPU-side state and leave the rest.
-	 * nv_rs_rmapi_gpu_remove() retires the VRAM. */
-	bool live = dev && !READ_ONCE(dev->gpu_removed);
-
 	if (!entry)
 		return;
 	if (entry->mem.is_vidmem) {
@@ -3296,13 +3300,12 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		mutex_unlock(&entry->mem.bar1_lock);
 		if (kmap_io)
 			iounmap(kmap_io);
-		if (live && entry->mem.bar1_cookie) {
+		if (dev && entry->mem.bar1_cookie) {
 			nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		if (live)
-			(void)kms_release_entry_rm_handles(dev, entry, true);
+		(void)kms_release_entry_rm_handles(dev, entry, true);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 		return;
@@ -3315,9 +3318,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		/* A GSP-mirrored pre-C9 scanout sysmem handle holds a live GPU DMA
 		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
 		 * page references; on refusal, transfer ownership to the GPU session's
-		 * retained-memory list so cleanup runs once client teardown is confirmed.
-		 * A removed GPU can confirm nothing: pages and mapping are leaked.  A disowned
-		 * entry (no device) had its RM handles settled by kms_disown_memory. */
+		 * retained-memory list so cleanup runs once client teardown is confirmed. */
 		if (entry->dma_unconfirmed) {
 			unsigned long flags;
 			bool pending;
@@ -3336,8 +3337,8 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			kfree(entry);
 			return;
 		}
-		if ((dev && !live) || !kms_release_entry_rm_handles(dev, entry, false)) {
-			if (live) {
+		if (!kms_release_entry_rm_handles(dev, entry, false)) {
+			if (dev) {
 				unsigned long flags;
 
 				INIT_LIST_HEAD(&entry->link);
@@ -3354,8 +3355,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		 * so an imported 0x003e allocation cannot return pages to the sysmem reuse pool
 		 * while KMS still holds page references. */
 		kms_release_sysmem_pages(entry);
-		if (live)
-			(void)kms_release_entry_rm_handles(dev, entry, false);
+		(void)kms_release_entry_rm_handles(dev, entry, false);
 	}
 	kms_destroy_mem_entry_sync(entry);
 	kfree(entry);
@@ -8018,8 +8018,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			/* Recheck ownership immediately before the first detach. */
 			if ((!boot_id || boot_id == commit->dpy_id) &&
 			    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
-				/* Reserve detach plus the largest follow-up before blanking. */
-				if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 944U))
+				/* Reserve detach (80) plus the largest follow-up (928) before blanking. */
+				if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 1008U))
 					return -EBUSY;
 				boot.sor = ctrl;
 				boot.window = owner;
@@ -8843,10 +8843,8 @@ static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
 
 	/* Free the RM 0x00da object BEFORE freeing waiters/ss: kms_rm_free()
 	 * purges queued kernel callbacks and waits for any in-flight callback
-	 * on this handle to return, preventing use-after-free.  A removed GPU's dead RM
-	 * client is not called: no waiter is left to fire then, because each one holds a
-	 * fence that holds the context owning this surface. */
-	if (dev && ss->rm_client != 0 && !READ_ONCE(dev->gpu_removed)) {
+	 * on this handle to return, preventing use-after-free. */
+	if (dev && ss->rm_client != 0) {
 		if (ss->rm_semsurf_handle)
 			kms_rm_free(ss->rm_client, NV_KMS_H_SUBDEVICE, ss->rm_semsurf_handle);
 		if (ss->rm_max_mem_handle &&
