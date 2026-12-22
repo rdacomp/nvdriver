@@ -1755,8 +1755,10 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 /// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW).
 ///
 /// Verified against stock 580.178.04 BAR2 super-surface capture on Tesla V100-PCIE-32GB
-/// (`0x1bcf0`: `tgpPolicyIdx = 2`, `100_000 / 250_000 / 250_000` mW). Returns `None` if
-/// the table is absent, `tgpPolicyIdx` is unset/out-of-range, or limits fail sanity bounds.
+/// (`0x1bcf0`: `tgpPolicyIdx = 2`, `100_000 / 250_000 / 250_000` mW). A single-entry
+/// table accepts an unused selector only when that entry is the TGP policy (type
+/// `0x21`, channel 0). Returns `None` if the table is absent, the selector does not
+/// select a TGP policy, or limits fail sanity bounds.
 pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
     pwr_policy_tgp_limits_at(vb.rom, vb.table(0x2c)?)
 }
@@ -1777,7 +1779,11 @@ pub fn pwr_policy_tgp_limits_at(rom: &[u8], t: usize) -> Option<(u32, u32, u32)>
     let idx = if tgp_idx < n {
         tgp_idx
     } else if n == 1 {
-        // Older single-entry tables leave the TGP policy index zero/unused.
+        // Older single-entry tables leave the TGP policy index zero/unused; the
+        // fallback still requires the sole entry to be the Total GPU policy.
+        if b(t + hs)? != 0x21 || b(t + hs + 1)? != 0 {
+            return None;
+        }
         0
     } else {
         return None;

@@ -1261,11 +1261,13 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
 
-    // A single-entry table accepts an unused/out-of-range selector; a multi-entry
-    // table still rejects one.
+    // A single-entry table accepts an unused/out-of-range selector only when entry 0
+    // is the Total GPU policy; a multi-entry table still rejects one.
     rom[t + 3] = 1;
     rom[t + 0x0a] = 0xff;
     let p0 = t + hs;
+    rom[p0] = 0x21;
+    rom[p0 + 1] = 0;
     rom[p0 + 2..p0 + 6].copy_from_slice(&100_000u32.to_le_bytes());
     rom[p0 + 6..p0 + 10].copy_from_slice(&250_000u32.to_le_bytes());
     rom[p0 + 10..p0 + 14].copy_from_slice(&250_000u32.to_le_bytes());
@@ -1274,6 +1276,11 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
         pwr_policy_tgp_limits(&vb),
         Some((100_000, 250_000, 250_000))
     );
+    // A single non-TGP entry (type 0x03) must not be accepted as the TGP envelope.
+    rom[p0] = 0x03;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_tgp_limits(&vb), None);
+    rom[p0] = 0x21;
     rom[t + 3] = 4;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);

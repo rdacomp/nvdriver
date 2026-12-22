@@ -568,7 +568,10 @@ case "$MODE" in
             fi
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
-        if [ -n "$caps_major" ] && { selected nvidiactl || selected nvidia-uvm; }; then
+        # Alias-only recovery replays the saved device aliases and must not
+        # create or replace capability nodes: a missing node the administrator
+        # left absent stays absent, and an existing one keeps its mode.
+        if [ "$RECOVER" -eq 0 ] && [ -n "$caps_major" ] && { selected nvidiactl || selected nvidia-uvm; }; then
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
@@ -591,14 +594,8 @@ case "$MODE" in
                 fi
                 if [ ! -c "$cap_node" ]; then
                     mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
-                    # Recovery only restores the saved aliases: a node created
-                    # here already has the stock mode from mknod.
-                    if [ "$RECOVER" -eq 0 ]; then
-                        chmod "$cap_mode" "$cap_node"
-                    fi
-                elif [ "$RECOVER" -eq 0 ]; then
-                    chmod "$cap_mode" "$cap_node"
                 fi
+                chmod "$cap_mode" "$cap_node"
             done
         fi
         ;;
