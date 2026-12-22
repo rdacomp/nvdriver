@@ -629,3 +629,236 @@ fn a_field_of_another_shape_is_reported() {
     assert_eq!(missing_field(&SCALAR), None);
     assert_eq!(missing_field(&ARRAY), Some(("POST_EVENT", "hEvent")));
 }
+
+/// Every message `gsp_rpc` encodes by hand, as each release's own structure lays it out: a release that moves, resizes
+/// or adds a member of one fails here, and the encoder is ported before the message is sent to its GSP-RM.
+#[test]
+fn sent_messages_have_every_releases_layout() {
+    struct ResetProfile;
+    impl Drop for ResetProfile {
+        fn drop(&mut self) {
+            crate::profile::set_thread_override(None);
+        }
+    }
+    let _reset = ResetProfile;
+    for profile in core::iter::once(None).chain(crate::profile::PROFILES.into_iter().map(Some)) {
+        crate::profile::set_thread_override(Some(profile));
+        let abi = active();
+        // `fields`: the value the encoder is given for each member; an array is compared by its first element
+        let check = |name: &str, payload: &[u8], fields: &[(&str, u64)]| {
+            let s = abi.request(name).unwrap();
+            assert_eq!(payload.len(), s.bytes as usize, "{} {name}", abi.release);
+            for f in s.fields.iter().filter(|f| f.count != 0) {
+                let want = fields.iter().find(|v| v.0 == f.name);
+                let want =
+                    want.unwrap_or_else(|| panic!("{} {name}: new member {}", abi.release, f.name));
+                assert_eq!(
+                    read(payload, f),
+                    want.1,
+                    "{} {name}.{}",
+                    abi.release,
+                    f.name
+                );
+            }
+        };
+        let mut b = [0xffu8; 256];
+
+        let n = gsp_rpc::AllocRootPayload::new(1, 2, b"n")
+            .encode(&mut b)
+            .unwrap();
+        check(
+            "rpc_alloc_root",
+            &b[..n],
+            &[
+                ("hClient", 1),
+                ("processID", 2),
+                ("processName", u64::from(b'n')),
+            ],
+        );
+
+        let n = gsp_rpc::AllocMemoryHeader {
+            client: 1,
+            device: 2,
+            memory: 3,
+            class: 4,
+            flags: 5,
+            pte_adjust: 6,
+            format: 7,
+            length: 8,
+            page_count: 1,
+        }
+        .encode(&[0x9000], &mut b)
+        .unwrap();
+        // pte_desc: idr 0, length (bits 16..32) 1 entry; the entries follow the structure
+        check(
+            "rpc_alloc_memory",
+            &b[..n - 8],
+            &[
+                ("hClient", 1),
+                ("hDevice", 2),
+                ("hMemory", 3),
+                ("hClass", 4),
+                ("flags", 5),
+                ("pteAdjust", 6),
+                ("format", 7),
+                ("length", 8),
+                ("pageCount", 1),
+                ("pageArrayGranularity", 0x1000),
+                ("numaNode", u64::from(u32::MAX)),
+                ("pteDesc", 1 << 16),
+            ],
+        );
+        assert_eq!(crate::le::idx::u64(&b, n - 8), 9);
+
+        let n = gsp_rpc::MapMemoryDmaPayload {
+            client: 1,
+            device: 2,
+            dma: 3,
+            memory: 4,
+            offset: 5,
+            length: 6,
+            flags: 7,
+            dma_offset: 8,
+        }
+        .encode(&mut b)
+        .unwrap();
+        check(
+            "NVOS46_PARAMETERS",
+            &b[..n],
+            &[
+                ("hClient", 1),
+                ("hDevice", 2),
+                ("hDma", 3),
+                ("hMemory", 4),
+                ("offset", 5),
+                ("length", 6),
+                ("flags", 7),
+                ("kindOverride", 0),
+                ("dmaOffset", 8),
+                ("status", 0),
+            ],
+        );
+
+        let n = gsp_rpc::FreePayload {
+            client: 1,
+            parent: 2,
+            object: 3,
+            status: 4,
+        }
+        .encode(&mut b)
+        .unwrap();
+        check(
+            "NVOS00_PARAMETERS",
+            &b[..n],
+            &[
+                ("hRoot", 1),
+                ("hObjectParent", 2),
+                ("hObjectOld", 3),
+                ("status", 4),
+            ],
+        );
+
+        let n = gsp_rpc::DupObjectPayload {
+            client: 1,
+            parent: 2,
+            object: 3,
+            client_src: 4,
+            object_src: 5,
+            flags: 6,
+            status: 7,
+        }
+        .encode(&mut b)
+        .unwrap();
+        check(
+            "NVOS55_PARAMETERS",
+            &b[..n],
+            &[
+                ("hClient", 1),
+                ("hParent", 2),
+                ("hObject", 3),
+                ("hClientSrc", 4),
+                ("hObjectSrc", 5),
+                ("flags", 6),
+                ("status", 7),
+            ],
+        );
+
+        // the messages that wrap those parameters hold nothing else
+        for (message, params) in [
+            ("rpc_map_memory_dma", "NVOS46_PARAMETERS"),
+            ("rpc_free", "NVOS00_PARAMETERS"),
+            ("rpc_dup_object", "NVOS55_PARAMETERS"),
+        ] {
+            let (m, p) = (abi.request(message).unwrap(), abi.request(params).unwrap());
+            assert_eq!(
+                (m.fields.len(), m.bytes),
+                (1, p.bytes),
+                "{} {message}",
+                abi.release
+            );
+        }
+
+        let n = gsp_rpc::UnloadingGuestDriverPayload {
+            in_pm_transition: true,
+            gc6_entering: false,
+            new_level: 3,
+        }
+        .encode_v1(&mut b)
+        .unwrap();
+        check(
+            "rpc_unloading_guest_driver",
+            &b[..n],
+            &[("bInPMTransition", 1), ("bGc6Entering", 0), ("newLevel", 3)],
+        );
+
+        let n = gsp_rpc::RmControlHeader {
+            client: 1,
+            object: 2,
+            cmd: 3,
+            status: 4,
+            params_size: 0,
+        }
+        .encode(&[], &mut b)
+        .unwrap();
+        check(
+            "rpc_gsp_rm_control",
+            &b[..n],
+            &[
+                ("hClient", 1),
+                ("hObject", 2),
+                ("cmd", 3),
+                ("status", 4),
+                ("paramsSize", 0),
+                ("rmapiRpcFlags", 0),
+                ("rmctrlFlags", 0),
+                ("rmctrlAccessRight", 0),
+                ("reserved0", 0),
+            ],
+        );
+
+        let n = gsp_rpc::RmAllocHeader {
+            client: 1,
+            parent: 2,
+            object: 3,
+            class: 4,
+            status: 5,
+            params_size: 0,
+        }
+        .encode(&[], &mut b)
+        .unwrap();
+        check(
+            "rpc_gsp_rm_alloc",
+            &b[..n],
+            &[
+                ("hClient", 1),
+                ("hParent", 2),
+                ("hObject", 3),
+                ("hClass", 4),
+                ("status", 5),
+                ("paramsSize", 0),
+                ("flags", 0),
+                ("reserved", 0),
+            ],
+        );
+    }
+}

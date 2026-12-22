@@ -289,6 +289,11 @@
   "sha256": "19861b9a73da15f86969440c40f0422f836fc3fd85ef6c307b38c104ee73b488",
   "body_sha256": "19861b9a73da15f86969440c40f0422f836fc3fd85ef6c307b38c104ee73b488"
  },
+ "memdescGetVolatility": {
+  "file": "src/nvidia/src/kernel/gpu/mem_mgr/mem_desc.c",
+  "sha256": "28d7cd2c17431b71ac36eae5d7855cb4980d8fcbe1427631199d8d89bce0e02e",
+  "body_sha256": "28d7cd2c17431b71ac36eae5d7855cb4980d8fcbe1427631199d8d89bce0e02e"
+ },
  "memmgrReserveZeroFbAddressAsRegion": {
   "file": "src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr.c",
   "sha256": "0c08660cded6be26c8d4e1ce551065c1f3ba6a921a765c94aa5a995fc712667a",
@@ -298,6 +303,16 @@
   "file": "src/nvidia/src/libraries/msgq/msgq.c",
   "sha256": "c16dbc0a7de21d9c10aca4c3324d41b505405f7ff42fc74e4222d4b3b7634eef",
   "body_sha256": "c16dbc0a7de21d9c10aca4c3324d41b505405f7ff42fc74e4222d4b3b7634eef"
+ },
+ "notifyEvents": {
+  "file": "src/nvidia/src/kernel/rmapi/event_notification.c",
+  "sha256": "15ed8d182c6faaa50401db5e620a76760c11a1420a69ee62d1420096202ed103",
+  "body_sha256": "f24b97205b6a96277a072ef35e157567901c10e7c06052cc2e60ecbe45200685"
+ },
+ "notifyFillNotifier": {
+  "file": "src/nvidia/src/kernel/gpu/mem_mgr/method_notification.c",
+  "sha256": "c8f49e78baf0a48cef24fcbdb1da2fb2ba0890e3de4c44f1b29673dc4cc86863",
+  "body_sha256": "c8f49e78baf0a48cef24fcbdb1da2fb2ba0890e3de4c44f1b29673dc4cc86863"
  },
  "nvGpuOpsAccessBitsBufAlloc": {
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
@@ -323,6 +338,16 @@
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
   "sha256": "1e2a711bfd883bed8e626d1625a44e75f8eb56c21dc66e4b3b933fdf358af192",
   "body_sha256": "1e2a711bfd883bed8e626d1625a44e75f8eb56c21dc66e4b3b933fdf358af192"
+ },
+ "nvGpuOpsGetChannelSmcInfo": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "38751ce43abe492f7c8aa981e9471f16d8ad0921448d79c8699a88dc2f3af0cd",
+  "body_sha256": "38751ce43abe492f7c8aa981e9471f16d8ad0921448d79c8699a88dc2f3af0cd"
+ },
+ "nvGpuOpsGetChannelSubctxInfo": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "3f85cd70ae595ee1f9bacb2978b30254a58d9f54ddca9689d48c8cfd97685cbc",
+  "body_sha256": "3f85cd70ae595ee1f9bacb2978b30254a58d9f54ddca9689d48c8cfd97685cbc"
  },
  "nvGpuOpsGetNonReplayableFaults": {
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",

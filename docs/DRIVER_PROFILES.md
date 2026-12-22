@@ -138,7 +138,7 @@ The report lists, per section, what changed:
    NVKV, static info, system info, GMCAPI dispatch, HS binary and generic bootloader handlers): compare, REA, port.
 4. **GMCAPI keys and commands**: keys nvdriver uses that were dropped or changed, new system-info keys (does stock
    send them?), changed GMCAPI commands.
-5. **RM controls nvdriver answers itself** whose table entry changed.
+5. **RM controls nvdriver answers itself**, or sends to GSP-RM with a size it names, whose table entry changed.
 6. **UVM ioctls** added or removed, or whose number, parameter layout or dispatch (needs a VA space, heap
    parameters) changed (the routes are in the profile; the handlers are not).
 7. **Reference functions** nvdriver cites (`kgsp*_IMPL`, `_kgsp*`, ...) whose body changed (`body_sha256` in
@@ -146,7 +146,8 @@ The report lists, per section, what changed:
    as written; a release extracted before that field compares its older digest).
 8. **GSP-RM RPC interface** (`rpc.json`, `tools/gsp_rpc_profile.py`, `crate::gpu::gsp_event`): RPC functions
    nvidia_rs sends with a fixed number that were renumbered or removed, event handlers of `_kgspProcessRpcEvent` that
-   are new or whose body changed, request layouts nvidia_rs encodes, and what `kgspInitRm` sends once GSP-RM answers.
+   are new or whose body changed, request layouts nvidia_rs encodes (`SENT`; the encoders are compared with every
+   release's layout in `gsp_event_tests`), and what `kgspInitRm` sends once GSP-RM answers.
    The 580.178.04 interface built into nvdriver is `analysis/gsp-rpc/580.178.04.json`
    (`src/nvidia/src/gpu/gsp_event_base.rs`, `python3 tools/gsp_rpc_profile.py --base [--check]`).
 

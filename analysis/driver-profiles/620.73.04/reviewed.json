@@ -4,12 +4,16 @@
   "note": "SET_INTERLEAVE_LEVEL dropped RS_ACCESS_NICE (acc=2) and 0x20 from the export table (0x10028 -> 0x10008); access control moved to kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449), allowing unprivileged LOW/MEDIUM while still requiring CAP_SYS_NICE or global HIGH policy for HIGH. Added interleave_table_requires_nice + interleave_level_permitted in gpu_nice.rs, wired into gsp_route.rs, rmapi_node.rs, and gsp_bringup.rs, and verified across 580/615/620/621 tables. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
  "control:0x4b01b3:0x20800102": {
-  "evidence": "61c37946546ec384",
+  "evidence": "0ebc2ed636a5b514",
   "note": "GPU_GET_INFO_V2 grew 580 -> 588 B (NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE 72 -> 73), adding index 0x48 GPU_CXL_DEVICE (ctrl2080gpu.h:128, subdevice_ctrl_gpu_kernel.c:494-500: osGpuIsCxlDevice -> NO = 0 on PCIe GPUs). Profile tables/layout size v1->v2 translation and validation to 588 B / 73 entries; added GPU_INFO_INDEX_GPU_CXL_DEVICE -> Some(0) in cpu_rm_info.rs and 0x48 -> 0 in rmapi/gpu.rs, with unit tests. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
  "control:0x4b01b3:0x2080012f": {
   "evidence": "729c8adeda62c77f",
   "note": "GPU_QUERY_ECC_STATUS grew 1664 -> 1824 B (NV2080_CTRL_GPU_ECC_UNIT_COUNT 41 -> 45, ctrl2080gpu.h). ROUTE_TO_PHYSICAL is set; profile table validates 1824 B and forwards directly to GSP-RM 620+, while abi::native_body_applies(Abi::Gmc, 0x2080_012f, 1824) is false so the 580 1464 B fallback never runs. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20800a5c": {
+  "evidence": "51385a41733f675e",
+  "note": "INTERNAL_INTR_GET_KERNEL_TABLE grew 2112 -> 2128 B (disabledGinMessage appended, ctrl2080internal.h). ga10x_gsp::intr_kernel_table_param_size takes the size from the active export table, so the boot request is sent with 2128 B; a unit test covers 580 and every profile."
  },
  "control:0x4b01b3:0x20801112": {
   "evidence": "d900b8e376435214",
@@ -198,6 +202,10 @@
  "rpc:dispatch:RC_TRIGGERED": {
   "evidence": "c28377eb00f237b2",
   "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c and g_rpc-structures.h: rpc_rc_triggered_v17_02 gains bHangDebugDumpStaged after instblkAddrHi, and the handler collects the ctxsw hang-debug journal (_kgspCtxswDumpJournal) when it is set. nvidia_rs decodes the record by field name in each release's layout (gsp_event::decode); the Xid line uses nv2080EngineType..mmuFaultAddrHi (gsp_xid::RcTriggered), which keep their offsets in 580.178.04 to 621.73.03 (rpc.json). The journal is diagnostics only; nvidia_rs keeps no RC journal (rcdbAddRcDiagRecFromGsp is not done for 615.71.09 either). No code change. Layout in rpc.json: bHangDebugDumpStaged at +0x3c, rcJournalBufferSize +0x3c -> +0x40, rcJournalBuffer +0x40 -> +0x44, 64 -> 68 B; +0x00..+0x24 unchanged."
+ },
+ "rpc:request:rpc_alloc_memory": {
+  "evidence": "84332a4dff758e86",
+  "note": "v30_0A adds pageArrayGranularity (+0x2c) and numaNode (+0x30) and moves pteDesc to +0x38. AllocMemoryHeader::encode writes it for 620 and later; gsp_event_tests::sent_messages_have_every_releases_layout compares it with each release's structure."
  },
  "rpc:request:rpc_init_gsp_trace_crash_buffer": {
   "evidence": "7be14a67662e7d85",
