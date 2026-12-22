@@ -63,6 +63,24 @@ class ReleaseForms(unittest.TestCase):
         self.assertEqual(self.fw_missing(["nvidia/620.73.04/gsp_ga10x.bin",
                                           "nvidia/620.73.04/ucodes_ga10x.bin"], device="0x2684").stdout, "")
 
+    def hook_differs(self, form, release, hook_form, hook_ver):
+        with tempfile.TemporaryDirectory() as tmp:
+            hook = Path(tmp) / "hook"
+            lines = [f"FORM={hook_form}"]
+            if hook_ver:
+                lines.append(f"DRIVER_VER={hook_ver}")
+            hook.write_text("\n".join(lines) + "\n")
+            return subprocess.run(
+                ["bash", "-c", '. "$1"; NV_RS_BOOT_HOOK="$2"; nv_rs_hook_differs "$3" "$4"',
+                 "hook", str(LIB), str(hook), form, release],
+                capture_output=True, text=True)
+
+    def test_hook_differs_compares_the_pinned_620_release(self):
+        self.assertEqual(self.hook_differs("620", "620.73.04", "620", "620.73.04").returncode, 1)
+        self.assertEqual(self.hook_differs("620", "620.85.02", "620", "620.73.04").returncode, 0)
+        self.assertEqual(self.hook_differs("615", "615.71.09", "615", "615.71.09").returncode, 1)
+        self.assertEqual(self.hook_differs("580", "580.178.04", "580", "").returncode, 1)
+
     def test_grub_stage2_entry(self):
         out = subprocess.run(
             ["bash", "-c", '. "$1"; nv_rs_grub_entry 2 debian Ubuntu 7.4.0-x "" boot-uuid root-uuid initrd.img-7.4.0-x '
