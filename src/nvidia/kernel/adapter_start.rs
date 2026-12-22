@@ -2090,7 +2090,8 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 /// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
 /// On Pascal (`pex_fallback`), a config-mirror retrain that leaves the link below `target` is
 /// followed by the PEX link-training command (`_nv017105`), which is what actually switches the
-/// GP102 PHY: the config-mirror retrain alone leaves this board at its boot Gen1.
+/// GP102 PHY: the config-mirror retrain alone leaves this board at its boot Gen1. A failed PEX
+/// attempt (including a failed control restore) returns `None` instead of the pre-PEX speed.
 #[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
@@ -2120,7 +2121,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     }
     let observed = nv_rs_core::gpu::pcie_bif::PcieBifState::new(device_max)
         .force_link_speed_with_pex(io, target, &mut delay_us)
-        .unwrap_or(after);
+        .ok()?;
     Some((before, target, observed))
 }
 
@@ -4827,6 +4828,43 @@ mod pcie_gen_override_tests {
             link_control: 0x0064_0003,
             pex: 0x8008_5800,
         }
+    }
+
+    /// Second `NV_XVE_LINK_SPEED_CONTROL` write (the restore) fails.
+    struct FailingPexRestore {
+        inner: MockRetrainPex,
+        speed_writes: u8,
+    }
+
+    impl RegisterIo for FailingPexRestore {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL {
+                self.speed_writes += 1;
+                if self.speed_writes > 1 {
+                    return Err(NvStatus(0x20)); // injected write failure
+                }
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn pex_fallback_failure_does_not_report_the_pre_pex_speed() {
+        let mut io = FailingPexRestore {
+            inner: mock(),
+            speed_writes: 0,
+        };
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut io,
+            PcieSpeed::Gen3,
+            true,
+            |_| {},
+        );
+        assert_eq!(res, None, "stale pre-PEX speed is not reported as success");
     }
 
     #[test]

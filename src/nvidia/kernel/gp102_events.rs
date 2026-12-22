@@ -299,6 +299,9 @@ impl Entry {
             on: self.on.load(Ordering::Acquire),
             tripped: self.tripped.load(Ordering::Acquire),
             lost: self.lost.load(Ordering::Acquire),
+            // Re-checked after the enable write so a storm guard that lands mid-rearm clears
+            // the owned GR stall enable again.
+            stall_off: self.stall_off.load(Ordering::Acquire),
         }
     }
 
@@ -355,7 +358,6 @@ impl Entry {
                 parked: self.stall_parked.load(Ordering::Acquire),
                 deferred: self.stall_deferred.load(Ordering::Acquire),
                 pending: self.stall_pending.load(Ordering::Acquire),
-                stall_off: self.stall_off.load(Ordering::Acquire),
             },
             |parked| self.set_stall_parked(parked),
         );

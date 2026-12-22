@@ -39,11 +39,11 @@
       408
     ],
     [
-      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
       376
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       376
     ],
     [
@@ -67,11 +67,11 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "nv_rs_codegen_audit::ga10x_kchan::channel",
       312
     ],
     [
-      "nv_rs_codegen_audit::ga10x_kchan::channel",
+      "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "25cc9dd7c7fca217732d3a3655e2a83f47aaa0c0dba2276a406d7c0eabdb5cf0",
+  "object_sha256": "531dd2a88e949fd09f06cba0da22a1578ea5b02d9b1ebd46fc251416446e2331",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

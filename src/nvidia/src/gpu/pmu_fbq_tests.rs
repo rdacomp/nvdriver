@@ -5367,6 +5367,31 @@ fn reusing_an_async_sequence_clears_its_previous_completion() {
     assert_eq!(transport.retired_async_status(1), Some(2));
 }
 
+/// A sequence reused by a synchronous request also loses its earlier async
+/// completion: only a new asynchronous post used to clear it.
+#[test]
+fn reusing_a_sequence_for_a_sync_request_clears_its_previous_async_completion() {
+    let (mut model, mut transport) = ready();
+    let mut first = hshub_update();
+    first[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
+    model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.retired_async_status(1), Some(0));
+
+    // 63 later requests wrap the allocator back onto sequence 1, which this
+    // synchronous request reuses and then times out on.
+    transport.last_sequence = 0;
+    model.checks = vec![0x65];
+    let mut second = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut second), Ok(TIMEOUT));
+    assert!(transport.last_execute_published());
+    assert_eq!(transport.last_published_sequence(), Some(1));
+    assert_eq!(transport.retired_async_status(1), None);
+}
+
 /// The published sequence is available only after a call that reached the
 /// queue-head doorbell store.
 #[test]

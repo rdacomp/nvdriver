@@ -550,6 +550,12 @@ restore_gpu_binding() {
       echo "Could not restore $bdf: another PCI driver is bound." >&2
       return 1
     fi
+    # The PCI core binds by address: a replacement device at the same address
+    # must never receive this snapshot's bind or saved minor.
+    if ! pci_device_matches_snapshot "$bdf"; then
+      echo "PCI device at $bdf changed since the rollback snapshot. Not binding it." >&2
+      return 3
+    fi
     if ! next_minor=$(next_gpu_minor) || [ "$next_minor" != "$minor" ]; then
       echo "Leaving $bdf unbound: its original GPU minor $minor is not the next free minor." >&2
       return 1
@@ -572,6 +578,12 @@ restore_gpu_binding() {
   if [ ! -e "$dev" ]; then
     echo "Could not restore $bdf. Check its driver binding before restarting workloads." >&2
     return 1
+  fi
+  # Accept the saved minor and alias layout only while the snapshotted device
+  # is still behind the new binding.
+  if ! pci_device_matches_snapshot "$bdf"; then
+    echo "PCI device at $bdf changed since the rollback snapshot while binding it. Not restoring its saved minor or alias layout." >&2
+    return 3
   fi
   if ! actual_minor=$(registered_minor "$bdf" 2>/dev/null); then
     echo "PCI bind completed for $bdf, but its RMAPI GPU minor could not be verified." >&2
@@ -707,6 +719,10 @@ restore_prepared_devices() {
     restore_gpu_binding "$dev" "$minor" || bind_status=$?
     if [ "$bind_status" != 0 ]; then
       if [ "$bind_status" = 2 ]; then unverified_binding=1; fi
+      if [ "$bind_status" = 3 ]; then
+        layout_changed[$dev]=1
+        layout_conflict=1
+      fi
       nodes_ok=0
       break
     fi
@@ -771,6 +787,11 @@ restore_prepared_devices() {
       nodes_ok=0
       continue
     fi
+    if [ -n "$bdf" ] && ! pci_device_matches_snapshot "$bdf"; then
+      echo "Leaving /dev/$alias unmounted: the PCI device at $bdf changed since the rollback snapshot." >&2
+      nodes_ok=0
+      continue
+    fi
     if ! mounted_alias=$(sudo bash tools/bind_dev_nodes.sh --list-bound --only "$alias"); then
       echo "Could not verify the surviving mount at /dev/$alias. Rollback is incomplete." >&2
       nodes_ok=0
@@ -794,6 +815,9 @@ restore_prepared_devices() {
     fi
     if ! is_native_gpu_node "$name" || [ "$(registered_minor "$bdf" 2>/dev/null)" != "${name#nvidia}" ]; then
       echo "Could not verify /dev/$name: $bdf no longer has its original GPU minor or device node." >&2
+      nodes_ok=0
+    elif ! pci_device_matches_snapshot "$bdf"; then
+      echo "Leaving /dev/$name unverified: the PCI device at $bdf changed since the rollback snapshot." >&2
       nodes_ok=0
     fi
   done
@@ -1010,7 +1034,8 @@ for dev in "${bound[@]}"; do
   # binding, device and minor immediately before the unbind so a replacement
   # cannot be detached in its place.
   if ! binding_layout_matches_snapshot "$dev"; then
-    echo "PCI binding changed after removal preparation for $bdf. Retry installation." >&2
+    echo "PCI binding changed after removal preparation for $bdf. A binding at this address may have received removal preparation and cannot start its runtime until it is unbound and rebound." >&2
+    echo "Verify the affected binding, stop GPU clients, and complete its removal and rebind before restarting workloads." >&2
     exit 1
   fi
   if ! printf '%s\n' "$bdf" | sudo tee "$driver/unbind" >/dev/null || [ -e "$dev" ]; then

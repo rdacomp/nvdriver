@@ -5,6 +5,7 @@ import json
 import os
 from contextlib import redirect_stderr
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,31 @@ def popen_writing(text, returncode=0):
         wrapper = Path(argv[2].split(" ", 1)[1])
         (wrapper.parent / "workload-status").write_text(f"{returncode}\n")
         return _Finished(returncode)
+
+    return popen
+
+
+class _SigtermOnWait:
+    def __init__(self, returncode=0, pid=0x7FFFFFFF):
+        self.returncode = None
+        self.pid = pid
+        self._final = returncode
+        self._signalled = False
+
+    def wait(self, timeout=None):
+        if not self._signalled:
+            self._signalled = True
+            signal.raise_signal(signal.SIGTERM)
+        self.returncode = -signal.SIGTERM if self._final is None else self._final
+        return self.returncode
+
+
+def popen_sigterm_on_wait(text, returncode=0):
+    def popen(argv, stdout=None, stderr=None, start_new_session=None):
+        stdout.write(text)
+        wrapper = Path(argv[2].split(" ", 1)[1])
+        (wrapper.parent / "workload-status").write_text(f"{returncode}\n")
+        return _SigtermOnWait(returncode)
 
     return popen
 
@@ -146,6 +172,23 @@ class Gp107CudaControlsTests(unittest.TestCase):
                     self.assertIn(f"--comm {comm}", stderr)
                     self.assertEqual(log.read_text(), EMPTY_LOG)
                     self.assertFalse(output.exists())
+
+    def test_sigterm_kills_the_tracer_group_and_exits_with_the_signal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = [
+                str(SCRIPT), "capture", "--log", str(root / "trace.log"),
+                str(root / "out.json"), "--", "true",
+            ]
+            before = signal.getsignal(signal.SIGTERM)
+            with (
+                mock.patch.object(self.mod.subprocess, "Popen", popen_sigterm_on_wait(NONEMPTY_LOG)),
+                mock.patch.object(self.mod.os, "killpg") as killpg,
+            ):
+                code, stderr = run_main(self.mod, argv)
+            self.assertEqual(code, 128 + signal.SIGTERM, stderr)
+            killpg.assert_called_once()
+            self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
     def test_capture_with_records_still_writes_json(self):
         with tempfile.TemporaryDirectory() as tmp:

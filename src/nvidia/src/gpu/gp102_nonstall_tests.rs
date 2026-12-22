@@ -449,6 +449,7 @@ fn rearm_stall_clears_owned_enables_when_tripped_flips_before_write() {
         on: true,
         tripped: false,
         lost: false,
+        stall_off: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
@@ -489,6 +490,7 @@ fn rearm_stall_clears_owned_enables_when_on_flips_false_before_write() {
         on: true,
         tripped: false,
         lost: false,
+        stall_off: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
@@ -521,6 +523,48 @@ fn rearm_stall_clears_owned_enables_when_on_flips_false_before_write() {
 }
 
 #[test]
+fn rearm_stall_clears_only_stall_enable_when_stall_off_flips_before_write() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+        stall_off: false,
+    });
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
+    mock.set(PMC_INTR_EN_STALL, 0);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = RacingBar0 {
+        mock,
+        before_set_stall: Some(|m: &mut Mock| {
+            let mut s = state.get();
+            s.stall_off = true;
+            state.set(s);
+            clear_owned(m, 0, owned_stall);
+        }),
+    };
+    let mut unparked = false;
+    assert!(rearm_stall(
+        &mut io,
+        owned_nonstall,
+        owned_stall,
+        || state.get(),
+        || unparked = true,
+    ));
+    assert!(unparked);
+    assert_eq!(io.mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
+    assert_eq!(io.mock.rd(PMC_INTR_EN_NONSTALL), owned_nonstall);
+    assert_eq!(
+        io.mock.writes.last().copied(),
+        Some((PMC_INTR_EN_CLEAR_STALL, owned_stall))
+    );
+    assert!(io.mock.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
+}
+
+#[test]
 fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
     let r = routing();
     let owned_nonstall = r.nonstall_mask();
@@ -529,6 +573,7 @@ fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
         on: true,
         tripped: false,
         lost: false,
+        stall_off: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_STALL, 0);
@@ -555,6 +600,7 @@ fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
         on: false,
         tripped: true,
         lost: true,
+        stall_off: false,
     }));
 }
 
@@ -567,6 +613,7 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
         on: true,
         tripped: false,
         lost: false,
+        stall_off: false,
     };
 
     let mut m = Mock::default();
@@ -604,16 +651,25 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
             on: false,
             tripped: false,
             lost: false,
+            stall_off: false,
         },
         RearmState {
             on: true,
             tripped: true,
             lost: false,
+            stall_off: false,
         },
         RearmState {
             on: true,
             tripped: false,
             lost: true,
+            stall_off: false,
+        },
+        RearmState {
+            on: true,
+            tripped: false,
+            lost: false,
+            stall_off: true,
         },
     ] {
         let mut m = Mock::default();
@@ -636,11 +692,11 @@ fn parked_active() -> ParkedStallState {
             on: true,
             tripped: false,
             lost: false,
+            stall_off: false,
         },
         parked: true,
         deferred: false,
         pending: false,
-        stall_off: false,
     }
 }
 
@@ -800,7 +856,10 @@ fn parked_stall_recheck_honours_guards_and_in_flight_flags() {
         (
             owned_stall,
             ParkedStallState {
-                stall_off: true,
+                rearm: RearmState {
+                    stall_off: true,
+                    ..base.rearm
+                },
                 ..base
             },
         ),
@@ -974,7 +1033,7 @@ fn parked_stall_recheck_clears_enable_on_concurrent_trip_stop_or_stall_off() {
             mock,
             before_set_stall: Some(|m: &mut Mock| {
                 let mut s = state.get();
-                s.stall_off = true;
+                s.rearm.stall_off = true;
                 state.set(s);
                 clear_owned(m, 0, owned_stall);
             }),
@@ -1007,7 +1066,7 @@ fn parked_stall_recheck_clears_enable_on_concurrent_trip_stop_or_stall_off() {
             mock,
             before_set_stall: Some(|_: &mut Mock| {
                 let mut s = state.get();
-                s.stall_off = true;
+                s.rearm.stall_off = true;
                 s.rearm.lost = true;
                 state.set(s);
             }),

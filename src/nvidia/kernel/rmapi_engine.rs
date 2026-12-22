@@ -7995,6 +7995,47 @@ impl LiveEngine {
         }
     }
 
+    /// Re-enables runlist 2 after `channel`'s NVENC0 context setup completed.
+    /// Only this channel's hold is released: another channel's unresolved hold
+    /// or the overflow hold keeps scheduling disabled until it retires or
+    /// verified teardown (`reset_encoder_sched_hold`) runs. A failed re-enable
+    /// leaves this channel's hold recorded for its retirement or teardown.
+    fn release_encoder_sched_hold_for_setup(
+        &mut self,
+        channel: u32,
+        sched: u32,
+        rl_bit: u32,
+    ) -> NvStatus {
+        let other_hold = self.encoder_sched_hold_overflow
+            || self
+                .encoder_sched_hold_channels
+                .iter()
+                .any(|&held| held != u32::MAX && held != channel);
+        if other_hold {
+            for slot in self.encoder_sched_hold_channels.iter_mut() {
+                if *slot == channel {
+                    *slot = u32::MAX;
+                }
+            }
+            return status::OK;
+        }
+        match self.set_encoder_scheduler_mask(sched & !rl_bit) {
+            Ok(()) => {
+                for slot in self.encoder_sched_hold_channels.iter_mut() {
+                    if *slot == channel {
+                        *slot = u32::MAX;
+                    }
+                }
+                self.encoder_sched_hold_mask &= !rl_bit;
+                if self.encoder_sched_hold_mask == 0 {
+                    self.reset_encoder_sched_hold();
+                }
+                status::OK
+            }
+            Err(st) => st,
+        }
+    }
+
     /// Undo an NVENC0 alloc that did not finish. `pointer_installed` is the
     /// `pramin_write64_checked` `may_have_stored` flag, or true once that store has returned Ok.
     fn abandon_nvenc_ctx(
@@ -12086,16 +12127,7 @@ impl Engine for LiveEngine {
                     rl_bit,
                 );
             }
-            return match self.set_encoder_scheduler_mask(sched & !rl_bit) {
-                Ok(()) => {
-                    self.encoder_sched_hold_mask &= !rl_bit;
-                    if self.encoder_sched_hold_mask == 0 {
-                        self.reset_encoder_sched_hold();
-                    }
-                    status::OK
-                }
-                Err(st) => st,
-            };
+            return self.release_encoder_sched_hold_for_setup(channel, sched, rl_bit);
         }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
@@ -28630,6 +28662,76 @@ mod tests {
         );
         assert_eq!(eng.encoder_sched_hold_mask, 0);
         assert_eq!(mock.with(|m| m.sched_disabled), 0);
+    }
+
+    #[test]
+    fn successful_nvenc_setup_keeps_another_channels_scheduler_hold() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        let rl_bit = 1 << 2;
+        mock.with(|m| m.sched_disabled = rl_bit);
+
+        // Channel 9 has an unresolved context-pointer hold on runlist 2.
+        assert_eq!(
+            eng.abandon_nvenc_ctx(status::INVALID_STATE, 0, 0x1000, 0x2000, true, true, 9, rl_bit),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+
+        // A successful setup on channel 10 must not re-enable runlist 2 while
+        // channel 9's hold remains unresolved.
+        assert_eq!(
+            eng.release_encoder_sched_hold_for_setup(10, rl_bit, rl_bit),
+            status::OK
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(eng.encoder_sched_hold_channels[0], 9);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+
+        // Even if channel 10 also had a recorded hold, its repair releases only
+        // that hold; channel 9's hold keeps scheduling disabled.
+        eng.record_encoder_sched_hold(10, rl_bit);
+        assert_eq!(
+            eng.release_encoder_sched_hold_for_setup(10, rl_bit, rl_bit),
+            status::OK
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(eng.encoder_sched_hold_channels[0], 9);
+        assert_eq!(eng.encoder_sched_hold_channels[1], u32::MAX);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+
+        // Channel 9's retirement releases the last hold and re-enables runlist 2.
+        Engine::channel_retired(&mut eng, 74, 9);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+
+        // The overflow hold also keeps scheduling disabled on any setup success.
+        for channel in 0..ENCODER_SCHED_HOLD_SLOTS as u32 {
+            eng.record_encoder_sched_hold(channel, rl_bit);
+        }
+        eng.record_encoder_sched_hold(ENCODER_SCHED_HOLD_SLOTS as u32, rl_bit);
+        assert!(eng.encoder_sched_hold_overflow);
+        mock.with(|m| m.sched_disabled = rl_bit);
+        assert_eq!(
+            eng.release_encoder_sched_hold_for_setup(0, rl_bit, rl_bit),
+            status::OK
+        );
+        assert!(eng.encoder_sched_hold_overflow);
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(mock.with(|m| m.sched_disabled), rl_bit);
+        eng.reset_encoder_sched_hold();
+
+        // Without any hold the repaired setup re-enables runlist 2 as before.
+        assert_eq!(
+            eng.release_encoder_sched_hold_for_setup(11, rl_bit, rl_bit),
+            status::OK
+        );
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+        eng.clear_and_free();
     }
 
     #[test]

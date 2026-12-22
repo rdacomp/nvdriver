@@ -237,6 +237,9 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    /* Serializes the hardirq BAR0 path with the freeze flag: the IRQ path
+     * cannot take `access`, so the setter drains it through this lock. */
+    raw_spinlock_t irq_access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -1562,6 +1565,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     INIT_LIST_HEAD(&p->pm_holds);
     p->pm_holds_retired = false;
 #endif
+    raw_spin_lock_init(&p->irq_access);
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
     raw_spin_lock_init(&p->fifo_context_irq);
@@ -2079,13 +2083,39 @@ unlock:
     mutex_unlock(&p->access);
     return error;
 }
+/* A BAR0/PROM acquisition that is not a single nv_rs_pci_* access (e.g. a PCI
+ * ROM map and copy) takes this lock so the recovery freeze cannot complete
+ * behind an admitted acquisition. Never hold it across a nv_rs_pci_* call. */
+void nv_rs_pci_bar0_access_lock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_lock(&p->access);
+}
+
+void nv_rs_pci_bar0_access_unlock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_unlock(&p->access);
+}
+
+bool nv_rs_pci_bar0_frozen(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->bar0_frozen);
+}
+
 /* Frozen GP107 recovery and process-context access share this mutex.
  * Once the freeze returns, a worker cannot start another BAR0 transaction
  * or access an already-mapped BAR1 probe window. */
 void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *p, bool frozen)
 {
+    unsigned long flags;
+
     mutex_lock(&p->access);
+    /* An admitted hardirq access finishes under `irq_access` before the new
+     * state is published; every later one sees it and refuses the BAR0 access. */
+    raw_spin_lock_irqsave(&p->irq_access, flags);
     WRITE_ONCE(p->bar0_frozen, frozen);
+    raw_spin_unlock_irqrestore(&p->irq_access, flags);
     mutex_unlock(&p->access);
 }
 static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
@@ -2709,15 +2739,23 @@ int nv_rs_pci_flush32(struct nv_rs_pci *p, u64 offset, u32 *value)
  * RMWs still require chip-specific locking by the HAL. */
 static int nv_rs_pci_irq_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
+    unsigned long flags;
+    int error = 0;
+
     if (!p || !value || (offset & 3)) return -EINVAL;
+    raw_spin_lock_irqsave(&p->irq_access, flags);
     if (READ_ONCE(p->bar0_frozen) || nv_rs_pci_is_removed(p)) {
         if (!write) *value = ~0U;
-        return -ENODEV;
+        error = -ENODEV;
+    } else if (p->length < 4 || offset > p->length - 4) {
+        error = -ERANGE;
+    } else if (write) {
+        writel(*value, p->bar0 + offset);
+    } else {
+        *value = readl(p->bar0 + offset);
     }
-    if (p->length < 4 || offset > p->length - 4) return -ERANGE;
-    if (write) writel(*value, p->bar0 + offset);
-    else *value = readl(p->bar0 + offset);
-    return 0;
+    raw_spin_unlock_irqrestore(&p->irq_access, flags);
+    return error;
 }
 int nv_rs_pci_read32_irq(struct nv_rs_pci *p, u64 offset, u32 *value)
 { return nv_rs_pci_irq_access(p, offset, value, false); }

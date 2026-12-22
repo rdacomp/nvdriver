@@ -2519,7 +2519,8 @@ bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner)
     return owner && READ_ONCE(owner->runtime_lost);
 }
 
-bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gpu_id, bool *lost)
+bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gpu_id, bool *lost,
+                                           bool *stop_requested)
 {
     unsigned long deadline = jiffies + msecs_to_jiffies(10000);
     bool stopped;
@@ -2527,6 +2528,8 @@ bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gp
     /* A busy owner can reject suspend before changing MMIO or USERD admission.
      * A later suspend checks BOOT0 afresh with startup and direct opens excluded. */
     *lost = nv_rs_gpu_owner_runtime_lost(owner);
+    if (stop_requested)
+        *stop_requested = false;
     lockdep_assert_held(&owner->diagnostic_open);
     if (!lock_until(&owner->runtime_lock, deadline))
         return false;
@@ -2539,6 +2542,14 @@ bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gp
         nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
     }
     stopped = stop_runtime_locked(owner, deadline, false, false) == 0;
+    /* A worker that did not retire or join after request_runtime_stop() may
+     * finish its teardown after this call returns: the PM caller must keep
+     * the restart intent and schedule runtime recovery instead of restoring
+     * a running state. A failure before the stop request or a joined worker
+     * leaves *stop_requested false. */
+    if (stop_requested)
+        *stop_requested = READ_ONCE(owner->runtime_task) != NULL ||
+                          READ_ONCE(owner->runtime_stopping);
     if (stopped) {
         /* Lost firmware remains pinned, but D3 also requires the PCIe fence. */
         stopped = *lost ? nv_rs_gpu_owner_quiesce_retained_dma(owner)
@@ -3144,7 +3155,7 @@ bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigne
     return true;
 }
 
-static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
+bool nv_rs_gpu_owner_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
 {
     return smp_load_acquire(&owner->runtime_stopping) &&
            !completion_done(&owner->runtime_stopped);
@@ -3173,20 +3184,20 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
      * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
-    if (nv_rs_runtime_stop_pending(owner) ||
+    if (nv_rs_gpu_owner_runtime_stop_pending(owner) ||
         smp_load_acquire(&owner->aer_recovering) ||
         (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
          !nv_rs_gpu_pm_has_resume_failed(owner->gpu)))
         return -EBUSY;
     if (smp_load_acquire(&owner->runtime_started)) {
-        if (smp_load_acquire(&owner->runtime_draining) || nv_rs_runtime_stop_pending(owner) ||
+        if (smp_load_acquire(&owner->runtime_draining) || nv_rs_gpu_owner_runtime_stop_pending(owner) ||
             smp_load_acquire(&owner->aer_recovering))
             return -EBUSY;
         return 0;
     }
     if ((READ_ONCE(owner->runtime_task) && !completion_done(&owner->runtime_stopped)) ||
         atomic_read(&owner->runtime_starting) > 0 ||
-        nv_rs_runtime_stop_pending(owner) ||
+        nv_rs_gpu_owner_runtime_stop_pending(owner) ||
         smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
 

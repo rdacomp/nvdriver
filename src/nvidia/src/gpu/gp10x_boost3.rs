@@ -749,6 +749,30 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find(gpu_id) else {
             return Gp10xTelemetrySnapshot::default();
         };
+        self.snapshot_in_slot(slot, gpu_id, now_ns, || {})
+    }
+
+    /// Host model of a snapshot whose loads are split around `between`.
+    #[cfg(test)]
+    fn snapshot_between(
+        &self,
+        gpu_id: u32,
+        now_ns: u64,
+        between: impl FnOnce(),
+    ) -> Gp10xTelemetrySnapshot {
+        let Some(slot) = self.find(gpu_id) else {
+            return Gp10xTelemetrySnapshot::default();
+        };
+        self.snapshot_in_slot(slot, gpu_id, now_ns, between)
+    }
+
+    fn snapshot_in_slot(
+        &self,
+        slot: &Gp10xTelemetrySlot,
+        gpu_id: u32,
+        now_ns: u64,
+        between: impl FnOnce(),
+    ) -> Gp10xTelemetrySnapshot {
         let period_before = slot.vid_period.load(Ordering::Acquire);
         let (vid_period, vid_base_uv, vid_scale_uv) = if period_before != 0 {
             let base = slot.vid_base_uv.load(Ordering::Relaxed);
@@ -763,14 +787,22 @@ impl Gp10xTelemetryTable {
             (0, 0, 0)
         };
         let power_mw = Self::read_power(slot, now_ns);
-        Gp10xTelemetrySnapshot {
+        let snapshot = Gp10xTelemetrySnapshot {
             power_mw,
             volt_uv: slot.volt_uv.load(Ordering::Relaxed),
             boost3_active: slot.boost3_active.load(Ordering::Acquire),
             vid_period,
             vid_base_uv,
             vid_scale_uv,
+        };
+        between();
+        // `clear` gives the slot back before another GPU can claim it: a slot
+        // that no longer belongs to `gpu_id` must not supply its snapshot.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if slot.gpu_id.load(Ordering::Acquire) != gpu_id {
+            return Gp10xTelemetrySnapshot::default();
         }
+        snapshot
     }
 }
 
@@ -1494,12 +1526,14 @@ impl PmgrOwnership {
     /// Record the outcome of executing `PMGR_LOAD`.
     ///
     /// Clean firmware rejection without transport failure leaves PMGR unloaded. An acknowledged
-    /// load, or a load published to the PMU whose outcome cannot be confirmed (transport failure
-    /// or unretired reply), marks PMGR owned so cleanup/teardown must unload or reset the Falcon.
+    /// load, or a load published to the PMU whose outcome cannot be confirmed (an unanswered
+    /// timeout, transport failure or unretired reply), marks PMGR owned so cleanup/teardown must
+    /// unload or reset the Falcon.
     pub fn record_load(
         &mut self,
         result: Result<NvStatus, NvStatus>,
         published: bool,
+        unanswered: bool,
         transport_unhealthy: bool,
     ) -> Result<(), NvStatus> {
         match result {
@@ -1508,13 +1542,13 @@ impl PmgrOwnership {
                 Ok(())
             }
             Ok(status) => {
-                if published && transport_unhealthy {
+                if published && (unanswered || transport_unhealthy) {
                     *self = Self::Owned;
                 }
                 Err(status)
             }
             Err(err) => {
-                if published || transport_unhealthy {
+                if published || unanswered || transport_unhealthy {
                     *self = Self::Owned;
                 }
                 Err(err)
@@ -3862,6 +3896,24 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_rejects_a_slot_cleared_and_reclaimed_by_another_gpu() {
+        const NOW: u64 = 50_000_000_000;
+        let table = Gp10xTelemetryTable::new();
+        let gpu0 = 0x0000_0100;
+        let gpu1 = 0x0000_0200;
+        assert!(table.publish_power_volt(gpu0, 843_750, 61_000, 250_000, NOW));
+
+        // The runtime clears the slot and another GPU claims it before the
+        // snapshot returns; its fields must not be reported for `gpu0`.
+        let snap = table.snapshot_between(gpu0, NOW, || {
+            table.clear(gpu0);
+            assert!(table.publish_power_volt(gpu1, 1_062_500, 248_000, 250_000, NOW));
+        });
+        assert_eq!(snap, Gp10xTelemetrySnapshot::default());
+        assert_eq!(table.snapshot(gpu1, NOW).power_mw, 248_000);
+    }
+
+    #[test]
     fn a_stopped_gpu_gives_its_telemetry_slot_back() {
         let table = Gp10xTelemetryTable::new();
         // More PCI locations than slots, one runtime at a time (hot-plug renumbering).
@@ -5335,7 +5387,10 @@ mod tests {
         assert!(!pmgr.requires_falcon_reset());
 
         // PMGR_LOAD acknowledged -> PMGR is owned.
-        assert_eq!(pmgr.record_load(Ok(NvStatus::OK), true, false), Ok(()));
+        assert_eq!(
+            pmgr.record_load(Ok(NvStatus::OK), true, false, false),
+            Ok(())
+        );
         assert!(pmgr.is_owned());
         assert!(pmgr.requires_falcon_reset());
 
@@ -5361,7 +5416,10 @@ mod tests {
     #[test]
     fn pmgr_ownership_unload_acked_releases_and_allows_legacy_fallback() {
         let mut pmgr = PmgrOwnership::default();
-        assert_eq!(pmgr.record_load(Ok(NvStatus::OK), true, false), Ok(()));
+        assert_eq!(
+            pmgr.record_load(Ok(NvStatus::OK), true, false, false),
+            Ok(())
+        );
         assert!(pmgr.is_owned());
 
         // Acknowledged PMGR_UNLOAD releases ownership and allows fallback on a healthy transport.
@@ -5388,7 +5446,7 @@ mod tests {
         // Clean firmware rejection without poisoning leaves PMGR unloaded -> fallback allowed.
         let mut pmgr = PmgrOwnership::default();
         assert_eq!(
-            pmgr.record_load(Ok(NvStatus::NOT_SUPPORTED), true, false),
+            pmgr.record_load(Ok(NvStatus::NOT_SUPPORTED), true, false, false),
             Err(NvStatus::NOT_SUPPORTED)
         );
         assert!(!pmgr.is_owned());
@@ -5400,7 +5458,7 @@ mod tests {
         // Pre-publish I/O failure leaves PMGR unloaded.
         let mut pmgr = PmgrOwnership::default();
         assert_eq!(
-            pmgr.record_load(Err(invalid_state), false, false),
+            pmgr.record_load(Err(invalid_state), false, false, false),
             Err(invalid_state)
         );
         assert!(!pmgr.is_owned());
@@ -5408,7 +5466,10 @@ mod tests {
         // Published PMGR_LOAD that times out (transport unhealthy) may have loaded PMGR.
         let mut pmgr = PmgrOwnership::default();
         let timeout = NvStatus(0x65);
-        assert_eq!(pmgr.record_load(Ok(timeout), true, true), Err(timeout));
+        assert_eq!(
+            pmgr.record_load(Ok(timeout), true, false, true),
+            Err(timeout)
+        );
         assert!(pmgr.is_owned());
         assert!(pmgr.requires_falcon_reset());
         assert_eq!(pmgr.resolve_setup_fallback(true, timeout), Err(timeout));
@@ -5416,7 +5477,7 @@ mod tests {
         // Published PMGR_LOAD with an unretired reply error also tracks ownership.
         let mut pmgr = PmgrOwnership::default();
         assert_eq!(
-            pmgr.record_load(Err(invalid_state), true, true),
+            pmgr.record_load(Err(invalid_state), true, false, true),
             Err(invalid_state)
         );
         assert!(pmgr.is_owned());
@@ -5424,12 +5485,27 @@ mod tests {
             pmgr.resolve_setup_fallback(true, invalid_state),
             Err(invalid_state)
         );
+
+        // Published PMGR_LOAD that times out without a reply and without a
+        // transport-wide failure may still complete in firmware: keep ownership
+        // so teardown issues PMGR_UNLOAD or resets the Falcon.
+        let mut pmgr = PmgrOwnership::default();
+        assert_eq!(
+            pmgr.record_load(Ok(timeout), true, true, false),
+            Err(timeout)
+        );
+        assert!(pmgr.is_owned());
+        assert!(pmgr.requires_falcon_reset());
+        assert_eq!(pmgr.resolve_setup_fallback(false, timeout), Err(timeout));
     }
 
     #[test]
     fn pmgr_ownership_retry_unload_on_stop_after_setup_rejection() {
         let mut pmgr = PmgrOwnership::default();
-        assert_eq!(pmgr.record_load(Ok(NvStatus::OK), true, false), Ok(()));
+        assert_eq!(
+            pmgr.record_load(Ok(NvStatus::OK), true, false, false),
+            Ok(())
+        );
 
         // Unload rejected during setup cleanup -> still owned, setup fails.
         assert_eq!(

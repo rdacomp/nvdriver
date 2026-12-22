@@ -194,7 +194,9 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_pm_verify_alive(void *storage);
-bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gpu_id, bool *lost);
+bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gpu_id, bool *lost,
+                                           bool *stop_requested);
+bool nv_rs_gpu_owner_runtime_stop_pending(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent);
 bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *owner);
