@@ -437,10 +437,10 @@
   {
    "section": "controls",
    "id": "control:0x4b01b3:0x20800102",
-   "text": "control 0x20800102 (class 0x4b01b3) (flags, access, size) (196888, 0, 580) -> (196888, 0, 588); nvdriver names it in src/nvidia/kernel/gsp_route.rs, src/nvidia/src/rmapi/gpu.rs",
+   "text": "control 0x20800102 (class 0x4b01b3) (flags, access, size) (196888, 0, 580) -> (196888, 0, 588); nvdriver names it in src/nvidia/kernel/gsp_route.rs, src/nvidia/src/gpu/ga10x_gsp.rs, src/nvidia/src/rmapi/gpu.rs",
    "blocking": true,
    "detail": "",
-   "evidence": "61c37946546ec384"
+   "evidence": "0ebc2ed636a5b514"
   },
   {
    "section": "controls",
@@ -449,6 +449,14 @@
    "blocking": true,
    "detail": "",
    "evidence": "729c8adeda62c77f"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20800a5c",
+   "text": "control 0x20800a5c (class 0x4b01b3) (flags, access, size) (192, 0, 2112) -> (192, 0, 2128); nvdriver names it in src/nvidia/kernel/ga10x_events.rs, src/nvidia/src/gpu/ga10x_gsp.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "51385a41733f675e"
   },
   {
    "section": "controls",
@@ -705,6 +713,14 @@
    "blocking": true,
    "detail": "",
    "evidence": "c28377eb00f237b2"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:request:rpc_alloc_memory",
+   "text": "request `rpc_alloc_memory` layout changed (rpc_alloc_memory_v13_01 -> rpc_alloc_memory_v30_0A) (sender encodes the base layout)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "84332a4dff758e86"
   },
   {
    "section": "rpc",
