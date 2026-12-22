@@ -41,6 +41,15 @@ recreate_policy_nodes() {
       [ -f "$f" ] && rm -f "$f"
     done
   fi
+  # Creation rules (udev or a device manager) can add an extended ACL even
+  # when the saved node had none.
+  if [ -d /work/recreated-acls ]; then
+    mkdir -p /work/nodeacl
+    for f in /work/recreated-acls/*; do
+      [ -f "$f" ] || continue
+      cp -- "$f" "/work/nodeacl/${f##*/}"
+    done
+  fi
   printf 'recreate-policy-nodes\n' >> /work/events
 }
 if [ "${NO_ACL_TOOLS:-0}" = 1 ]; then
@@ -236,10 +245,14 @@ sudo() {
       printf '%s:%s:%s\n' "$uid" "$gid" "$mode" > "/work/nodepolicy/$key"
       return 0 ;;
     chmod)
-      local mode=$2 path=${@: -1} key uid gid old_mode
+      local mode=$2 path=${@: -1} key uid gid old_mode mask
       key=${path//\//_}
       printf 'chmod:%s %s\n' "$mode" "$path" >> /work/events
-      [ "${FAIL_CHMOD:-0}" != 1 ] || return 1
+      # FAIL_CHMOD models the restored mode failing after the node was locked
+      # down to mode 0000.
+      if [ "${FAIL_CHMOD:-0}" = 1 ] && [ "$mode" != 0000 ]; then
+        return 1
+      fi
       if [ -f "/work/nodepolicy/$key" ]; then
         IFS=: read -r uid gid old_mode < "/work/nodepolicy/$key"
       else
@@ -247,15 +260,31 @@ sudo() {
       fi
       mkdir -p /work/nodepolicy
       printf '%s:%s:%s\n' "$uid" "$gid" "$mode" > "/work/nodepolicy/$key"
+      # GNU chmod rewrites the ACL mask to the mode's group bits and keeps
+      # named entries.
+      if [ -f "/work/nodeacl/$key" ]; then
+        case $(( (8#$mode >> 3) & 7 )) in
+          0) mask=--- ;; 1) mask=--x ;; 2) mask=-w- ;; 3) mask=-wx ;;
+          4) mask=r-- ;; 5) mask=r-x ;; 6) mask=rw- ;; 7) mask=rwx ;;
+        esac
+        sed -i "s/^mask::.*/mask::$mask/" "/work/nodeacl/$key"
+      fi
       return 0 ;;
     setfacl)
-      local acl_file= path=${@: -1} key
+      local acl_file= remove_extended=0 path=${@: -1} key
       for arg in "${@:2}"; do
-        case "$arg" in --set-file=*) acl_file=${arg#--set-file=} ;; esac
+        case "$arg" in
+          --set-file=*) acl_file=${arg#--set-file=} ;;
+          -b) remove_extended=1 ;;
+        esac
       done
       key=${path//\//_}
       printf 'setfacl:%s\n' "$*" >> /work/events
       [ "${NO_ACL_TOOLS:-0}" != 1 ] || return 1
+      if [ "$remove_extended" = 1 ]; then
+        rm -f "/work/nodeacl/$key"
+        return 0
+      fi
       [ -n "$acl_file" ] && [ -r "$acl_file" ] || return 1
       mkdir -p /work/nodeacl
       cp -- "$acl_file" "/work/nodeacl/$key" || return 1
@@ -350,6 +379,13 @@ sudo() {
           ;;
         */bind)
           printf 'bind:%s\n' "$data" >> /work/events
+          # Leave an unverified binding behind when the bind write fails.
+          if [ "${FAIL_BIND_WITH_DEVICE:-}" = "$data" ] &&
+             [ ! -e /work/bind-device-appeared ]; then
+            mkdir -p "/sys/bus/pci/drivers/nvidia_rs/$data"
+            touch /work/bind-device-appeared
+            return 1
+          fi
           # Fail the first bind attempt while a replacement device appears at
           # the same address: the retry must recheck the PCI identity.
           if [ "${REPLACE_ON_FIRST_BIND:-}" = "$data" ] && [ ! -e /work/bind-replaced ]; then
@@ -402,9 +438,9 @@ class InstallPrepareRollback(unittest.TestCase):
                  replace_native_binding='', real_bind_nodes='0',
                  replace_native_binding_on_recheck='',
                  replace_before_alias_preflight='',
-                 policy_nodes=None, policy_acls=None,
+                 policy_nodes=None, policy_acls=None, recreated_acls=None,
                  recreate_policy_nodes='0', no_acl_tools='0',
-                 fail_chmod='0', return_policy=False):
+                 fail_chmod='0', fail_bind_with_device='', return_policy=False):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -451,6 +487,11 @@ class InstallPrepareRollback(unittest.TestCase):
                 for rel, text in policy_acls.items():
                     key = ('/dev/' + rel).replace('/', '_')
                     (work / 'nodeacl' / key).write_text(text)
+            if recreated_acls:
+                (work / 'recreated-acls').mkdir(exist_ok=True)
+                for rel, text in recreated_acls.items():
+                    key = ('/dev/' + rel).replace('/', '_')
+                    (work / 'recreated-acls' / key).write_text(text)
             if real_bind_nodes == '1':
                 (work / 'dev').mkdir(exist_ok=True)
                 (work / 'proc').mkdir()
@@ -518,6 +559,7 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'RECREATE_POLICY_NODES', recreate_policy_nodes,
                        '--setenv', 'NO_ACL_TOOLS', no_acl_tools,
                        '--setenv', 'FAIL_CHMOD', fail_chmod,
+                       '--setenv', 'FAIL_BIND_WITH_DEVICE', fail_bind_with_device,
                        '--setenv', 'NVDRIVER_POLICY_LOCK', '/work/policy.lock',
                        '/bin/bash', '/work/install.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
@@ -1080,7 +1122,7 @@ class InstallPrepareRollback(unittest.TestCase):
         )
         self.assertNotIn('systemctl:start nvidia-persistenced', events)
         self.assertFalse([e for e in events if e.startswith('setfacl:')])
-        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:666')
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:0000')
         self.assertNotIn('_dev_nvidia-rs-rmapi-gpu0', acls)
 
     def test_rollback_fails_closed_when_node_policy_cannot_be_restored(self):
@@ -1104,7 +1146,230 @@ class InstallPrepareRollback(unittest.TestCase):
             proc.stderr,
         )
         self.assertNotIn('systemctl:start nvidia-persistenced', events)
-        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:666')
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:0000')
+
+    def test_rollback_accepts_short_octal_node_modes(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={
+                'nvidia-rs-rmapi-ctl': ('0', '0', '60'),
+                'nvidia-rs-uvm': ('0', '44', '0660'),
+                'nvidia-rs-rmapi-gpu0': ('0', '0', '0'),
+                'nvidia-rs-modeset': ('0', '0', '7'),
+            },
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-ctl'], '0:0:60')
+        self.assertEqual(states['_dev_nvidia-rs-uvm'], '0:44:0660')
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:0')
+        self.assertEqual(states['_dev_nvidia-rs-modeset'], '0:0:7')
+        self.assertIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_restores_source_node_policy_before_alias_publication(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            aliases='1',
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
+        alias_bind = next(i for i, e in enumerate(events) if e.startswith('alias-bind:'))
+        restore = events.index('chown:1000:1001 /dev/nvidia-rs-rmapi-gpu0')
+        self.assertLess(restore, alias_bind)
+        self.assertLess(events.index('chmod:600 /dev/nvidia-rs-rmapi-gpu0'), alias_bind)
+        self.assertIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_restores_node_policy_after_earlier_rollback_failure(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            aliases='1',
+            fail_unbind_after_effect='0000:01:00.0',
+            fail_alias_bind='1',
+            persistenced_active='1',
+            policy_nodes={
+                'nvidia0': ('1000', '1001', '600'),
+                'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+            },
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not restore the previous /dev/nvidia device aliases.',
+            proc.stderr,
+        )
+        self.assertEqual(states['_dev_nvidia0'], '1000:1001:600')
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
+        alias_bind = next(i for i, e in enumerate(events) if e.startswith('alias-bind:'))
+        restore = events.index('chown:1000:1001 /dev/nvidia-rs-rmapi-gpu0')
+        self.assertLess(restore, alias_bind)
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_restores_node_policy_after_unconfirmed_preparation(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            fail_prepare='1',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not confirm removal preparation for '
+            '/sys/bus/pci/drivers/nvidia_rs/0000:01:00.0.',
+            proc.stderr,
+        )
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_quarantines_node_policy_for_unverified_binding(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+            recreate_policy_nodes='1',
+            fail_bind_with_device='0000:01:00.0',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not verify the new binding for 0000:01:00.0. It may be draining.',
+            proc.stderr,
+        )
+        self.assertIn(
+            'Could not restore the device-node policy for '
+            '/dev/nvidia-rs-rmapi-gpu0: the PCI binding at 0000:01:00.0 is unverified.',
+            proc.stderr,
+        )
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:0000')
+        self.assertFalse([e for e in events if e.startswith(('chown:', 'setfacl:'))])
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_skips_node_policy_for_changed_pci_binding(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            replace_after_bind='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:666')
+        self.assertFalse([e for e in events if e.startswith(('chown:', 'chmod:', 'setfacl:'))])
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_removes_unexpected_extended_acl(self):
+        acl_text = (
+            'user::rw-\nuser:1000:r--\ngroup::r--\n'
+            'mask::r--\nother::r--\n'
+        )
+        proc, events, states, acls = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('0', '0', '640')},
+            recreated_acls={'nvidia-rs-rmapi-gpu0': acl_text},
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:640')
+        self.assertIn('setfacl:setfacl -b -- /dev/nvidia-rs-rmapi-gpu0', events)
+        self.assertNotIn('_dev_nvidia-rs-rmapi-gpu0', acls)
+        self.assertIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_fails_closed_when_unexpected_acl_cannot_be_removed(self):
+        acl_text = (
+            'user::rw-\nuser:1000:r--\ngroup::r--\n'
+            'mask::r--\nother::r--\n'
+        )
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('0', '0', '640')},
+            recreated_acls={'nvidia-rs-rmapi-gpu0': acl_text},
+            recreate_policy_nodes='1',
+            no_acl_tools='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not restore the device-node ACL for /dev/nvidia-rs-rmapi-gpu0: '
+            'unexpected extended ACL and setfacl is unavailable.',
+            proc.stderr,
+        )
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:0000')
+        self.assertFalse([e for e in events if e.startswith('setfacl:')])
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_fails_closed_when_acl_mask_changes_after_restore(self):
+        # A concurrent mask change can leave the recorded mode's group bits and
+        # the recorded ACL mask inconsistent; restoring the mode updates the
+        # ACL mask, so the final ACL check must fail closed.
+        saved_acl = (
+            'user::rw-\nuser:1000:r--\ngroup::r--\n'
+            'mask::r--\nother::r--\n'
+        )
+        proc, events, states, acls = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('0', '0', '600')},
+            policy_acls={'nvidia-rs-rmapi-gpu0': saved_acl},
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not verify the device-node ACL for /dev/nvidia-rs-rmapi-gpu0.',
+            proc.stderr,
+        )
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '0:0:600')
+        self.assertIn('mask::---', acls['_dev_nvidia-rs-rmapi-gpu0'])
+        self.assertIn(
+            'Leaving nvidia-persistenced stopped until the device nodes are restored.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
 
     def test_prepare_failure_says_reboot_when_the_driver_reported_it(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0')
