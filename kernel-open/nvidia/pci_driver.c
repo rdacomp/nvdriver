@@ -16,6 +16,7 @@
 #include "dma_adapter.h"
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "entry_gate.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
@@ -901,24 +902,53 @@ static int nv_rs_pmops_prepare(struct device *dev)
 }
 #endif
 
+/* System sleep closes the entry gate from here until the resume, as stock holds nv_system_pm_lock for writing (with a
+ * bounded wait: stock divergence SD-39). The callbacks run after user tasks are frozen: closing it earlier (a PM
+ * notifier) could leave a task asleep at the gate that another one waits for uninterruptibly, and the freezer would
+ * give up. */
+static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
+{
+    int error = nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS);
+
+    if (error) {
+        dev_warn(dev, "system sleep refused: a call into the driver did not finish in %u ms (%d)\n",
+                 NV_RS_GATE_DRAIN_MS, error);
+        return error;
+    }
+    error = nv_rs_pm_do_suspend(dev, action);
+    if (error)
+        nv_rs_gate_open(dev);
+    return error;
+}
+
+/* Opens the gate whatever the resume returns: the calls then find the GPU as it is, instead of sleeping for ever. */
+static int nv_rs_pm_system_resume(struct device *dev)
+{
+    int error = nv_rs_pm_do_resume(dev);
+
+    nv_rs_gate_open(dev);
+    return error ? -EIO : 0;
+}
+
 static int nv_rs_pmops_suspend(struct device *dev)
 {
-    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
+    return nv_rs_pm_system_suspend(dev, NV_RS_PM_ACTION_STANDBY);
 }
 
 static int nv_rs_pmops_resume(struct device *dev)
 {
-    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
+    return nv_rs_pm_system_resume(dev);
 }
 
 static int nv_rs_pmops_freeze(struct device *dev)
 {
-    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
+    return nv_rs_pm_system_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
 }
 
 static int nv_rs_pmops_thaw(struct device *dev)
 {
-    (void)dev;
+    /* the image is made; a hibernation that fails from here on gets no other callback before user tasks run */
+    nv_rs_gate_open(dev);
     return 0;
 }
 
@@ -930,7 +960,7 @@ static int nv_rs_pmops_poweroff(struct device *dev)
 
 static int nv_rs_pmops_restore(struct device *dev)
 {
-    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
+    return nv_rs_pm_system_resume(dev);
 }
 
 static int nv_rs_pmops_runtime_resume(struct device *dev);

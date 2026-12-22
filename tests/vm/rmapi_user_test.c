@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -101,6 +102,89 @@ static uint32_t sysmem(int fd, uint32_t client, uint32_t device, uint32_t handle
     memset(m, 0, sizeof *m);
     m->owner = owner; m->type = type; m->flags = 0xc001; m->attr = 0x3a000000; m->size = size;
     return make(fd, client, device, handle, 0x3e, m);
+}
+static int gate(int closed)
+{
+    int fd = open("/sys/module/nv_rs_edu_test/parameters/entry_gate_closed", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t written = write(fd, closed ? "1\n" : "0\n", 2);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return written == 2 ? 0 : -1;
+}
+static int asleep(pid_t pid)
+{
+    char path[64], stat[256], *p;
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, stat, sizeof stat - 1);
+    if (fd >= 0)
+        close(fd);
+    if (n <= 0)
+        return -1;
+    stat[n] = 0;
+    p = strrchr(stat, ')');
+    return p && p[1] == ' ' && (p[2] == 'S' || p[2] == 'D');
+}
+static void on_alarm(int number) { (void)number; }
+/* The entry gate (entry_gate.h): while it is closed an open, an ioctl and a close sleep, a signal ends an ioctl with
+ * EINTR, and all of them go through once it opens. Not counted in `checks`: the recorded results keep their number. */
+static int gate_check(void)
+{
+    struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
+    const struct timespec settle = { 0, 200000000 };
+    const unsigned counted = checks;
+    struct version v;
+    int fd = open(NODE, O_RDWR | O_CLOEXEC), status;
+
+    CHECK(fd >= 0 && gate(1) == 0);
+    CHECK(sigaction(SIGALRM, &interrupt, NULL) == 0);
+    memset(&v, 0, sizeof v);
+    strcpy(v.text, "580.178.04");
+    alarm(1);
+    CHECK(ioctl(fd, ESC(0xd2, sizeof v), &v) == -1 && errno == EINTR);
+    for (int what = 0; what < 3; what++) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            if (what == 0)
+                _exit(open(NODE, O_RDWR | O_CLOEXEC) >= 0 ? 0 : 1);
+            if (what == 1)
+                _exit(ioctl(fd, ESC(0xd2, sizeof v), &v) == 0 ? 0 : 1);
+            int own = -1;
+            if (gate(0) == 0)
+                own = open(NODE, O_RDWR | O_CLOEXEC);
+            if (own < 0 || gate(1) != 0)
+                _exit(1);
+            _exit(close(own) == 0 ? 0 : 1);
+        }
+        nanosleep(&settle, NULL);
+        CHECK(waitpid(pid, &status, WNOHANG) == 0 && asleep(pid) == 1);
+        CHECK(gate(0) == 0);
+        CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(gate(1) == 0);
+    }
+    CHECK(gate(0) == 0);
+    /* eight processes call while the gate closes and opens: no call may fail and no close may time out */
+    pid_t busy[8];
+    for (int i = 0; i < 8; i++) {
+        CHECK((busy[i] = fork()) >= 0);
+        if (!busy[i]) {
+            for (int n = 0; n < 4000; n++)
+                if (ioctl(fd, ESC(0xd2, sizeof v), &v) != 0)
+                    _exit(1);
+            _exit(0);
+        }
+    }
+    for (int n = 0; n < 200; n++)
+        CHECK(gate(1) == 0 && gate(0) == 0);
+    for (int i = 0; i < 8; i++)
+        CHECK(waitpid(busy[i], &status, 0) == busy[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(close(fd) == 0);
+    checks = counted;
+    return 0;
 }
 static uint8_t pattern(unsigned page) { return (uint8_t)(page * 7 + 1); }
 /* Compare the same native mapping context and pages within the same guest.
@@ -293,6 +377,8 @@ int main(void)
         emit("NV_RS_VM_RMAPI_FAIL expected a KVM or TCG CPU");
         return 1;
     }
+    if (gate_check())
+        return 1;
 
     CHECK(sizeof(struct nvos64) == 48 && sizeof(struct nvos21) == 32 && sizeof(struct nvos54) == 32);
     CHECK(sizeof(struct card) == 72 && sizeof(struct version) == 72 && sizeof build == 40);
