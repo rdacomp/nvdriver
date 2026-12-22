@@ -6255,6 +6255,8 @@ fn retire_page_trees(
 mod tests {
     use super::*;
 
+    mod managed_coverage;
+
     std::thread_local! {
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static PAGES_VEC_GROW_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
