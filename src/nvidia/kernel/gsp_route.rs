@@ -1326,6 +1326,9 @@ fn drop_mirror_slot(
     if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
         gpu_nice.remove_object(client, e.object);
     }
+    if e.class == 0x2080 {
+        clear_nonstall_actions(|a| a.client == client && a.gpu == e.gpu && a.source == e.object);
+    }
     let mut unconfirmed_zbc_fallback = false;
     if e.class == 0x9096 && e.zbc_mutated {
         if release_fw {
@@ -1540,6 +1543,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
             clear_mirror_slot(i);
         }
     }
+    clear_nonstall_actions(|a| a.gpu == gpu);
     match gpu_nice {
         Some(tbl) => tbl.clear_gpu_scheduling(gpu),
         None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
@@ -3630,6 +3634,9 @@ pub(crate) fn pre(
             return None;
         }
     };
+    if cmd == 0x2080_0301 && m.class == 0x2080 {
+        note_host_event_action(client, m.gpu, object, params);
+    }
     if cmd == 0x2080_0130 && m.class == 0x2080 {
         sync_compute_mode_rules(g, params);
     } else {
@@ -7759,14 +7766,66 @@ fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
         .map_or(2, |e| e.action)
 }
 
+/// `NV2080_NOTIFIERS_NVPCF_EVENTS`: CPU-RM posts it when the ACPI NVPCF device notifies (`rm_acpi_nvpcf_notify`).
+const NOTIFIER_NVPCF_EVENTS: u32 = 177;
+
+/// CPU-RM's `notifyActions` entry for a notifier it posts itself, kept once GSP-RM accepted the
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (`subdeviceCtrlCmdEventSetNotification_IMPL`).
+fn note_host_event_action(client: u32, gpu: u32, subdevice: u32, params: &[u8]) {
+    if params.len() >= 8 && rd(params, 0) == NOTIFIER_NVPCF_EVENTS {
+        set_nonstall_action(client, gpu, subdevice, NOTIFIER_NVPCF_EVENTS, rd(params, 4));
+    }
+}
+
+/// `gpuNotifySubDeviceEvent(gpumgrGetGpu(0), NV2080_NOTIFIERS_NVPCF_EVENTS)`: every armed subdevice of the first GPU
+/// posts its events of that index, and a SINGLE action disarms. The caller holds the RM API node's lock.
+pub(crate) fn post_nvpcf_events(node: &Node) {
+    let Some(gpu) = ga10x::first_gpu_id() else {
+        return;
+    };
+    let Some(g) = ga10x::get(gpu) else {
+        return;
+    };
+    let events = &node.classes.events;
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
+    let (mut ring_full, mut queued) = (false, false);
+    for a in table.iter_mut() {
+        if !a.used || a.gpu != gpu || a.ev_idx != NOTIFIER_NVPCF_EVENTS || a.action == 0 {
+            continue;
+        }
+        for e in events.events.iter().flatten() {
+            if e.gpu_id == gpu
+                && e.client == a.client
+                && e.source == a.source
+                && (e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK)
+                    == NOTIFIER_NVPCF_EVENTS
+            {
+                let _ = deliver_matched_event(g, gpu, events, e, 0, &mut ring_full, &mut queued);
+            }
+        }
+        if a.action == 1 {
+            a.action = 0;
+            NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if queued || ring_full {
+        schedule_events_later();
+    }
+}
+
 /// Drops the nonstall action records of `client`, but only on the GPUs this session was authorized
 /// on. The handle alone is not an identity: after it is reused by a session on another GPU, clearing
 /// by number would wipe that session's records while leaving its firmware state untouched.
 fn clear_nonstall_actions_client(client: u32, authorized: &[u32]) {
+    clear_nonstall_actions(|e| e.client == client && authorized.contains(&e.gpu));
+}
+
+/// Drops the action records `gone` selects, as their subdevice's `notifyActions` go with it.
+fn clear_nonstall_actions(gone: impl Fn(&NonstallAction) -> bool) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     let mut changed = false;
     for e in table.iter_mut() {
-        if e.used && e.client == client && authorized.contains(&e.gpu) {
+        if e.used && gone(e) {
             *e = EMPTY_NONSTALL_ACTION;
             changed = true;
         }
@@ -18308,6 +18367,86 @@ mod tests {
             })
             .unwrap();
         classes.context_dma_object_id(client, handle).unwrap()
+    }
+
+    #[test]
+    fn nvpcf_notify_posts_armed_subdevice_events_and_single_disarms() {
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
+
+        let gpu = 1u32;
+        let (client, other) = (0xc1d0_0099u32, 0xc1d0_009au32);
+        let (sub, other_sub) = (0xceef_0000u32, 0xceef_0001u32);
+        let (file, other_file) = (0xbbbb_0001u64, 0xbbbb_0002u64);
+        let mut node = Node::new();
+        for (c, fd, f) in [(client, 20u32, file), (other, 21, other_file)] {
+            let mut esc = [0u8; 16];
+            wr(&mut esc, 0, c);
+            wr(&mut esc, 4, 0x0080_0001);
+            wr(&mut esc, 8, fd);
+            node.classes.events.alloc_os_event(f, &mut esc).unwrap();
+        }
+        let lookup = |_src: u32| Some((Source::Subdevice, gpu));
+        for (c, h, src, idx, fd) in [
+            (client, 0x6001_0001u32, sub, NOTIFIER_NVPCF_EVENTS, 20u32),
+            (client, 0x6001_0002, sub, 33, 20),
+            (other, 0x6001_0003, other_sub, NOTIFIER_NVPCF_EVENTS, 21),
+        ] {
+            let mut p = [0u8; 24];
+            wr(&mut p, 0, c);
+            wr(&mut p, 4, src);
+            wr(&mut p, 8, CLASS_OS_EVENT);
+            wr(&mut p, 12, idx);
+            wr(&mut p, 16, fd);
+            let mut req = Request {
+                client: c,
+                handle: h,
+                class: CLASS_OS_EVENT,
+                kernel: false,
+                kernel_cb_ex: None,
+                params: &mut p,
+            };
+            assert_eq!(node.classes.events.construct(&mut req, &lookup).0, 0);
+        }
+        let arm = |c: u32, s: u32, action: u32| {
+            let mut params = [0u8; 20];
+            wr(&mut params, 0, NOTIFIER_NVPCF_EVENTS);
+            wr(&mut params, 4, action);
+            note_host_event_action(c, gpu, s, &params);
+        };
+        let _ = take_posted_event_data();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                // Nothing armed: the notify posts nothing.
+                post_nvpcf_events(&node);
+                assert!(take_posted_event_data().is_empty());
+                // SINGLE: one post of the armed subdevice's index-177 event, then disarmed.
+                arm(client, sub, 1);
+                post_nvpcf_events(&node);
+                assert_eq!(
+                    take_posted_event_data(),
+                    std::vec![(file, 0x6001_0001, NOTIFIER_NVPCF_EVENTS, 0, 0)]
+                );
+                post_nvpcf_events(&node);
+                assert!(take_posted_event_data().is_empty());
+                // REPEAT stays armed across notifies.
+                arm(client, sub, 2);
+                post_nvpcf_events(&node);
+                post_nvpcf_events(&node);
+                assert_eq!(take_posted_event_data().len(), 2);
+                // Freeing the subdevice drops its action: a same-handle subdevice starts disarmed.
+                let m = Mirror { used: true, gpu, client, parent: client, object: sub, class: 0x2080, ..EMPTY };
+                assert!(add(m));
+                let slot = find_slot(client, sub).unwrap();
+                drop_mirror_slot(&mut nv_rs_core::gpu_nice::GpuNiceTable::new(), None, false, slot, client, m);
+                post_nvpcf_events(&node);
+                assert!(take_posted_event_data().is_empty());
+                // A GPU teardown drops its actions too.
+                arm(client, sub, 2);
+                forget_gpu(gpu, Some(&mut nv_rs_core::gpu_nice::GpuNiceTable::new()));
+                post_nvpcf_events(&node);
+                assert!(take_posted_event_data().is_empty());
+            });
+        });
     }
 
     #[test]
