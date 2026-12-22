@@ -217,6 +217,32 @@ before it starts teardown. If a stock NVIDIA UVM or DRM module conflicts
 with a mounted NVDRIVER alias, arrange a maintenance state with the
 conflicting module or alias absent before running the installer.
 
+The installer's safety and rollback checks are point-in-time checks, not a
+reservation. They verify the current PCI binding, PCI attributes and device
+aliases, but another privileged host operation can change a binding, alias or
+mount after a check and before the following sysfs write, alias publication,
+`nvidia-persistenced` start or rollback bind executes. The checks cannot
+distinguish two physical cards of the same model at the same PCI address
+because the PCI sysfs attributes they compare do not include a unique
+per-device identifier, and an address-based unbind no longer identifies which
+binding it detached once the driver link is gone. Keep GPU clients stopped and
+other privileged PCI, driver, device-node and alias management out of the
+maintenance window from before `./install.sh` snapshots the layout until
+recovery has finished. The installer rechecks restored bindings and device
+nodes before restarting `nvidia-persistenced`, but does not pass a binding
+identity to systemd; keep concurrent PCI management out of that startup as
+well. If the installer reports incomplete recovery or a concurrent change,
+verify the live PCI bindings, device nodes and aliases before restarting GPU
+workloads.
+
+A GP107 binding that received removal preparation stays bound with new runtime
+starts closed until it is unbound and rebound; `prepare_remove` has no undo
+operation, and a quarantined runtime requires a reboot. If another privileged
+operation replaces the binding between the installer's check and its
+`prepare_remove` write, the preparation can apply to the replacement binding.
+Verify which binding was affected, stop GPU clients, and complete its removal
+and rebind before restarting workloads.
+
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
