@@ -19,12 +19,12 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      616
-    ],
-    [
       "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
       600
+    ],
+    [
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
+      520
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -35,19 +35,23 @@
       408
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
-      376
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      408
     ],
     [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       376
     ],
     [
-      "<nv_rs_codegen_audit::vram::VramOwner>::discover",
-      344
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      376
     ],
     [
       "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      360
+    ],
+    [
+      "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
     [
@@ -83,15 +87,11 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
-      280
-    ],
-    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
       280
     ]
   ],
-  "object_sha256": "888081b84bc330a210966fd6dc0f86f7d0ee0fea4849c7b2a0925b0f5975ce6d",
+  "object_sha256": "25cc9dd7c7fca217732d3a3655e2a83f47aaa0c0dba2276a406d7c0eabdb5cf0",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

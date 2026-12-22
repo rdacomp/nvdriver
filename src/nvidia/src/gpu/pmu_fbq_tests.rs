@@ -5306,6 +5306,85 @@ fn a_retired_async_reply_records_its_firmware_status() {
     assert!(scratch.iter().all(|byte| *byte == 0xaa));
 }
 
+/// A stale async completion advances the global retirement count and sets
+/// the last status, but it confirms only its own sequence: the later
+/// request's sequence still has no retired reply.
+#[test]
+fn an_unrelated_async_reply_does_not_confirm_the_posted_sequence() {
+    let (mut model, mut transport) = ready();
+    let mut stale = hshub_update();
+    stale[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut stale), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(1));
+    let mut posted = hshub_update();
+    posted[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut posted), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(2));
+
+    model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
+    model.surface[(LPQ_OFFSET + COMMAND_ELEMENT + REQUEST_OFFSET + 5) as usize] = 1;
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.async_retired(), 1);
+    assert_eq!(transport.last_async_status(), 0);
+    assert_eq!(transport.retired_async_status(1), Some(0));
+    assert_eq!(
+        transport.retired_async_status(2),
+        None,
+        "the stale completion must not confirm the later request"
+    );
+
+    inject_reply(&mut model, 2, 3);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.async_retired(), 2);
+    assert_eq!(transport.retired_async_status(2), Some(1));
+}
+
+/// Posting a reused sequence id clears its earlier completion so a previous
+/// reply cannot answer for the new request.
+#[test]
+fn reusing_an_async_sequence_clears_its_previous_completion() {
+    let (mut model, mut transport) = ready();
+    let mut first = hshub_update();
+    first[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
+    model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.retired_async_status(1), Some(0));
+
+    transport.last_sequence = 0;
+    let mut second = hshub_update();
+    second[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut second), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(1));
+    assert_eq!(transport.retired_async_status(1), None);
+    model.surface[(LPQ_OFFSET + COMMAND_ELEMENT + REQUEST_OFFSET + 5) as usize] = 2;
+    inject_reply(&mut model, 1, 3);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.retired_async_status(1), Some(2));
+}
+
+/// The published sequence is available only after a call that reached the
+/// queue-head doorbell store.
+#[test]
+fn last_published_sequence_tracks_the_posted_request() {
+    let (mut model, mut transport) = ready();
+    assert_eq!(transport.last_published_sequence(), None);
+    let mut request = hshub_update();
+    request[0] = 1;
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(NO_CALLBACK));
+    assert_eq!(transport.last_published_sequence(), None);
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(transport.last_published_sequence(), Some(1));
+}
+
 /// An async reply whose status read fails is already consumed from MSGQ, so
 /// the command memory, ring element and async slot are released anyway.
 #[test]

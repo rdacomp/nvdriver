@@ -19,7 +19,7 @@ use nv_rs_core::gpu::{
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
     gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan,
     gp10x_idle_park, gp10x_mclk_p0, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
-    pmu_level, pmu_ls_start, pmu_pmgr, pmu_unload, pmu_volt,
+    pmu_level, pmu_ls_start, pmu_pmgr, pmu_reply, pmu_unload, pmu_volt,
 };
 
 use super::{
@@ -3544,6 +3544,74 @@ impl HostDividerOps for PmuDividerOps<'_, '_, '_> {
     }
 }
 
+/// Outcome of a posted CLK `0x0d` fn `0x0c` video-client clock update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoClientOutcome {
+    /// The posted sequence retired with firmware status zero: the clock move
+    /// is confirmed.
+    Applied,
+    /// The posted sequence retired with a non-zero firmware status: firmware
+    /// refused the request and the clock did not move.
+    Refused(NvStatus),
+    /// The request was posted but its completion was not confirmed (the rail
+    /// read failed or the matching sequence's reply was not observed), so the
+    /// clock may have moved.
+    Unconfirmed(NvStatus),
+}
+
+impl VideoClientOutcome {
+    /// Whether the posted request leaves the video clock possibly lowered:
+    /// an applied or unconfirmed move keeps the restore obligation, and only
+    /// a confirmed refusal means the clock stayed in place.
+    const fn clock_may_have_moved(self) -> bool {
+        !matches!(self, Self::Refused(_))
+    }
+
+    /// Status that aborts the descending park step, or `None` when the
+    /// request was confirmed applied.
+    const fn abort_status(self) -> Option<NvStatus> {
+        match self {
+            Self::Applied => None,
+            Self::Refused(status) | Self::Unconfirmed(status) => Some(status),
+        }
+    }
+
+    /// The applied outcome as `Result`, keeping a refusal or an unconfirmed
+    /// completion as an error so the caller retains its restore obligation.
+    const fn applied(self) -> Result<(), NvStatus> {
+        match self {
+            Self::Applied => Ok(()),
+            Self::Refused(status) | Self::Unconfirmed(status) => Err(status),
+        }
+    }
+}
+
+/// Whether a successful FLL-only fallback may retire the video-client park
+/// configuration: only when the posted video request was confirmed refused.
+/// An applied or unconfirmed move keeps the video client and its restore
+/// obligation for wake and teardown.
+const fn fallback_clears_video_client(video_requested: bool, video_moved: bool) -> bool {
+    video_requested && !video_moved
+}
+
+/// Outcome of a posted video-client request from its follow-up rail read and
+/// the retired status of that exact sequence. A reply from any other sequence
+/// is not this request's completion, so only the matching sequence can
+/// confirm (`Some(0)`) or refuse (`Some(non-zero)`) the clock move.
+fn video_client_outcome(
+    rail_read: Result<u32, NvStatus>,
+    sequence_reply: Option<u8>,
+) -> VideoClientOutcome {
+    if let Err(status) = rail_read {
+        return VideoClientOutcome::Unconfirmed(status);
+    }
+    match sequence_reply {
+        Some(0) => VideoClientOutcome::Applied,
+        Some(reply) => VideoClientOutcome::Refused(pmu_reply::firmware_status(reply)),
+        None => VideoClientOutcome::Unconfirmed(INVALID_STATE),
+    }
+}
+
 /// Outcome of restoring the nominal video clock after a failed deep-idle
 /// transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3612,7 +3680,7 @@ impl FailedParkVideoOps for PmuVideoRestoreOps<'_, '_, '_> {
     }
 
     fn restore_video(&mut self) -> Result<(), NvStatus> {
-        ClockHardware::set_video_client(self.io, self.transport, self.client, true, 0)
+        ClockHardware::set_video_client(self.io, self.transport, self.client, true, 0)?.applied()
     }
 }
 
@@ -3832,6 +3900,12 @@ impl ClockHardware {
     /// synchronous PMU request (a read-only rail getter), checking the
     /// firmware status.  `restore` selects the P8 nominal clock instead of the
     /// P8 minimum; `transition` is the caller flag byte at +0x18.
+    ///
+    /// The request is posted asynchronously; only the retired reply of that
+    /// exact sequence confirms (`Applied`) or refuses (`Refused`) the clock
+    /// move. A reply from any other sequence, or a failed rail read after the
+    /// post, leaves the outcome `Unconfirmed` so the caller keeps the restore
+    /// obligation. An outer `Err` means the request was not posted.
     #[inline(never)]
     fn set_video_client(
         io: &mut PmuIo<'_, '_>,
@@ -3839,7 +3913,7 @@ impl ClockHardware {
         client: gp107_clock_transition::ParkedVideoClient,
         restore: bool,
         transition: u8,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<VideoClientOutcome, NvStatus> {
         let mut request = [0u8; gp107_clock_transition::CLOCK_CLIENT_REQUEST_BYTES];
         let khz = if restore { client.restore_khz } else { client.target_khz };
         if restore {
@@ -3847,23 +3921,22 @@ impl ClockHardware {
         } else {
             client.park_request(transition, &mut request)?;
         }
-        let retired = transport.async_retired();
         let status = transport.execute(io, &mut request)?;
         if status != NvStatus::OK {
             io.note(0x4c47_02e2, (status.0 << 16) | (khz / 1000));
             return Err(status);
         }
-        BoardGroups::read_logic_voltage(io, transport)?;
-        if transport.async_retired() == retired {
-            io.note(0x4c47_02e2, (0xff00 << 16) | (khz / 1000));
-            return Err(INVALID_STATE);
-        }
-        let reply = transport.last_async_status();
-        io.note(0x4c47_02e2, (u32::from(reply) << 16) | (khz / 1000));
-        if reply != 0 {
-            return Err(INVALID_STATE);
-        }
-        Ok(())
+        let sequence = transport.last_published_sequence();
+        let rail = BoardGroups::read_logic_voltage(io, transport);
+        let reply = match (&rail, sequence) {
+            (Ok(_), Some(sequence)) => transport.retired_async_status(sequence),
+            _ => None,
+        };
+        io.note(
+            0x4c47_02e2,
+            (u32::from(reply.unwrap_or(0xff)) << 16) | (khz / 1000),
+        );
+        Ok(video_client_outcome(rail, reply))
     }
 
     /// Steps the core FLL down from the restored P8 baseline to `deep_idle_point`
@@ -3876,7 +3949,10 @@ impl ClockHardware {
     /// minimum with CLK `0x0d` fn `0x0c` (`_nv020897rm`); the guard then evaluates
     /// the video V/F point at that parked clock. If the video request or the lower
     /// rail is refused, the video clock is restored and the FLL-only fallback point
-    /// (video at the P8 nominal) is entered.
+    /// (video at the P8 nominal) is entered. A posted video request whose completion
+    /// is unconfirmed keeps the video client and the restore obligation so wake and
+    /// teardown still restore the nominal clock; only a confirmed refusal lets the
+    /// fallback retire the video-client configuration.
     ///
     /// The FLL-only target rail is the maximum evaluated V/F point voltage of the
     /// parked domains (GPC at the P8-min clock, MCLK at 405 MHz, video at 405 MHz or
@@ -3933,8 +4009,11 @@ impl ClockHardware {
         let mut video_moved = false;
         let step = (|| {
             if let Some(client) = video {
-                Self::set_video_client(io, transport, client, false, 1)?;
-                video_moved = true;
+                let outcome = Self::set_video_client(io, transport, client, false, 1)?;
+                video_moved = outcome.clock_may_have_moved();
+                if let Some(status) = outcome.abort_status() {
+                    return Err(status);
+                }
             }
             let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                 self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
@@ -4018,10 +4097,12 @@ impl ClockHardware {
                     })();
                     if retried.is_ok() {
                         io.note(0x4c47_02e4, fallback.rail.target_uv);
-                        if video.is_some() && !video_moved {
-                            // The signed PMU refused the video clock client
-                            // (NOT_SUPPORTED on 580.178.04): keep the FLL-only
-                            // point as the deep target so later parks skip it.
+                        if fallback_clears_video_client(video.is_some(), video_moved) {
+                            // The video client is not in use at a lowered clock:
+                            // the signed PMU refused the request (NOT_SUPPORTED
+                            // on 580.178.04), or the nominal clock was confirmed
+                            // restored. Keep the FLL-only point as the deep target
+                            // so later parks skip the video client.
                             self.deep_idle_point = Some(fallback);
                             self.video_client = None;
                         }
@@ -4427,7 +4508,7 @@ impl ClockHardware {
             }
             if video_lowered {
                 if let Some(client) = video_client {
-                    Self::set_video_client(io, transport, client, true, 0)?;
+                    Self::set_video_client(io, transport, client, true, 0)?.applied()?;
                 }
             }
             self.clock_changed = true;
@@ -4700,7 +4781,9 @@ impl ClockHardware {
             self.deep_idle = false;
             if self.video_lowered {
                 if let Some(client) = self.video_client {
-                    match Self::set_video_client(io_ref, transport_ref, client, true, 0) {
+                    match Self::set_video_client(io_ref, transport_ref, client, true, 0)
+                        .and_then(VideoClientOutcome::applied)
+                    {
                         Ok(()) => self.video_lowered = false,
                         Err(status) => {
                             io_ref.note(0x4c47_02e3, status.0);
@@ -7505,6 +7588,72 @@ mod tests {
                 assert_eq!(state.clock_changed, !baseline_recovered);
                 assert_eq!(state.voltage_changed, !baseline_recovered);
             }
+        }
+    }
+
+    #[test]
+    fn video_client_outcome_requires_the_matching_sequence_status() {
+        // Only the matching sequence's retired reply can confirm or refuse the
+        // posted clock move; a missing reply or a failed rail read is
+        // unconfirmed even when another sequence's completion advanced the
+        // transport counters.
+        assert_eq!(
+            video_client_outcome(Ok(693_750), Some(0)),
+            VideoClientOutcome::Applied
+        );
+        assert_eq!(
+            video_client_outcome(Ok(693_750), Some(1)),
+            VideoClientOutcome::Refused(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            video_client_outcome(Ok(693_750), None),
+            VideoClientOutcome::Unconfirmed(INVALID_STATE)
+        );
+        assert_eq!(
+            video_client_outcome(Err(NvStatus(0x997)), Some(0)),
+            VideoClientOutcome::Unconfirmed(NvStatus(0x997)),
+            "a failed rail read leaves the posted request unconfirmed"
+        );
+        assert_eq!(
+            video_client_outcome(Err(NvStatus(0x997)), None),
+            VideoClientOutcome::Unconfirmed(NvStatus(0x997))
+        );
+    }
+
+    #[test]
+    fn video_client_outcome_keeps_the_move_obligation_unless_refused() {
+        let applied = video_client_outcome(Ok(0), Some(0));
+        let refused = video_client_outcome(Ok(0), Some(1));
+        let unconfirmed = video_client_outcome(Ok(0), None);
+
+        assert!(applied.clock_may_have_moved());
+        assert_eq!(applied.abort_status(), None);
+        assert_eq!(applied.applied(), Ok(()));
+
+        assert!(!refused.clock_may_have_moved());
+        assert_eq!(refused.abort_status(), Some(NvStatus::NOT_SUPPORTED));
+        assert_eq!(refused.applied(), Err(NvStatus::NOT_SUPPORTED));
+
+        assert!(
+            unconfirmed.clock_may_have_moved(),
+            "an unconfirmed posted request may have moved the video clock"
+        );
+        assert_eq!(unconfirmed.abort_status(), Some(INVALID_STATE));
+        assert_eq!(unconfirmed.applied(), Err(INVALID_STATE));
+
+        // Only a confirmed refusal lets the FLL-only fallback retire the
+        // video-client configuration; an applied or unconfirmed move keeps
+        // the video client and the restore obligation for wake and teardown.
+        for (outcome, clears, moved) in [
+            (applied, false, true),
+            (refused, true, false),
+            (unconfirmed, false, true),
+        ] {
+            let video_moved = outcome.clock_may_have_moved();
+            assert_eq!(video_moved, moved);
+            assert_eq!(fallback_clears_video_client(true, video_moved), clears);
+            let state = FailedParkState::terminal(video_moved, true);
+            assert_eq!(state.video_lowered, moved);
         }
     }
 
