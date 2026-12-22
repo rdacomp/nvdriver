@@ -25,6 +25,8 @@
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
 #define msecs_to_jiffies(ms) (ms)
+#define jiffies ((unsigned long)now_ms())
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -194,6 +196,21 @@ static void test_closers(void)
     CHECK(nv_rs_gate_enter() == 0);
     nv_rs_gate_exit();
 }
+static void *one_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 400); }
+/* Two closers at once with somebody inside: both give up within one timeout, not one after the other. */
+static void test_shared_timeout(void)
+{
+    pthread_t t[2];
+    void *result;
+    CHECK(nv_rs_gate_enter() == 0);
+    long start_ms = now_ms();
+    CHECK(!pthread_create(&t[0], NULL, one_close, &gpu_a) && !pthread_create(&t[1], NULL, one_close, &gpu_b));
+    for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], &result) && (long)result == -EBUSY);
+    CHECK(now_ms() - start_ms < 700);
+    nv_rs_gate_exit();
+    CHECK(nv_rs_gate_enter() == 0);
+    nv_rs_gate_exit();
+}
 static atomic_bool stop;
 static atomic_long entered;
 static void *hammer(void *arg)
@@ -244,6 +261,7 @@ int main(void)
     test_basic();
     test_sleepers();
     test_closers();
+    test_shared_timeout();
     test_stress();
     nv_rs_gate_destroy();
     puts("entry_gate.c host fixture: PASS");

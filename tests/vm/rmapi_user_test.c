@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <termios.h>
@@ -135,15 +136,20 @@ static int gate_checks(void)
 {
     struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
     const struct timespec tick = { 0, 5000000 };
+    const struct itimerval every = { { 0, 100000 }, { 0, 100000 } }, off = { { 0, 0 }, { 0, 0 } };
     struct version v;
-    int fd = open(NODE, O_RDWR | O_CLOEXEC), status;
+    int fd = open(NODE, O_RDWR | O_CLOEXEC), status, result, error;
 
     CHECK(fd >= 0 && gate(1) == 0);
     CHECK(sigaction(SIGALRM, &interrupt, NULL) == 0);
     memset(&v, 0, sizeof v);
     strcpy(v.text, "580.178.04");
-    alarm(1);
-    CHECK(ioctl(fd, ESC(0xd2, sizeof v), &v) == -1 && errno == EINTR);
+    /* repeated: a single alarm could come before the ioctl sleeps */
+    CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+    result = ioctl(fd, ESC(0xd2, sizeof v), &v);
+    error = errno;
+    CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
+    CHECK(result == -1 && error == EINTR);
     for (int what = 0; what < 3; what++) {
         int ready[2];
         char byte;

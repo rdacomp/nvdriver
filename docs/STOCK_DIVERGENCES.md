@@ -455,8 +455,8 @@ a new entry starts at SD-26.
 - **Stock:** suspend takes `nv_system_pm_lock` for writing (`nv.c`, `nv_set_system_power_state`, 620.73.04) and waits
   for the tasks inside without a limit. Every file operation takes it for reading.
 - **nvdriver:** the same, with one gate for the RM API and UVM files (`entry_gate.h`), but the wait ends after
-  `NV_RS_GATE_DRAIN_MS` (12 s, just above one GSP RPC timeout). The gate then opens again, which can take one RCU
-  grace period more, and the suspend fails with
+  `NV_RS_GATE_DRAIN_MS` (12 s, just above one GSP RPC timeout). GPUs that suspend in parallel share these 12 s.
+  The gate then opens again, which can take one RCU grace period more for each of them, and the suspend fails with
   `-EBUSY`, before anything on the GPU was touched. The gate closes in the device's suspend callback, not in the
   procfs interface nvidia-sleep.sh uses, which nvdriver does not have.
 - **Why:** a GPU reset will close the same gate, and it must be able to give up when a call never returns.

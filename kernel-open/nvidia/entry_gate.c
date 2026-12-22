@@ -91,6 +91,9 @@ static unsigned int nv_rs_gate_slot(const void *closer)
 
 int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
 {
+    /* from here, not from the lock: devices suspending in parallel wait for the same tasks, one after another */
+    const unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+    unsigned long now;
     unsigned int slot;
     int result = 0;
 
@@ -109,8 +112,9 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
         rwsem_acquire(&nv_rs_gate_map, 0, 0, _RET_IP_);
         WRITE_ONCE(nv_rs_gate_closed, true);
         percpu_ref_kill(&nv_rs_gate_ref);
+        now = jiffies;
         if (!wait_event_timeout(nv_rs_gate_empty_wq, percpu_ref_is_zero(&nv_rs_gate_ref),
-                                msecs_to_jiffies(timeout_ms))) {
+                                time_before(now, deadline) ? deadline - now : 0)) {
             nv_rs_gate_reopen();
             result = -EBUSY;
         }
