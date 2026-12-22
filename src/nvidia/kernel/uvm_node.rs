@@ -5095,8 +5095,11 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         SplitTlb::TryLock
     };
     if has_pending_free {
-        // Slots with no per-tree record (e.g. staged directly): try all matching
-        // trees, record any that still fail, and clear the slot if all succeed.
+        // Owner-wide retry: slots with no per-tree record at all (e.g. staged
+        // directly) and fallback slots, whose record set is incomplete by definition,
+        // so a tree that never got a record would otherwise never be retried. Record
+        // any tree that still fails, without duplicating one already on file, and
+        // clear the slot if all succeed.
         {
             let pending = unsafe { &mut *ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS) };
             for idx in 0..ranges.len() {
@@ -5111,12 +5114,12 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 };
                 if !ranges.as_mut_slice()[idx].pending_free
                     || !ranges.as_mut_slice()[idx].unmap_pending
-                    || fallback
-                    || has_record
+                    || (!fallback && has_record)
                 {
                     continue;
                 }
                 let mut all_unmapped = true;
+                let mut record_incomplete = false;
                 for tree in trees.iter_mut() {
                     if tree.active
                         && ranges.as_slice()[idx].matches_tree(tree)
@@ -5124,16 +5127,33 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                     {
                         all_unmapped = false;
                         let tree_id = tree.tree_id;
-                        let _ = pending.push(PendingManagedUnmap {
-                            slot: idx,
-                            tree_id,
-                        });
+                        if pending
+                            .iter()
+                            .any(|rec| rec.slot == idx && rec.tree_id == tree_id)
+                        {
+                            continue;
+                        }
+                        if pending
+                            .push(PendingManagedUnmap {
+                                slot: idx,
+                                tree_id,
+                            })
+                            .is_none()
+                        {
+                            record_incomplete = true;
+                        }
                     }
                 }
+                let slot = &mut ranges.as_mut_slice()[idx];
                 if all_unmapped {
-                    let slot = &mut ranges.as_mut_slice()[idx];
                     slot.unmap_pending = false;
+                    slot.unmap_pending_fallback = false;
                     slot.base = 0;
+                } else {
+                    // Stay in the owner-wide path only while some owed unmap is
+                    // unrecorded; once every failure is recorded, the per-tree
+                    // passes govern and the aggregate recompute applies.
+                    slot.unmap_pending_fallback = record_incomplete;
                 }
             }
         }
@@ -5145,7 +5165,10 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 let Some(range) = ranges_ro.as_slice().get(rec.slot) else {
                     return false;
                 };
-                if !range.pending_free || !range.unmap_pending || range.closed_owner != 0 {
+                // A closed owner does not discard the removal obligation: the tree is
+                // kept precisely because the GPU may still walk it, so retry until the
+                // exact tree unmaps the range or retires (leaving no active match).
+                if !range.pending_free || !range.unmap_pending {
                     return false;
                 }
                 let total_len = (range.pages as u64).saturating_mul(PAGE_4K);
@@ -7999,6 +8022,133 @@ mod tests {
         for tree in trees.as_mut_slice() {
             if tree.active {
                 tree.destroy(&mut pools);
+            }
+        }
+        trees.clear_and_free();
+    }
+
+    /// #2258 review: a slot whose per-tree record allocation failed at free time stays in
+    /// the owner-wide path. The drain must retry its unmaps and clear the slot once they
+    /// succeed, or `unmap_pending` never clears and its backing is pinned forever.
+    #[test]
+    fn fallback_pending_slot_recovers_via_owner_wide_retry() {
+        let _guard = PageTreesTestGuard::lock();
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 1;
+        tree.tree_id = 111;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let cpu_pages =
+            unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>()) }.cast::<*mut c_void>();
+        let (mut phys, mut cpu) = (0, ptr::null_mut());
+        assert_eq!(unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) }, 0);
+        unsafe { cpu_pages.write(cpu) };
+        let slot = ranges
+            .push(ManagedRange {
+                active: false,
+                pending_free: true,
+                unmap_pending: true,
+                unmap_pending_fallback: true,
+                owner: 1,
+                closed_owner: 0,
+                base: 0x2_0000_0000,
+                pages: 1,
+                cpu_pages,
+            })
+            .unwrap();
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        unsafe { nv_rs_uvm_drain_deferred_frees() };
+        // The owner-wide retry unmapped the tree, cleared both pending flags, and the
+        // backing was freed in the same drain.
+        let done = ranges.as_slice()[slot];
+        assert!(!done.pending_free);
+        assert!(!done.unmap_pending);
+        assert!(!done.unmap_pending_fallback);
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        ranges.clear_and_free();
+        let mut pools = SemaphorePoolTable::new();
+        for tree in trees.as_mut_slice() {
+            if tree.active {
+                tree.destroy(&mut pools);
+            }
+        }
+        trees.clear_and_free();
+    }
+
+    /// #2258 review: a pending unmap owed by a kept tree of a closed file must be retried,
+    /// not dropped when the slot takes its `closed_owner` identity. Dropping it cleared
+    /// `unmap_pending` and freed the backing while the tree still mapped it.
+    #[test]
+    fn closed_owner_pending_unmap_is_retried_not_dropped() {
+        let _guard = PageTreesTestGuard::lock();
+        let _tlb = TlbInvalidateGuard::completes();
+        const GPU: u32 = 9;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        // A kept tree of a closed file holding a live 2 MiB leaf over the range: the
+        // deferred unmap must clear it before the backing can go.
+        let (mut kept, mut pools) = tree_with_vid_2m(GPU, 0x2_0000_0000, pte_2m(0x20_0000));
+        kept.owner = KEPT_OWNER;
+        kept.closed_owner = 7;
+        kept.tree_id = 207;
+        assert_eq!(trees.push(kept), Some(0));
+        let cpu_pages = unsafe {
+            nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>() * 512)
+        }
+        .cast::<*mut c_void>();
+        let slot = ranges
+            .push(ManagedRange {
+                active: false,
+                pending_free: true,
+                unmap_pending: true,
+                unmap_pending_fallback: false,
+                owner: KEPT_OWNER,
+                closed_owner: 7,
+                base: 0x2_0000_0000,
+                pages: 512,
+                cpu_pages,
+            })
+            .unwrap();
+        unsafe {
+            (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS))
+                .push(PendingManagedUnmap {
+                    slot,
+                    tree_id: 207,
+                })
+                .unwrap();
+        }
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        // The flush confirms but the page-table write fails: the retry must keep the
+        // record and the pending flags, not free the backing the kept tree still maps.
+        fake_vid_mem::with(|fake| fake.fail_writes = true);
+        unsafe { nv_rs_uvm_drain_deferred_frees() };
+        assert!(ranges.as_slice()[slot].pending_free);
+        assert!(ranges.as_slice()[slot].unmap_pending);
+        assert!(unsafe {
+            (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS))
+                .iter()
+                .any(|rec| rec.slot == slot && rec.tree_id == 207)
+        });
+        // With writes working again, the next drain completes the unmap and frees.
+        fake_vid_mem::with(|fake| fake.fail_writes = false);
+        unsafe { nv_rs_uvm_drain_deferred_frees() };
+        assert!(!ranges.as_slice()[slot].pending_free);
+        assert!(unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).is_empty() });
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        ranges.clear_and_free();
+        for tree in trees.as_mut_slice() {
+            if tree.active {
+                unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
             }
         }
         trees.clear_and_free();
