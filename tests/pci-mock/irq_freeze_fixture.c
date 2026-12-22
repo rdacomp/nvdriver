@@ -1,7 +1,25 @@
 /* Host fixture exercising the BAR0/BAR2/BAR1-WC freeze fence against IRQ-context and BAR MMIO. */
 #define NV_RS_PCI_HOST_FIXTURE
+/* A BAR1 WC window above one 2 MiB chunk, so a batch can cross chunks. */
+#define NV_RS_PCI_MOCK_MMIO_DWORDS (0x210000 / 4)
+/* The host cond_resched is empty, so this fixture supplies the reschedule hook
+ * the multi-chunk BAR1 WC test uses to freeze between chunks. */
+static void nv_rs_fixture_cond_resched(void);
+#define NV_RS_PCI_MOCK_COND_RESCHED 1
+#define cond_resched nv_rs_fixture_cond_resched
 #include "../../kernel-open/nvidia/pci_adapter.c"
+#undef cond_resched
 #include <stdio.h>
+
+static struct nv_rs_pci *freeze_lease;
+static unsigned int freeze_events;
+static void nv_rs_fixture_cond_resched(void)
+{
+    if (freeze_lease) {
+        freeze_events++;
+        nv_rs_pci_set_bar0_frozen(freeze_lease, true);
+    }
+}
 
 static struct pci_driver own = {"nvidia_rs"};
 static unsigned int checks;
@@ -108,6 +126,29 @@ int main(void)
     CHECK(!nv_rs_pci_bar1_wc_read64(lease, 0, &value64));
     CHECK(value64 == 0x405);
     nv_rs_pci_bar2_unmap(lease);
+
+    /* A BAR1 WC batch spanning two 2 MiB chunks rechecks the freeze before
+     * each chunk: a freeze landing between chunks refuses the rest without
+     * writing the second chunk. */
+    {
+        u32 chunk_qwords = NV_RS_BAR1_WC_CHUNK_QWORDS;
+        u32 count = chunk_qwords + 1;
+        u64 *big = calloc(count, sizeof *big);
+        CHECK(big != NULL);
+        big[0] = 0x0102030405060708ULL;
+        big[chunk_qwords] = 0x1112131415161718ULL;
+        before = mmio_writes;
+        freeze_lease = lease;
+        CHECK(nv_rs_pci_bar1_wc_write64_batch(lease, 0, big, count) == -ENODEV);
+        freeze_lease = NULL;
+        CHECK(freeze_events == 1);
+        CHECK(lease->bar0_frozen);
+        CHECK(mmio_writes == before + (unsigned int)chunk_qwords * 2);
+        CHECK(mmio[0] == 0x05060708 && mmio[1] == 0x01020304);
+        CHECK(mmio[chunk_qwords * 2] == 0 && mmio[chunk_qwords * 2 + 1] == 0);
+        free(big);
+        nv_rs_pci_set_bar0_frozen(lease, false);
+    }
 
     nv_rs_pci_put(lease);
     printf("irq-freeze checks=%u\n", checks);
