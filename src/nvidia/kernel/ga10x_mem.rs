@@ -3018,6 +3018,13 @@ mod tests {
             let flushes = fb_flushes();
             g.republish_restored(0x1000, f, i);
             assert_eq!((fb_flushes(), invalidates()), (flushes, 2));
+            // stuck invalidate: the flush is repeated, the invalidate is not (counted with the GPU idle again)
+            set_stuck(fw::VF_MMU_INVALIDATE);
+            let (f, i, r) = g.downgrade_flush_steps(0x1000);
+            assert_eq!((f, i, r), (true, false, Err(ETIMEDOUT)));
+            set_stuck(0);
+            g.republish_restored(0x1000, f, i);
+            assert_eq!((fb_flushes(), invalidates()), (1, 0));
             // nothing stuck: every step ran once
             set_stuck(0);
             assert_eq!(g.downgrade_flush_steps(0x1000), (true, true, Ok(())));
