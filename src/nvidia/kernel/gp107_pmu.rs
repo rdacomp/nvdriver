@@ -2801,13 +2801,20 @@ impl Session {
         } else {
             restored
         };
+        // A video park whose restore did not complete (including an unretired
+        // CLK 0x0d async reply) selects the baseline-readback and
+        // conditional-reset teardown branch instead of propagating the error.
+        let video_restore_pending = hardware.video_lowered;
         let mut ctx = (&mut io, &mut self.transport, &*hardware);
         let stop = gp10x_mclk_p0::finish_gp102_teardown(
             &mut ctx,
             restored,
-            |(_, transport, _)| gp10x_mclk_p0::TransportStatus {
-                failed: transport.has_failed(),
-                unretired_reply: transport.has_unretired_reply(),
+            |(_, transport, _)| {
+                gp102_teardown_transport_status(
+                    transport.has_failed(),
+                    transport.has_unretired_reply(),
+                    video_restore_pending,
+                )
             },
             |(io, transport, _)| BoardGroups::set_vfe_active(io, transport, false),
             |(io, _, hardware)| hardware.verify_baseline_readback(io),
@@ -3381,6 +3388,19 @@ impl FailedParkState {
     }
 }
 
+/// Whether `restore_gp102` raises the baseline rail before the delegated MCLK
+/// and clock restore. The early voltage-before-frequency raise applies only to
+/// an unlatched restore from a parked host divider: a latched MCLK failure makes
+/// the delegated restore reject with INVALID_STATE before touching hardware, so
+/// the latch's prohibition on rail transitions wins.
+const fn early_baseline_rail_restore(
+    restoring_from_deep: bool,
+    host_divider_parked: bool,
+    mclk_restore_failed: bool,
+) -> bool {
+    restoring_from_deep && host_divider_parked && !mclk_restore_failed
+}
+
 /// Whether the baseline FLL restore must use the ascending order: the FLLs are
 /// at a verified deep-idle point below the baseline, or a descending request
 /// left them below it without a verified baseline recovery. `deep_idle` is
@@ -3394,6 +3414,22 @@ const fn restore_fll_ascending(deep_idle: bool, upward_restore_pending: bool) ->
 /// still owns it: the restore path must put the nominal video clock back.
 const fn pending_video_restore(video_lowered: bool, deep_idle: bool) -> bool {
     video_lowered && !deep_idle
+}
+
+/// Transport state passed to the GP102 teardown decision. A posted video
+/// transition whose restore is still pending after `restore` failed (for
+/// example an unretired CLK 0x0d async reply) selects the baseline-readback
+/// and conditional-reset branch instead of propagating the error on a
+/// transport that has not marked itself failed.
+const fn gp102_teardown_transport_status(
+    failed: bool,
+    unretired_reply: bool,
+    video_restore_pending: bool,
+) -> gp10x_mclk_p0::TransportStatus {
+    gp10x_mclk_p0::TransportStatus {
+        failed,
+        unretired_reply: unretired_reply || video_restore_pending,
+    }
 }
 
 /// True when the host divider is parked and no deep-idle park still owns it:
@@ -4766,7 +4802,11 @@ impl ClockHardware {
         // request's ascending order only orders the host clock domains, so raise and
         // settle the rail first; the baseline FLL request then cannot run under the
         // parked rail. (The GTX 1080 Ti refuses that step, so its park is at baseline.)
-        if restoring_from_deep && self.host_divider_parked {
+        if early_baseline_rail_restore(
+            restoring_from_deep,
+            self.host_divider_parked,
+            self.mclk_restore_failed,
+        ) {
             let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                 self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
             let mut voltage_set = false;
@@ -7630,6 +7670,20 @@ mod tests {
     }
 
     #[test]
+    fn latched_mclk_failure_skips_the_early_divider_rail_raise() {
+        assert!(
+            early_baseline_rail_restore(true, true, false),
+            "an unlatched divider park still raises the baseline rail before the FLLs"
+        );
+        assert!(
+            !early_baseline_rail_restore(true, true, true),
+            "a latched MCLK failure leaves the delegated restore to reject without a rail transition"
+        );
+        assert!(!early_baseline_rail_restore(false, true, false));
+        assert!(!early_baseline_rail_restore(true, false, false));
+    }
+
+    #[test]
     fn failed_park_terminal_state_keeps_the_video_flag_for_wake_and_teardown() {
         for video_moved in [false, true] {
             for baseline_recovered in [false, true] {
@@ -7766,6 +7820,55 @@ mod tests {
         assert!(gp107_boost::settle_retry_budget(Ok(()), &mut retries).is_ok());
         assert_eq!(retries, 0);
         assert!(!rollback_can_retry(true, 0));
+    }
+
+    #[test]
+    fn gp102_teardown_recovers_from_an_unconfirmed_video_restore() {
+        let pending = gp102_teardown_transport_status(false, false, true);
+        assert!(pending.unusable());
+        let mut events = [""; 2];
+        let mut count = 0usize;
+        let stop = gp10x_mclk_p0::finish_gp102_teardown(
+            &mut (&mut events, &mut count),
+            Err(INVALID_STATE),
+            |_| pending,
+            |(events, count)| {
+                events[**count] = "vfe";
+                **count += 1;
+                Err(INVALID_STATE)
+            },
+            |(events, count)| {
+                events[**count] = "readback";
+                **count += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stop, Ok(gp10x_mclk_p0::TeardownStop::ResetOnStop));
+        assert_eq!(&events[..count], &["readback"]);
+
+        // An unretired async reply alone is also unusable; a failed restore
+        // on a healthy transport with no pending video restore still errors.
+        assert!(gp102_teardown_transport_status(false, true, false).unusable());
+        let healthy = gp102_teardown_transport_status(false, false, false);
+        assert!(!healthy.unusable());
+        let mut count = 0usize;
+        let stop = gp10x_mclk_p0::finish_gp102_teardown(
+            &mut (&mut events, &mut count),
+            Err(INVALID_STATE),
+            |_| healthy,
+            |(events, count)| {
+                events[**count] = "vfe";
+                **count += 1;
+                Ok(())
+            },
+            |(events, count)| {
+                events[**count] = "readback";
+                **count += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stop, Err(INVALID_STATE));
+        assert_eq!(count, 0);
     }
 
     #[test]

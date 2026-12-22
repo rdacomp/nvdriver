@@ -839,17 +839,114 @@ class TestBindDevNodesArguments(unittest.TestCase):
             self.assertNotIn(f"/{name}", calls)
 
     def test_rejects_invalid_arguments_before_device_operations(self):
+        valid_pin = "nvidia0=0000:01:00.0,0:1,0x10de:0x1b06:0x10de:0x1040,0"
         for args in (
             ["--bind", "extra"], ["--unbind", "--help"], ["--unbind", "extra"],
             ["--help", "extra"], ["-h", "extra"], ["--bogus"], [""],
             ["--bind", "--only", "../nvidia0"], ["--unbind", "--only", "nvidia01"],
             ["--bind", "--only", "nvidia0", "nvidia0"], ["--list-bound", "--only"],
+            ["--bind", "--only", "nvidia0", "--pin", "bad"],
+            ["--bind", "--only", "nvidia0", "--pin", "nvidiactl=0000:01:00.0,0:1,0x10de:0x1b06:0x10de:0x1040,0"],
+            ["--bind", "--only", "nvidia0", "--pin", "nvidia0=0000:01:00.0,0:1,0x10de:0x1b06:0x10de:0x1040,1"],
+            ["--bind", "--only", "nvidia0", "--pin", "nvidia1=0000:01:00.0,0:1,0x10de:0x1b06:0x10de:0x1040,1"],
+            ["--bind", "--only", "nvidia0", "--pin", valid_pin, "--pin", valid_pin],
+            ["--unbind", "--only", "nvidia0", "--pin", valid_pin],
         ):
             with self.subTest(args=args):
                 proc, calls = self.run_script(args)
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn("Usage:", proc.stderr)
                 self.assertEqual(calls, "")
+
+    def run_pinned_bind(self, *, binding_override=None, pci_override=None,
+                        info_minor="0", sysfs_dev_override=None,
+                        binding_present=True, node_present=True):
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev", "sys", "proc", "bin"):
+                (root / name).mkdir()
+            (root / "sys/module/nvidia_rs").mkdir(parents=True)
+            bdf = "0000:01:00.0"
+            link = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
+            link.mkdir(parents=True)
+            link_stat = os.stat(link)
+            if not binding_present:
+                link.rmdir()
+            device = root / "sys/bus/pci/devices" / bdf
+            device.mkdir(parents=True)
+            (device / "vendor").write_text("0x10de\n")
+            (device / "device").write_text("0x1b06\n")
+            (device / "subsystem_vendor").write_text("0x10de\n")
+            (device / "subsystem_device").write_text("0x1040\n")
+            info = root / "proc/driver/nvidia/gpus" / bdf
+            info.mkdir(parents=True)
+            (info / "information").write_text(
+                f"Bus Location: \t {bdf}\nDevice Minor: \t {info_minor}\n"
+            )
+            node = root / "dev/nvidia-rs-rmapi-gpu0"
+            if node_present:
+                node.touch()
+            # A regular file stands in for the character device, so its st_rdev is 0:0.
+            sysfs_dev = sysfs_dev_override if sysfs_dev_override is not None else "0:0"
+            misc = root / "sys/class/misc/nvidia-rs-rmapi-gpu0"
+            misc.mkdir(parents=True)
+            (misc / "dev").write_text(f"{sysfs_dev}\n")
+            # Regular files stand in for char devices so preflight and pin checks run.
+            source = sandboxed_bind_script(root)
+            source = source.replace("[ ! -c ", "[ ! -f ").replace("[ -c ", "[ -f ")
+            script = root / "bind_dev_nodes.sh"
+            script.write_text(source)
+            log = root / "commands.log"
+            for name in ("mountpoint", "mount", "umount"):
+                status = 1 if name == "mountpoint" else 0
+                command = root / "bin" / name
+                command.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    f'exit {status}\n'
+                )
+                command.chmod(0o755)
+            binding = (binding_override if binding_override is not None else
+                       f"{link_stat.st_dev}:{link_stat.st_ino}")
+            pci = pci_override
+            if pci is None:
+                pci = "0x10de:0x1b06:0x10de:0x1040"
+            env = os.environ.copy()
+            env.pop("NV_RS_BIND_ALLOW_NONHOST_NS", None)
+            env.update(PATH=f"{root / 'bin'}:/usr/bin:/bin",
+                       NODE_COMMAND_LOG=str(log))
+            proc = subprocess.run(
+                [bash, str(script), "--bind", "--only", "nvidia0",
+                 "--pin", f"nvidia0={bdf},{binding},{pci},0"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            calls = log.read_text() if log.exists() else ""
+            return proc, calls
+
+    def test_pinned_alias_binds_only_the_verified_gpu_instance(self):
+        proc, calls = self.run_pinned_bind()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("mount --bind", calls)
+        self.assertIn("nvidia-rs-rmapi-gpu0", calls)
+        self.assertIn("nvidia0", calls)
+
+    def test_pinned_alias_refuses_a_successor_binding_or_device(self):
+        for kwargs, message in (
+            ({"binding_override": "0:999999"}, "changed since the rollback snapshot"),
+            ({"pci_override": "0x10de:0x1b80:0x10de:0x1040"}, "PCI device at 0000:01:00.0 changed"),
+            ({"info_minor": "1"}, "no longer owns GPU minor 0"),
+            ({"sysfs_dev_override": "10:200"}, "does not match its device node"),
+            ({"binding_present": False}, "no PCI binding at 0000:01:00.0"),
+            ({"node_present": False}, "cannot restore selected alias nvidia0"),
+        ):
+            with self.subTest(message=message):
+                proc, calls = self.run_pinned_bind(**kwargs)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(message, proc.stderr)
+                self.assertNotIn("mount --bind", calls)
 
     def test_help_exits_before_device_checks(self):
         for args in (["--help"], ["-h"]):

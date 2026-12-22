@@ -5376,6 +5376,39 @@ fn an_async_request_returns_after_posting_and_retires_on_its_reply() {
     assert_eq!(request[5], 0);
 }
 
+/// A posted async request is reported as an unretired reply until the message
+/// loop retires its sequence; shutdown drops outstanding reservations.
+#[test]
+fn a_posted_async_request_is_unretired_until_its_reply_retires() {
+    let (mut model, mut transport) = ready();
+    assert!(!transport.has_unretired_reply());
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert!(
+        transport.has_unretired_reply(),
+        "the posted async transition has no retired reply yet"
+    );
+
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0xaau8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(
+        !transport.has_unretired_reply(),
+        "retiring the matching sequence clears the predicate"
+    );
+
+    let mut second = hshub_update();
+    second[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut second), Ok(NvStatus::OK));
+    assert!(transport.has_unretired_reply());
+    transport.shut_down();
+    assert!(!transport.has_unretired_reply());
+}
+
 /// The async reply's firmware status byte is recorded without copying the
 /// rest of the payload into the caller's buffer.
 #[test]

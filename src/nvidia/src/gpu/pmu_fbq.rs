@@ -1094,9 +1094,11 @@ impl Transport {
         io.halted().inspect_err(|_| self.failed = true)
     }
 
-    /// Firmware replied, but the host has not confirmed command retirement.
+    /// Returns whether a posted asynchronous request (such as a video-client
+    /// clock transition) still has an unretired reply. Its async slot stays
+    /// reserved until the message loop retires the matching sequence.
     pub fn has_unretired_reply(&self) -> bool {
-        false
+        self.async_slots.iter().any(|&slot| slot != 0)
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side

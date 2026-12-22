@@ -539,7 +539,7 @@ reload_module() {
 }
 restore_gpu_binding() {
   local dev=$1 minor=$2 bdf=${1##*/} driver=${1%/*}
-  local attempt attempts=5 next_minor actual_minor
+  local attempt attempts=5 next_minor actual_minor verified_binding after_binding
   # Legacy PF probe can be rejected while deferred teardown drains.
   for ((attempt=1; attempt<=attempts; attempt++)); do
     if [ -e "$dev" ]; then
@@ -580,7 +580,12 @@ restore_gpu_binding() {
     return 1
   fi
   # Accept the saved minor and alias layout only while the snapshotted device
-  # is still behind the new binding.
+  # is still behind the new binding. The new binding link identifies this
+  # rebound instance for alias publication.
+  if ! verified_binding=$(binding_identity "$dev"); then
+    echo "Could not identify the restored PCI binding for $bdf." >&2
+    return 3
+  fi
   if ! pci_device_matches_snapshot "$bdf"; then
     echo "PCI device at $bdf changed since the rollback snapshot while binding it. Not restoring its saved minor or alias layout." >&2
     return 3
@@ -596,6 +601,11 @@ restore_gpu_binding() {
     echo "PCI bind assigned GPU minor $actual_minor to $bdf, expected $minor. Check the bindings before restarting workloads." >&2
     return 1
   fi
+  if ! after_binding=$(binding_identity "$dev") || [ "$after_binding" != "$verified_binding" ]; then
+    echo "PCI binding at $bdf changed while verifying it. Not restoring its saved minor or alias layout." >&2
+    return 3
+  fi
+  verified_bindings[$dev]=$verified_binding
   echo "Rebound device $bdf." >&2
 }
 # prepare_remove logs this when a stopped GP107 runtime is quarantined.
@@ -620,7 +630,9 @@ restore_prepared_devices() {
   local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
   local layout_conflict=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
-  local -A restore_by_minor=() draining_prepared=() layout_changed=()
+  local alias_pins=() alias_bind_args=()
+  local expected_binding current_binding
+  local -A restore_by_minor=() draining_prepared=() layout_changed=() verified_bindings=()
   if ! loaded=$(lsmod); then
     echo "Could not check which modules remain loaded. Verify driver state before restarting workloads." >&2
     return
@@ -796,13 +808,40 @@ restore_prepared_devices() {
       echo "Could not verify the surviving mount at /dev/$alias. Rollback is incomplete." >&2
       nodes_ok=0
     elif [ -z "$mounted_alias" ]; then
+      case "$alias" in
+        nvidia[0-9]*)
+          if [ -z "$bdf" ] || [ -z "${saved_pci_identities[$bdf]:-}" ]; then
+            echo "Could not pin /dev/$alias to its verified PCI device. Rollback is incomplete." >&2
+            nodes_ok=0
+            continue
+          fi
+          if [ -n "${verified_bindings[$alias_dev]:-}" ]; then
+            expected_binding=${verified_bindings[$alias_dev]}
+          elif binding_matches_snapshot "$alias_dev"; then
+            expected_binding=${saved_bindings[$alias_dev]:-}
+          else
+            expected_binding=
+          fi
+          if [ -z "$expected_binding" ] ||
+             ! current_binding=$(binding_identity "$alias_dev") ||
+             [ "$current_binding" != "$expected_binding" ]; then
+            echo "Could not pin /dev/$alias: the PCI binding at $bdf changed since it was verified." >&2
+            nodes_ok=0
+            continue
+          fi
+          alias_pins+=("$alias=$bdf,$expected_binding,${saved_pci_identities[$bdf]},${alias#nvidia}") ;;
+      esac
       aliases_to_restore+=("$alias")
     fi
   done
   if [ "${#aliases_to_restore[@]}" -ne 0 ]; then
+    alias_bind_args=(--bind --only "${aliases_to_restore[@]}")
+    if [ "${#alias_pins[@]}" -ne 0 ]; then
+      alias_bind_args+=(--pin "${alias_pins[@]}")
+    fi
     if [ "$unverified_binding" = 1 ]; then
       echo "Leaving device aliases unmounted until the PCI binding is verified." >&2
-    elif ! sudo bash tools/bind_dev_nodes.sh --bind --only "${aliases_to_restore[@]}"; then
+    elif ! sudo bash tools/bind_dev_nodes.sh "${alias_bind_args[@]}"; then
       echo "Could not restore the previous /dev/nvidia device aliases." >&2
       nodes_ok=0
     fi

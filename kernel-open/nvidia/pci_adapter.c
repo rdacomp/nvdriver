@@ -2104,8 +2104,8 @@ bool nv_rs_pci_bar0_frozen(struct nv_rs_pci *p)
 }
 
 /* Frozen GP107 recovery and process-context access share this mutex.
- * Once the freeze returns, a worker cannot start another BAR0 transaction
- * or access an already-mapped BAR1 probe window. */
+ * Once the freeze returns, a worker cannot start another BAR0/BAR2 transaction
+ * or access an already-mapped BAR1 or BAR2 window. */
 void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *p, bool frozen)
 {
     unsigned long flags;
@@ -2143,7 +2143,7 @@ int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
 #else
     bar3 = nv_rs_pci_bar_index(p->pdev, 2);
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar2) error = -EBUSY;
     else if (!(pci_resource_flags(p->pdev, bar3) & IORESOURCE_MEM) ||
              !pci_resource_start(p->pdev, bar3) || pci_resource_len(p->pdev, bar3) < bytes)
@@ -2171,7 +2171,7 @@ static int nv_rs_pci_bar2_access(struct nv_rs_pci *p, u64 offset, u32 *value, bo
     int error = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (!p->bar2) error = -ENXIO;
     else if (p->bar2_length < 4 || offset > p->bar2_length - 4) error = -ERANGE;
     else if (write) writel(*value, p->bar2 + offset);
