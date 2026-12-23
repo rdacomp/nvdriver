@@ -39,11 +39,11 @@
       408
     ],
     [
-      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
-      376
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      392
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       376
     ],
     [
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "e54c1a43acf11c488a3f36cabdb01cb492a99ec81d1c25f09c4706194755c34f",
+  "object_sha256": "cd225814834472eefd13f3bef6d63e6e0d225b1d018ce9b75ed27a50182e3df0",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

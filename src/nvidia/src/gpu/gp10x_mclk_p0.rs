@@ -1,4 +1,4 @@
-//! GP102 (GTX 1080 Ti, GDDR5X, strap 0) P8 (405 MHz) <-> P0 (5508 MHz) MCLK switch.
+//! GP102 (GTX 1080 Ti, GDDR5X, strap 2) P8 (405 MHz) <-> P0 (5508 MHz) MCLK switch.
 //!
 //! Evidence classes:
 //! - PMU SEQ opcodes and super-surface offset (`RM_PMU_UNIT_SEQ = 0x02`,
@@ -7,6 +7,11 @@
 //!   verified live on `gp107-pmu.fw` in Run 3.
 //! - REFMPLL / DRAMPLL frequency decode and `dramdiv4_rec_clk1` counter:
 //!   `linux-nvgpu@1ae0167` `gp106/clk_gp106.c:146-225`.
+//! - RAM configuration strap (`0x10ebb0 & 0x1f`): static reading of the stock
+//!   580.178.04 object [A] (`_nv006018rm` selects `_nv060177rm` for GP100..GP108,
+//!   which reads `0x10ebb0 & 0x1f`; nvgpu `gc6_sci_strap_r`), observed on the
+//!   traced card as strap 2 [O]. GM107..GM206 use `_nv060176rm` (`0x101000`
+//!   bits 5:2) instead.
 //! - Host FBIO shadow bank init, 96-entry GDDR5X training pattern RAM, host
 //!   pre/post FBPA writes, and headless `SEQ1..SEQ4` register scripts:
 //!   **original-driver mmiotrace observation**
@@ -14,7 +19,7 @@
 //!   on GP102 `10de:1b06`, Cycle 1 lines 445633-445842, 865556-868371,
 //!   873062-875620, 1044065-1050081, 1083449-1087563; cross-checked against
 //!   Cycle 4 lines 3893668-4098763). No NVIDIA binary or firmware was
-//!   disassembled or decompiled.
+//!   disassembled or decompiled for these host writes and SEQ scripts.
 
 use crate::le;
 use nv_rs_abi::NvStatus;
@@ -1033,6 +1038,23 @@ pub const PCI_ID_GTX_1080_TI: u32 = 0x1b06_10de;
 /// (`reports/original-mmiotrace-gp102-mclk-p0-summary.json`).
 pub const TRACED_ACTIVE_SUBP0: u8 = 0x3e;
 
+/// GP10x RAM configuration strap register (`gc6_sci_strap_r` in nvgpu).
+///
+/// Evidence class: static reading of stock 580.178.04 [A]. `_nv006018rm` selects
+/// `_nv060177rm` for GP100..GP108, and `_nv060177rm` reads `0x10ebb0 & 0x1f`;
+/// GM107..GM206 get `_nv060176rm`, which reads `0x101000` bits 5:2 instead.
+pub const RAM_STRAP_REGISTER: u32 = 0x0010_ebb0;
+
+/// RAM configuration strap field of [`RAM_STRAP_REGISTER`] (bits 4:0).
+pub const RAM_STRAP_MASK: u32 = 0x1f;
+
+/// RAM configuration strap of the traced GTX 1080 Ti: `0x10ebb0 & 0x1f` = 2.
+///
+/// Evidence classes: observed on the traced card [O]; the P0 script timing words
+/// match strap 2 in the GTX 1080 Ti VBIOS images [A] (straps 0 and 1 have
+/// different timing words). Only this strap runs the traced scripts.
+pub const TRACED_RAM_STRAP: u32 = 2;
+
 /// Raw register values the scope guard decides on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeProbe {
@@ -1040,7 +1062,8 @@ pub struct ScopeProbe {
     pub boot0: u32,
     /// `PCI_CONFIG_MIRROR` word 0.
     pub pci_id: u32,
-    /// `0x101000`; the RAM configuration strap is bits 5:2 (Nouveau `nvkm_fb_bios_memtype()`).
+    /// [`RAM_STRAP_REGISTER`] (`0x10ebb0`); the RAM configuration strap is bits 4:0
+    /// ([`RAM_STRAP_MASK`]), as stock GP10x `_nv060177rm` reads it.
     pub strap: u32,
     /// `0x022438` FBP count.
     pub fbp_count: u32,
@@ -1055,9 +1078,9 @@ pub struct ScopeProbe {
 }
 
 impl ScopeProbe {
-    /// The strap word is a failed BAR0 access (`0xbadf....`, all ones), not a strap. Its
-    /// bits 5:2 can then read as 0, the one strap in scope, so the caller reports a
-    /// register access failure instead of taking the answer (and does not cache it).
+    /// The strap word is a failed BAR0 access (`0xbad0xxxx`, all ones), not a strap. Its
+    /// bits 4:0 can then read as the traced strap, so the caller reports a register
+    /// access failure instead of taking the answer (and does not cache it).
     pub const fn strap_read_failed(&self) -> bool {
         super::gr_golden::is_pri_error(self.strap)
     }
@@ -1160,7 +1183,7 @@ const fn active_mask(fuse: u32) -> u8 {
 pub enum ScopeRefusal {
     /// A probe word is a failed BAR0 access ([`ScopeProbe::read_failed`]); not a layout.
     ReadFailed = 0,
-    /// Not GP102 (`boot0`), RAM strap not 0, or the FBP count word is not six.
+    /// Not GP102 (`boot0`), RAM strap not 2, or the FBP count word is not six.
     Identity = 1,
     /// `0x21c14` or `0x21d38` has a set bit above 5 ([`FbpTopology::decode`]).
     UnknownFuseBits = 2,
@@ -1171,13 +1194,19 @@ pub enum ScopeRefusal {
 }
 
 /// Scope guard of the MCLK switch: the decoded [`FbpTopology`] only for a GP102 with RAM
-/// strap 0 and six FBPs whose device ID has an accept rule that admits that layout. The one
-/// rule here is the GTX 1080 Ti's ([`FbpTopology::is_gtx1080ti_traced`]).
+/// strap 2 (`0x10ebb0 & 0x1f`) and six FBPs whose device ID has an accept rule that admits
+/// that layout. The one rule here is the GTX 1080 Ti's
+/// ([`FbpTopology::is_gtx1080ti_traced`]).
 ///
-/// The device ID is what excludes the other GP102 boards, among them the GDDR5 ones
-/// (Tesla P40 `10de:1b38`): the open sources give no memory-type register to test.
-/// Nouveau derives the type from the VBIOS `M0203` table indexed by the same strap
-/// (`nvkm_fb_bios_memtype()`), so no positive GDDR5X register check is made here.
+/// The strap is read where stock GP10x reads it: `_nv006018rm` selects `_nv060177rm` for
+/// GP100..GP108, which returns `0x10ebb0 & 0x1f` (static reading of 580.178.04 [A]; nvgpu
+/// `gc6_sci_strap_r`). GM107..GM206 get `_nv060176rm`, which reads `0x101000` bits 5:2;
+/// this guard only runs on GP102. The traced card reads strap 2 [O], and the P0 script
+/// timing words match strap 2 in the GTX 1080 Ti VBIOS images [A]; straps 0 and 1 have
+/// different timing words, so only strap 2 is accepted.
+///
+/// The device ID excludes the other GP102 boards, among them the GDDR5 ones
+/// (Tesla P40 `10de:1b38`), which read strap 0 in `0x10ebb0` (and in `0x101000`).
 ///
 /// A failed BAR0 read of any probe word (`boot0`, `pci_id`, `strap`, `fbp_count`,
 /// `fuse_subp0`, `fuse_fbpa`, `fuse_fbp`: `0xbad0xxxx` or all ones) is not a layout
@@ -1195,8 +1224,8 @@ pub fn gp102_scope(probe: &ScopeProbe) -> Result<FbpTopology, ScopeRefusal> {
         return Err(ScopeRefusal::ReadFailed);
     }
     let chip = (probe.boot0 >> 20) & 0x1ff;
-    let strap = (probe.strap & 0x3c) >> 2;
-    if chip != 0x132 || strap != 0 || probe.fbp_count != FBP_COUNT as u32 {
+    let strap = probe.strap & RAM_STRAP_MASK;
+    if chip != 0x132 || strap != TRACED_RAM_STRAP || probe.fbp_count != FBP_COUNT as u32 {
         return Err(ScopeRefusal::Identity);
     }
     let topology = FbpTopology::decode(probe).ok_or(ScopeRefusal::UnknownFuseBits)?;
@@ -1208,7 +1237,7 @@ pub fn gp102_scope(probe: &ScopeProbe) -> Result<FbpTopology, ScopeRefusal> {
 }
 
 /// [`gp102_scope`] as `Some(active_subp0)` for the SEQ script builders, `None` when refused.
-pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
+pub fn gp102_traced_scope(probe: &ScopeProbe) -> Option<u8> {
     match gp102_scope(probe) {
         Ok(topology) => Some(topology.active_subp0),
         Err(_) => None,
@@ -1380,7 +1409,7 @@ pub fn mclk_probe_scope(probe: &ScopeProbe) -> Result<Option<u8>, NvStatus> {
         // Same status the PMU path returns as `IO_ERROR` (`NvStatus(0xffff)`).
         return Err(NvStatus(0xffff));
     }
-    Ok(gp102_strap0_scope(probe))
+    Ok(gp102_traced_scope(probe))
 }
 
 /// Turns the scope check into "switch MCLK with this `active_subp0`" or "leave MCLK alone".
@@ -2248,11 +2277,11 @@ mod tests {
         );
     }
 
-    /// Synthetic in-scope probe (GP102, `10de:1b06`, strap 0, FBP0 subpartition 0 fused off).
+    /// Synthetic in-scope probe (GP102, `10de:1b06`, strap 2, FBP0 subpartition 0 fused off).
     const IN_SCOPE: ScopeProbe = ScopeProbe {
         boot0: 0x1320_00a1,
         pci_id: PCI_ID_GTX_1080_TI,
-        strap: 0x0000_0000,
+        strap: TRACED_RAM_STRAP,
         fbp_count: 6,
         fuse_subp0: 0x0000_0001,
         fuse_fbpa: 0,
@@ -2260,14 +2289,23 @@ mod tests {
     };
 
     #[test]
-    fn scope_guard_accepts_only_gtx_1080_ti_strap0() {
-        assert_eq!(gp102_strap0_scope(&IN_SCOPE), Some(0x3e));
-        // Bits of 0x101000 outside the RAM strap do not matter.
-        let other_straps = ScopeProbe {
-            strap: 0xffff_ffc3,
-            ..IN_SCOPE
-        };
-        assert_eq!(gp102_strap0_scope(&other_straps), Some(0x3e));
+    fn scope_guard_accepts_only_the_traced_gtx_1080_ti_strap() {
+        assert_eq!(RAM_STRAP_REGISTER, 0x0010_ebb0);
+        assert_eq!(RAM_STRAP_MASK, 0x1f);
+        assert_eq!(TRACED_RAM_STRAP, 2);
+        assert_eq!(gp102_traced_scope(&IN_SCOPE), Some(0x3e));
+        // Bits of 0x10ebb0 above the strap field (bits 4:0) do not matter.
+        for strap in [TRACED_RAM_STRAP, 0x0000_0022, 0xffff_ffc2] {
+            let probe = ScopeProbe { strap, ..IN_SCOPE };
+            assert_eq!(strap & RAM_STRAP_MASK, TRACED_RAM_STRAP, "{strap:#x}");
+            assert_eq!(gp102_traced_scope(&probe), Some(0x3e), "{strap:#x}");
+        }
+        // Straps 0, 1, 3 and 4 are readable but not the traced strap.
+        for strap in [0u32, 1, 3, 4] {
+            let probe = ScopeProbe { strap, ..IN_SCOPE };
+            assert_eq!(gp102_traced_scope(&probe), None, "{strap:#x}");
+            assert_eq!(mclk_probe_scope(&probe), Ok(None), "{strap:#x}");
+        }
         for refused in [
             // Tesla P40 (GP102, GDDR5), TITAN X, TITAN Xp, Quadro P6000: same chip, other device.
             ScopeProbe {
@@ -2300,17 +2338,12 @@ mod tests {
                 boot0: 0x1370_00a1,
                 ..IN_SCOPE
             },
-            // Another RAM strap.
-            ScopeProbe {
-                strap: 0x0000_0004,
-                ..IN_SCOPE
-            },
             ScopeProbe {
                 fbp_count: 4,
                 ..IN_SCOPE
             },
         ] {
-            assert_eq!(gp102_strap0_scope(&refused), None, "{refused:x?}");
+            assert_eq!(gp102_traced_scope(&refused), None, "{refused:x?}");
         }
     }
 
@@ -2523,19 +2556,29 @@ mod tests {
 
     #[test]
     fn scope_guard_refuses_a_failed_strap_read() {
-        // Bits 5:2 of these PRI error words are 0, the in-scope strap.
-        for strap in [0xbadf_1100, 0xbadf_0000, 0xbad0_0200] {
+        // Bits 4:0 of these PRI error words read as the traced strap 2.
+        for strap in [0xbadf_1102, 0xbad0_0002, 0xbadf_ffe2] {
             let probe = ScopeProbe { strap, ..IN_SCOPE };
-            assert_eq!((strap & 0x3c) >> 2, 0);
+            assert_eq!(strap & RAM_STRAP_MASK, TRACED_RAM_STRAP, "{strap:#x}");
             assert!(probe.strap_read_failed(), "{strap:#x}");
-            assert_eq!(gp102_strap0_scope(&probe), None, "{strap:#x}");
+            assert_eq!(gp102_traced_scope(&probe), None, "{strap:#x}");
+            // Not a cacheable refusal: the caller gets IO_ERROR and retries later.
+            assert_eq!(
+                mclk_probe_scope(&probe),
+                Err(NvStatus(0xffff)),
+                "{strap:#x}"
+            );
         }
+        assert_eq!(
+            mclk_scope_decision(Err(NvStatus(0xffff))),
+            Err(NvStatus(0xffff))
+        );
         let probe = ScopeProbe {
             strap: u32::MAX,
             ..IN_SCOPE
         };
         assert!(probe.strap_read_failed());
-        assert_eq!(gp102_strap0_scope(&probe), None);
+        assert_eq!(gp102_traced_scope(&probe), None);
         // A real strap word, in scope or not, is not a read failure.
         assert!(!IN_SCOPE.strap_read_failed());
         assert!(!ScopeProbe {
@@ -2548,7 +2591,13 @@ mod tests {
     #[test]
     fn probe_read_failure_is_an_error_and_unsupported_layout_is_none() {
         // `0xbad0xxxx` (including a low half that aliases an in-scope field) and all ones.
-        for bad in [0xbad0_0000u32, 0xbad0_0006, 0xbad0_0200, 0xffff_ffff] {
+        for bad in [
+            0xbad0_0000u32,
+            0xbad0_0002,
+            0xbad0_0006,
+            0xbad0_0200,
+            0xffff_ffff,
+        ] {
             for probe in [
                 ScopeProbe {
                     fuse_subp0: bad,
@@ -2595,7 +2644,7 @@ mod tests {
                 ..IN_SCOPE
             },
             ScopeProbe {
-                strap: 0x0000_0004,
+                strap: 0x0000_0001,
                 ..IN_SCOPE
             },
             ScopeProbe {
@@ -2625,7 +2674,7 @@ mod tests {
                 ..IN_SCOPE
             };
             assert!(!probe.read_failed(), "{probe:x?}");
-            assert_eq!(gp102_strap0_scope(&probe), None, "{probe:x?}");
+            assert_eq!(gp102_traced_scope(&probe), None, "{probe:x?}");
             assert_eq!(mclk_probe_scope(&probe), Ok(None), "{probe:x?}");
         }
         // P102-100 (10de:1b07) as read on PR #476: FBP0 fused off; 0x21c00 still reads 1.
@@ -2671,7 +2720,7 @@ mod tests {
             ] {
                 assert!(probe.read_failed(), "{probe:x?}");
                 assert_eq!(probe.failed_word(), Some(bad), "{probe:x?}");
-                assert_eq!(gp102_strap0_scope(&probe), None, "{probe:x?}");
+                assert_eq!(gp102_traced_scope(&probe), None, "{probe:x?}");
                 assert_eq!(
                     mclk_probe_scope(&probe),
                     Err(NvStatus(0xffff)),
@@ -2688,7 +2737,7 @@ mod tests {
                 fuse_subp0: fuse,
                 ..IN_SCOPE
             };
-            assert_eq!(gp102_strap0_scope(&probe), None, "{fuse:#x}");
+            assert_eq!(gp102_traced_scope(&probe), None, "{fuse:#x}");
         }
         // Untraced layouts: all twelve subpartitions, or a different FBP fused off.
         for fuse in [0x0000_0000, 0x0000_0020, 0x0000_0002, 0x0000_0003] {
@@ -2696,14 +2745,14 @@ mod tests {
                 fuse_subp0: fuse,
                 ..IN_SCOPE
             };
-            assert_eq!(gp102_strap0_scope(&probe), None, "{fuse:#x}");
+            assert_eq!(gp102_traced_scope(&probe), None, "{fuse:#x}");
         }
         // Bits above the six FBPs are not interpreted.
         let probe = ScopeProbe {
             fuse_subp0: 0x0000_0041,
             ..IN_SCOPE
         };
-        assert_eq!(gp102_strap0_scope(&probe), Some(TRACED_ACTIVE_SUBP0));
+        assert_eq!(gp102_traced_scope(&probe), Some(TRACED_ACTIVE_SUBP0));
     }
 
     /// P102-100 (`10de:1b07`) with FBP0 fused off, as read on Andy-Mask's three cards
@@ -2791,7 +2840,7 @@ mod tests {
         assert_eq!(topology.active_fbpa_mask, FBP_MASK);
         assert_eq!(topology.active_subp0, TRACED_ACTIVE_SUBP0);
         assert!(topology.is_gtx1080ti_traced());
-        assert_eq!(gp102_strap0_scope(&IN_SCOPE), Some(TRACED_ACTIVE_SUBP0));
+        assert_eq!(gp102_traced_scope(&IN_SCOPE), Some(TRACED_ACTIVE_SUBP0));
         assert_eq!(mclk_probe_scope(&IN_SCOPE), Ok(Some(TRACED_ACTIVE_SUBP0)));
     }
 
@@ -2805,7 +2854,7 @@ mod tests {
                 Err(ScopeRefusal::Device),
                 "{layout:x?}"
             );
-            assert_eq!(gp102_strap0_scope(&layout), None, "{layout:x?}");
+            assert_eq!(gp102_traced_scope(&layout), None, "{layout:x?}");
             assert_eq!(mclk_probe_scope(&layout), Ok(None), "{layout:x?}");
             // The same layout under the GTX 1080 Ti ID is not the 1080 Ti layout.
             let as_1080ti = ScopeProbe {
@@ -2863,7 +2912,7 @@ mod tests {
             ),
             (
                 ScopeProbe {
-                    strap: 0x4,
+                    strap: 0x0000_0003,
                     ..IN_SCOPE
                 },
                 ScopeRefusal::Identity,
@@ -2912,10 +2961,10 @@ mod tests {
             return None;
         }
         let chip = (probe.boot0 >> 20) & 0x1ff;
-        let strap = (probe.strap & 0x3c) >> 2;
+        let strap = probe.strap & RAM_STRAP_MASK;
         if chip != 0x132
             || probe.pci_id != PCI_ID_GTX_1080_TI
-            || strap != 0
+            || strap != TRACED_RAM_STRAP
             || probe.fbp_count != FBP_COUNT as u32
             || probe.fuse_fbpa != 0
             || probe.fuse_fbp != 0
@@ -2955,7 +3004,7 @@ mod tests {
         let mut accepted = 0;
         for pci_id in [PCI_ID_GTX_1080_TI, 0x1b07_10de, 0x1b38_10de] {
             for boot0 in [0x1320_00a1u32, 0x1340_00a1] {
-                for strap in [0u32, 0x4, 0xffff_ffc3, 0xbadf_1100] {
+                for strap in [0u32, 1, 2, 3, 0xffff_ffc2, 0xbadf_1100] {
                     for fbp_count in [6u32, 5, 0xffff_ffff] {
                         for &fuse_subp0 in &fuse_words {
                             for &fuse_fbpa in &fuse_words {
@@ -2970,7 +3019,7 @@ mod tests {
                                         fuse_fbp,
                                     };
                                     let before = guard_before_topology(&probe);
-                                    assert_eq!(gp102_strap0_scope(&probe), before, "{probe:x?}");
+                                    assert_eq!(gp102_traced_scope(&probe), before, "{probe:x?}");
                                     accepted += usize::from(before.is_some());
                                 }
                             }
@@ -2979,7 +3028,7 @@ mod tests {
                 }
             }
         }
-        // 1b06, GP102, strap 0 or 0xffff_ffc3, six FBPs, 0x21c14 = 0x21d38 = 0, and the
+        // 1b06, GP102, strap 2 or 0xffff_ffc2, six FBPs, 0x21c14 = 0x21d38 = 0, and the
         // 0x21c00 words whose bits 5:0 read 1 (1, 0x41, 0x101, 0xffff_ffff is a read error).
         assert_eq!(accepted, 2 * 3);
     }
