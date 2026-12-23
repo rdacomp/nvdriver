@@ -8660,9 +8660,9 @@ fn pex_controls_are_answered_behind_the_server() {
     let gsp_gpu = add_test_gpu(test_node.node, 8, 0x1eb1, 0x1640_00a1);
     let kepler_gpu = add_test_gpu(test_node.node, 9, 0x1184, 0x0e40_00a2);
     let node = unsafe { &mut *test_node.node };
-    node.gpu_open(0).unwrap();
-    node.gpu_open(1).unwrap();
-    node.gpu_open(2).unwrap();
+    node.gpu_open(7).unwrap();
+    node.gpu_open(8).unwrap();
+    node.gpu_open(9).unwrap();
     {
         let mut writes = UserWrites::default();
         let call = Call {

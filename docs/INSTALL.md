@@ -312,10 +312,14 @@ unbind unless the kernel's `pci_vfs_assigned()` counts them as guest-assigned
 bound to a host driver (such as `pci-stub`) does not establish that flag, and
 sysfs does not expose it, so teardown is refused while a bound PF has any
 enabled VFs: disable them explicitly (`echo 0 | sudo tee
-/sys/bus/pci/devices/<bdf>/sriov_numvfs`) and rerun. If a failed rollback left
-a PF's VFs different from the recorded count, or a retained snapshot records
-an older enabled count, the rollback or retry refuses until the count is
-reconciled. Once all of the PF's VFs are disabled, rerun with
+/sys/bus/pci/devices/<bdf>/sriov_numvfs`) and rerun. The live enabled VF
+count is re-read for every PF exposing `sriov_numvfs` immediately before each
+unbind and teardown is refused while the count is nonzero or unreadable, so
+VFs enabled after the snapshot are not disabled by the unbind. If a failed
+rollback left a PF's VFs different from the recorded count, or a retained
+snapshot records an older enabled count, the rollback or retry refuses until
+the count is reconciled; a refusal that applies to a retained VF count names
+`RECONCILE_VF_COUNTS=1`. Once all of the PF's VFs are disabled, rerun with
 `RECONCILE_VF_COUNTS=1` to release the recorded count and adopt the disabled
 layout; the next successful recovery or installation then restarts
 `nvidia-persistenced` as recorded.

@@ -1828,7 +1828,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
 
         # A made-up object: every descriptor stores its own address, uncompressed.
         base = 0x1140000
-        data = bytearray(0x30000)
+        data = bytearray(0x60000)
         pointers = {}
 
         def descriptor(address):
@@ -1837,11 +1837,47 @@ class TestExtractGv100Firmware(unittest.TestCase):
             pointers[address + 8] = address + 0x18000
             return address
 
+        # --family all also builds the GP107 packs; give the made-up object
+        # bundles and descriptors that satisfy their exact-record checks.
+        gp107_base = 0x1160000
+
+        def gp107_record(tag, offset):
+            return (tag, gp107_base + offset)
+
+        hs_acr = tuple(gp107_record(tag, 0x20 * index)
+                       for index, tag in enumerate((0x23, 0x18, 0x3d, 0x39, 0x3b, 0x3a)))
+        pmu = (gp107_record(0x12, 0x200), gp107_record(0x23, 0x220))
+        pmu_sig = gp107_record(0, 0x240)
+        sec2 = (gp107_record(0x23, 0x300), gp107_record(0x12, 0x320), gp107_record(0x27, 0x340))
+        dpu = (gp107_record(0x23, 0x400), gp107_record(0x12, 0x420))
+        dpu_sig = gp107_record(0, 0x440)
+        nvdec = tuple(gp107_record(0, 0x500 + 0x20 * index) for index in range(3))
+        nvenc = tuple(gp107_record(0, 0x600 + 0x20 * index) for index in range(2))
+        gp107_bundles = {0x1143150, 0x1143768, 0x11404c8, 0x1146300}
+        gp107_patches = {
+            "GP107_HS_ACR_BUNDLE": 0x1143150,
+            "GP107_HS_ACR_RECORDS": tuple((tag, addr, 4, 4, 2) for tag, addr in hs_acr),
+            "GP107_PMU_BUNDLE": 0x1143768,
+            "GP107_PMU_RECORDS": tuple((tag, addr, 4, 4, 2) for tag, addr in (*pmu, pmu_sig)),
+            "GP107_SEC2_BUNDLE": 0x11404c8,
+            "GP107_SEC2_RECORDS": tuple((tag, addr, 4, 4, 2) for tag, addr in sec2),
+            "GP107_DPU_BUNDLE": 0x1146300,
+            "GP107_DPU_RECORDS": tuple((tag, addr, 4, 4, 2) for tag, addr in (*dpu, dpu_sig)),
+            "GP107_NVDEC_RECORDS": tuple((tag, addr, 4, 4, 2) for tag, addr in nvdec),
+            "GP107_NVENC_DESCRIPTORS": tuple(addr for _, addr in nvenc),
+            "GP107_NVENC_RECORDS": tuple((tag, addr, 4, 4, 2) for tag, addr in nvenc),
+        }
+
         # Bundle entries: the boot loader and PMU pairs as the tool names them, one record elsewhere.
         entries = {0x11432e0: ((0x12, 0x114fb00), (0x23, 0x114fb18)),
-                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
+                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8)),
+                   0x1143150: hs_acr,
+                   0x1143768: pmu,
+                   0x11404c8: sec2,
+                   0x1146300: dpu}
         bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
-                   *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
+                   *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family),
+                   *gp107_bundles}
         for number, bundle in enumerate(sorted(bundles)):
             tagged = entries.get(bundle, ((0x23, 0x1156000 + 0x18 * number),))
             struct.pack_into("<I", data, bundle - base, len(tagged))
@@ -1850,6 +1886,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
                         *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS):
+            descriptor(address)
+        for _, address in (*hs_acr, *pmu, pmu_sig, *sec2, *dpu, dpu_sig, *nvdec, *nvenc):
             descriptor(address)
 
         def table(path):
@@ -1870,6 +1908,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             with mock.patch.object(mod, "DIGEST", digest), \
                     mock.patch.object(mod, "_parse_elf_regions",
                                       return_value=({0: (base, bytes(data))}, pointers)), \
+                    mock.patch.multiple(mod, **gp107_patches), \
                     mock.patch("builtins.print"):
                 self.assertEqual(mod.main(arguments), 0)
                 gp100 = table(root / "gp100.fw")

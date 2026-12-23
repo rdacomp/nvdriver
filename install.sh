@@ -1289,17 +1289,44 @@ enforce_retained_vf_counts() {
 # sysfs driver link does not establish that flag (for example pci-stub binds
 # without setting it), and sysfs does not expose it, so refuse teardown while
 # a PF has any enabled VFs.
+# A retained VF count makes disabling the VFs insufficient on the next run
+# until RECONCILE_VF_COUNTS=1 releases the recorded count.
+vf_reconcile_hint() {
+  if [ -n "${retained_vf_counts[$1]:-}" ]; then
+    printf '%s' " Set RECONCILE_VF_COUNTS=1 on the rerun to release the retained VF count."
+  fi
+}
+vf_teardown_refusal() {
+  echo "ABORT: $1 has $2 enabled SR-IOV VFs$3. The installer cannot verify that the kernel counts them as guest-assigned, so nvidia_rs may disable them on unbind and they are not recreated. Disable them with 'echo 0 | sudo tee /sys/bus/pci/devices/$1/sriov_numvfs' and rerun.$(vf_reconcile_hint "$1")" >&2
+}
 validate_vf_teardown_safety() {
-  local dev bdf count pci_dev
+  local dev bdf count
   for dev in "${!saved_vf_counts[@]}"; do
     count=${saved_vf_counts[$dev]}
     [ "$count" -gt 0 ] || continue
     bdf=${dev##*/}
-    pci_dev=/sys/bus/pci/devices/$bdf
-    echo "ABORT: $bdf has $count enabled SR-IOV VFs. The installer cannot verify that the kernel counts them as guest-assigned, so nvidia_rs may disable them on unbind and they are not recreated. Disable them with 'echo 0 | sudo tee $pci_dev/sriov_numvfs' and rerun." >&2
+    vf_teardown_refusal "$bdf" "$count" ""
     return 1
   done
   return 0
+}
+# The snapshot guard above only covers the recorded VF count. A PF exposing
+# sriov_numvfs can have VFs enabled between the snapshot and the unbind, and
+# nv_rs_remove() disables enabled VFs on a deferred workqueue. Re-read the live
+# count immediately before the address-based unbind and refuse teardown while
+# any VF is enabled or the count cannot be read.
+validate_live_vf_count_before_unbind() {
+  local bdf=$1 pci_dev count
+  pci_dev=/sys/bus/pci/devices/$bdf
+  [ -e "$pci_dev/sriov_numvfs" ] || return 0
+  if ! count=$(cat "$pci_dev/sriov_numvfs" 2>/dev/null) ||
+     ! [[ "$count" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "ABORT: the enabled VF count for $bdf could not be read before unbind. Verify its SR-IOV configuration and rerun." >&2
+    return 1
+  fi
+  [ "$count" = 0 ] && return 0
+  vf_teardown_refusal "$bdf" "$count" " before unbind"
+  return 1
 }
 snapshot_node_policies() {
   local name path dev minor guard bdf
@@ -2434,6 +2461,7 @@ for dev in "${bound[@]}"; do
     echo "Verify the affected binding, stop GPU clients, and complete its removal and rebind before restarting workloads." >&2
     exit 1
   fi
+  validate_live_vf_count_before_unbind "$bdf" || exit 1
   if ! printf '%s\n' "$bdf" | sudo tee "$driver/unbind" >/dev/null || [ -e "$dev" ]; then
     echo "Could not unbind prepared device $bdf. Rolling back removal preparation." >&2
     exit 1
@@ -2455,6 +2483,7 @@ for dev in "${bound[@]}"; do
     echo "ABORT: PCI binding changed since the rollback snapshot for $bdf. Retry installation." >&2
     exit 1
   fi
+  validate_live_vf_count_before_unbind "$bdf" || exit 1
   # Record the detach intent before the address-based unbind: the kernel can
   # complete the detach before the write reports success, so a failed or
   # interrupted command must still queue the snapshotted device for a rollback

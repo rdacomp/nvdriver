@@ -171,6 +171,12 @@ GP107_HS_ACR_RECORDS = (
     (0x3b, 0x114fd10, 0x4, 0x4, 0xa),
     (0x3a, 0x114fd28, 0x4, 0x4, 0xa),
 )
+# OBJMSENC image and layout getters _nv046336rm and _nv046326rm.
+GP107_NVENC_DESCRIPTORS = (0x114aca0, 0x114add8)
+GP107_NVENC_RECORDS = (
+    (0, 0x114aca0, 110336, 59606, 11),
+    (0, 0x114add8, 236, 79, 11),
+)
 PACK_DIRECTORY = Path("nvidia-rs/580.178.04")
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -434,10 +440,9 @@ def main(argv=None) -> int:
             gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6), GP107_HS_ACR_RECORDS,
         ),
         "gp107-pmu": gp107_pmu_records,
-        # OBJMSENC image and layout getters _nv046336rm and _nv046326rm.
         "gp107-nvenc": lambda: checked_gp107_records(
-            [descriptor(0x114aca0), descriptor(0x114add8)],
-            ((0, 0x114aca0, 110336, 59606, 11), (0, 0x114add8, 236, 79, 11)),
+            [descriptor(offset) for offset in GP107_NVENC_DESCRIPTORS],
+            GP107_NVENC_RECORDS,
         ),
     }
     if gp107_only:
