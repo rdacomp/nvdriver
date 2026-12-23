@@ -30,6 +30,9 @@ void nv_rs_gate_exit(void);
  * it closed; closing twice for one closer counts once.
  */
 int nv_rs_gate_close(const void *closer, unsigned int timeout_ms);
+/* How many closes timed out so far. A closer that must not go on alone after another one gave up (devices that suspend
+ * in parallel) compares it, once it holds the gate, with the count from before the first of them could close. */
+unsigned int nv_rs_gate_timeouts(void);
 /* `closer` is done; the last one lets the entries continue. Nothing happens when it holds nothing. */
 void nv_rs_gate_open(const void *closer);
 

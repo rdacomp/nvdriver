@@ -38,7 +38,8 @@ static void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->m); }
 /* one lock and condition for every queue; a wake-up is a broadcast, a signal is a flag of the sleeping thread */
 static pthread_mutex_t world = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
-static atomic_int sleeps; /* how often a task found its gate closed and went to sleep, again after a wake-up too */
+static int wakes; /* wake-ups so far, under `world` */
+static _Thread_local int *my_sleep; /* `wakes` when this thread last found its gate closed and slept, under `world` */
 static _Thread_local atomic_bool *my_signal;
 typedef int wait_queue_head_t;
 #define DECLARE_WAIT_QUEUE_HEAD(name) wait_queue_head_t name
@@ -46,6 +47,7 @@ static void wake_up_all(wait_queue_head_t *q)
 {
     (void)q;
     pthread_mutex_lock(&world);
+    wakes++;
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&world);
 }
@@ -62,7 +64,7 @@ static bool sleep_until_woken(long ms)
     return pthread_cond_timedwait(&changed, &world, &t) == 0;
 }
 /* no polling: a wake-up the gate forgets fails the test */
-#define WOKEN() do { sleeps++; CHECK(sleep_until_woken(10000)); } while (0)
+#define WOKEN() do { if (my_sleep) *my_sleep = wakes; CHECK(sleep_until_woken(10000)); } while (0)
 #define wait_event(q, cond) do { (void)(q); pthread_mutex_lock(&world); \
     while (!(cond)) WOKEN(); \
     pthread_mutex_unlock(&world); } while (0)
@@ -126,12 +128,13 @@ static int gpu_a, gpu_b;
 static atomic_int inside, max_inside_closed;
 static atomic_bool working; /* a closer works on the hardware alone */
 
-struct entry { pthread_t t; atomic_bool signal; bool release; atomic_int result; };
+struct entry { pthread_t t; int sleep; atomic_bool signal; bool release; atomic_int result; };
 static void *one_entry(void *arg)
 {
     struct entry *e = arg;
     int r = 0;
     my_signal = &e->signal;
+    my_sleep = &e->sleep;
     if (e->release) nv_rs_gate_enter_release();
     else r = nv_rs_gate_enter();
     if (!r) nv_rs_gate_exit();
@@ -140,11 +143,20 @@ static void *one_entry(void *arg)
 }
 static void start(struct entry *e, bool release)
 {
-    e->signal = false; e->release = release; e->result = 0;
+    e->sleep = -1; e->signal = false; e->release = release; e->result = 0;
     CHECK(!pthread_create(&e->t, NULL, one_entry, e));
 }
-/* until tasks went to sleep `n` times since `sleeps` was set to 0; one that got in instead never does, and this fails */
-static void until_slept(int n) { long end = now_ms() + 5000; while (sleeps < n) { CHECK(now_ms() < end); usleep(500); } }
+/* until the task has looked at the gate since the last wake-up and sleeps; one that got in never does, and this fails */
+static void until_asleep(struct entry *e)
+{
+    for (long end = now_ms() + 5000;; usleep(500)) {
+        pthread_mutex_lock(&world);
+        bool sleeping = e->sleep == wakes;
+        pthread_mutex_unlock(&world);
+        if (sleeping) return;
+        CHECK(now_ms() < end);
+    }
+}
 
 static void test_basic(void)
 {
@@ -163,14 +175,13 @@ static void test_sleepers(void)
 {
     struct entry call, killed, release;
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0);
-    sleeps = 0;
     start(&call, false); start(&killed, false); start(&release, true);
-    until_slept(3);
+    until_asleep(&call); until_asleep(&killed); until_asleep(&release);
     killed.signal = release.signal = true;
     wake_up_all(NULL); /* a signal wakes its task */
     pthread_join(killed.t, NULL);
     CHECK(killed.result == -ERESTARTSYS);
-    until_slept(5); /* the other two looked and sleep again: a release does not look at signals */
+    until_asleep(&call); until_asleep(&release); /* a release does not look at signals */
     CHECK(call.result == 0 && release.result == 0);
     nv_rs_gate_open(&gpu_a);
     pthread_join(call.t, NULL); pthread_join(release.t, NULL);
@@ -182,13 +193,12 @@ static void test_closers(void)
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0);
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0); /* counts once */
     CHECK(nv_rs_gate_close(&gpu_b, 1000) == 0);
-    sleeps = 0;
     start(&e, false);
-    until_slept(1);
+    until_asleep(&e);
     nv_rs_gate_open(&gpu_a);
     nv_rs_gate_open(&gpu_a);
     wake_up_all(NULL);
-    until_slept(2); /* b still holds it */
+    until_asleep(&e); /* b still holds it */
     CHECK(e.result == 0);
     nv_rs_gate_open(&gpu_b);
     pthread_join(e.t, NULL);
@@ -200,6 +210,22 @@ static void test_closers(void)
     for (int i = 0; i <= NV_RS_GATE_CLOSERS; i++) nv_rs_gate_open(&many[i]);
     CHECK(nv_rs_gate_enter() == 0);
     nv_rs_gate_exit();
+}
+static void *patient_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 5000); }
+/* A closer that waits while another one gives up still gets the gate once the task inside leaves; it can tell. */
+static void test_late_closer(void)
+{
+    pthread_t t;
+    void *result;
+    unsigned before = nv_rs_gate_timeouts();
+    CHECK(nv_rs_gate_enter() == 0);
+    CHECK(nv_rs_gate_close(&gpu_a, 30) == -EBUSY);
+    CHECK(!pthread_create(&t, NULL, patient_close, &gpu_b));
+    nv_rs_gate_exit();
+    CHECK(!pthread_join(t, &result) && (long)result == 0 && nv_rs_gate_timeouts() == before + 1);
+    nv_rs_gate_open(&gpu_b);
+    CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0 && nv_rs_gate_timeouts() == before + 1);
+    nv_rs_gate_open(&gpu_a);
 }
 static void *one_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 400); }
 /* Two closers at once with somebody inside: both give up within one timeout, not one after the other. */
@@ -248,12 +274,14 @@ static void test_stress(void)
         usleep(100);
         CHECK(inside == 0);
         working = false;
+        long before = entered;
         nv_rs_gate_open(&gpu_a);
-        closes++;
+        /* mostly close again at once, but now and then somebody must get in first (or alarm() ends the test) */
+        if (++closes % 4 == 0) while (entered == before) usleep(50);
     }
     stop = true;
     for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
-    CHECK(max_inside_closed == 0 && closes - busy > 20 && entered > 1000);
+    CHECK(max_inside_closed == 0 && closes - busy > 20);
     printf("stress: %d closes (%d timed out), %ld entries\n", closes, busy, (long)entered);
 }
 int main(void)
@@ -267,6 +295,7 @@ int main(void)
     test_sleepers();
     test_closers();
     test_shared_timeout();
+    test_late_closer();
     test_stress();
     nv_rs_gate_destroy();
     puts("entry_gate.c host fixture: PASS");

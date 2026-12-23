@@ -459,12 +459,15 @@ a new entry starts at SD-26.
   The gate then opens again, which can take one RCU grace period more for each of them, and the suspend fails with
   `-EBUSY`, before anything on the GPU was touched. The gate closes in the device's suspend callback, not in the
   procfs interface nvidia-sleep.sh uses, which nvdriver does not have.
+  Once this wait ran out for one GPU, every GPU that closes the gate later in the same attempt refuses too, before it
+  is touched. Any other failure of a device that suspends in parallel does not stop them, as in stock.
   Opening the control or the UVM node does not wait: both are misc devices, so a sleeper would hold the kernel's
   `misc_mtx`, and these opens set up host memory only. Stock's nodes have their own major numbers.
 - **Why:** a GPU reset will close the same gate, and it must be able to give up when a call never returns.
 - **Stock's likely reason:** Guess: its lock is an rwsem, which has no bounded write wait.
 - **Suspect it when:** the machine does not go to sleep and dmesg shows `system sleep refused: a call into the driver
-  did not finish`. The call that did not return is the fault to look for.
+  did not finish`. The call that did not return is the fault to look for. `it was refused for another GPU` follows
+  from that on machines with several GPUs.
 - **Code:** `kernel-open/nvidia/entry_gate.c`, `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_system_suspend`).
 - **Status:** open.
 

@@ -23,6 +23,7 @@ static bool nv_rs_gate_closed;
 static DEFINE_MUTEX(nv_rs_gate_lock); /* the closers; held while one drains */
 static const void *nv_rs_gate_closers[NV_RS_GATE_CLOSERS];
 static unsigned int nv_rs_gate_closer_count;
+static unsigned int nv_rs_gate_timeout_count;
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 /* Lets lockdep see the gate as a lock: a task that sleeps here holding a lock the closer takes is reported. */
 static struct lock_class_key nv_rs_gate_key;
@@ -116,6 +117,7 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
         if (!wait_event_timeout(nv_rs_gate_empty_wq, percpu_ref_is_zero(&nv_rs_gate_ref),
                                 time_before(now, deadline) ? deadline - now : 0)) {
             nv_rs_gate_reopen();
+            nv_rs_gate_timeout_count++;
             result = -EBUSY;
         }
         rwsem_release(&nv_rs_gate_map, _RET_IP_);
@@ -127,6 +129,16 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
 out:
     mutex_unlock(&nv_rs_gate_lock);
     return result;
+}
+
+unsigned int nv_rs_gate_timeouts(void)
+{
+    unsigned int count;
+
+    mutex_lock(&nv_rs_gate_lock);
+    count = nv_rs_gate_timeout_count;
+    mutex_unlock(&nv_rs_gate_lock);
+    return count;
 }
 
 void nv_rs_gate_open(const void *closer)

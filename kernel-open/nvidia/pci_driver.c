@@ -880,6 +880,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
     return 0;
 }
 
+/* nv_rs_gate_timeouts() when the devices were prepared for the current sleep attempt. */
+static unsigned int nv_rs_pm_gate_timeouts;
+
 #ifdef CONFIG_PM_SLEEP
 static int nv_rs_pmops_prepare(struct device *dev)
 {
@@ -887,6 +890,8 @@ static int nv_rs_pmops_prepare(struct device *dev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     void *gpu;
 
+    /* every device is prepared, one after another, before the first one suspends */
+    nv_rs_pm_gate_timeouts = nv_rs_gate_timeouts();
     if (!owner)
         return 1;
     gpu = nv_rs_gpu_owner_state(owner);
@@ -914,6 +919,12 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
         dev_warn(dev, "system sleep refused: a call into the driver did not finish in %u ms (%d)\n",
                  NV_RS_GATE_DRAIN_MS, error);
         return error;
+    }
+    /* Another GPU suspending in parallel gave up, so the machine stays awake: keep the programs' work on this one. */
+    if (nv_rs_gate_timeouts() != nv_rs_pm_gate_timeouts) {
+        nv_rs_gate_open(dev);
+        dev_warn(dev, "system sleep refused: it was refused for another GPU\n");
+        return -EBUSY;
     }
     error = nv_rs_pm_do_suspend(dev, action);
     if (error)
