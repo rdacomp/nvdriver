@@ -205,6 +205,12 @@ int main(int argc, char **argv)
                              NULL, 0, NULL);
         VkBufferCopy swap[2] = { { 0, size / 2, size / 2 }, { size / 2, 0, size / 2 } };
         vkCmdCopyBuffer(cb, scratch, bufs[c], 2, swap);
+        /* the fence alone does not make the copy visible to the CPU */
+        VkMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                 .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                 .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0,
+                             NULL, 0, NULL);
         CHECK(vkEndCommandBuffer(cb), "vkEndCommandBuffer");
         VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
                             .pCommandBuffers = &cb };
