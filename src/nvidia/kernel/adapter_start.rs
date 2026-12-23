@@ -2087,12 +2087,15 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
-/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
-/// On Pascal (`pex_fallback`), a config-mirror retrain that leaves the link below `target` is
-/// followed by the PEX link-training command (`_nv017105`), which is what actually switches the
-/// GP102 PHY: the config-mirror retrain alone leaves this board at its boot Gen1. The core helper
-/// owns rollback across both stages, so a failed PEX attempt (including a failed control restore)
-/// restores the original upstream target and returns `None` instead of the pre-PEX speed.
+/// Returns `Ok(Some((before, target, after)))` if a link speed transition was attempted and
+/// succeeded, `Ok(None)` when no override was attempted or a failed attempt rolled back cleanly,
+/// and `Err(errno)` when restoring the upstream bridge target or the XVE link-speed control
+/// hold failed after its retry. On Pascal (`pex_fallback`), a config-mirror retrain that leaves
+/// the link below `target` is followed by the PEX link-training command (`_nv017105`), which is
+/// what actually switches the GP102 PHY: the config-mirror retrain alone leaves this board at
+/// its boot Gen1. The core helper owns rollback across both stages, so a failed PEX attempt
+/// restores the original upstream target and retries the control-word restore instead of
+/// returning the pre-PEX speed.
 #[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
@@ -2100,11 +2103,14 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     pex_fallback: bool,
     mut delay_us: impl FnMut(u32),
-) -> Option<(
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-)> {
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    i32,
+> {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
@@ -2117,6 +2123,12 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         io,
         &mut delay_us,
     )
+    .map_err(|error| match error {
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::UpstreamTarget(errno) => errno,
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkSpeedControl(status) => {
+            status_errno(status)
+        }
+    })
 }
 
 #[inline(never)]
@@ -2139,13 +2151,13 @@ fn run_first_open_stages(
         let pci = lease.pci_token();
         if effective_force_pcie_gen(pci) >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
+            apply_opt_in_pcie_gen_override(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 false,
                 |us| unsafe { nv_rs_os_busy_us(us) },
-            );
+            )?;
         }
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
@@ -3069,6 +3081,19 @@ fn restore_signed_gddr5x_timings(lease: &GpuLease, chip: nv_rs_core::gpu::legacy
     }
 }
 
+/// Restores the signed-startup GDDR5X baseline when runtime entry failed
+/// before its callback ran. Once `serve_gp107_runtime` has started the runtime
+/// may own the GPU, so a callback error leaves restoration to that path.
+fn restore_signed_gddr5x_before_ownership(
+    lease: &GpuLease,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    callback_ran: bool,
+) {
+    if !callback_ran {
+        restore_signed_gddr5x_timings(lease, chip);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn try_gp107_runtime_pmu(
@@ -3101,6 +3126,7 @@ fn try_gp107_runtime_pmu(
         restore_signed_gddr5x_timings(lease, profile.id);
         return Err(error);
     }
+    let mut callback_ran = false;
     let result = firmware.run_runtime_inner(
         lease,
         shadow,
@@ -3108,6 +3134,7 @@ fn try_gp107_runtime_pmu(
         graphics,
         board.as_ref(),
         |resources, golden, clock| {
+            callback_ran = true;
             serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, golden, clock)
         },
     );
@@ -3118,7 +3145,10 @@ fn try_gp107_runtime_pmu(
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
             Ok(false)
         }
-        Err(Gp107ClockRunError::Fatal(error)) => Err(error),
+        Err(Gp107ClockRunError::Fatal(error)) => {
+            restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);
+            Err(error)
+        }
     }
 }
 
@@ -3198,20 +3228,22 @@ fn try_gp107_signed_runtime(
     // board before the runtime firmware takes ownership of the GPU.
     {
         let mut guard = unsafe { lease.lock_register_io()? };
-        if let Some((before, target, after)) = apply_opt_in_pcie_gen_override(
+        match apply_opt_in_pcie_gen_override(
             pci,
             &mut guard,
             nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
             profile.id.is_pascal(),
             |us| unsafe { nv_rs_os_busy_us(us) },
         ) {
-            unsafe {
+            Ok(Some((before, target, after))) => unsafe {
                 nv_rs_bringup_note(
                     pci,
                     NOTE_PCIE_GEN_OVERRIDE,
                     (before as u32) | ((target as u32) << 4) | ((after as u32) << 8),
                 );
-            }
+            },
+            Ok(None) => {}
+            Err(error) => return Err(error),
         }
         if profile.id.is_pascal() {
             apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
@@ -3262,9 +3294,14 @@ fn try_gp107_signed_runtime(
         restore_signed_gddr5x_timings(lease, profile.id);
         return Err(error);
     }
+    let mut callback_ran = false;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
+        callback_ran = true;
         serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, golden, None)
     });
+    if result.is_err() {
+        restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);
+    }
     note_gp107_retirement(pci);
     result.map(|()| true)
 }
@@ -3453,13 +3490,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
+    apply_opt_in_pcie_gen_override(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         profile.id.is_pascal(),
         |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    )?;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -4732,21 +4769,49 @@ mod pm_verify_tests {
             .find("\nfn boot_maxwell_pascal_pre_gsp_inner(")
             .expect("next function");
         let body = &body[..end];
+        let run = body
+            .find("firmware.run_runtime(")
+            .expect("firmware ownership");
         assert_eq!(
-            body.matches("restore_signed_gddr5x_timings(lease, profile.id)")
+            body[..run]
+                .matches("restore_signed_gddr5x_timings(lease, profile.id)")
                 .count(),
             5,
             "every pre-firmware signed-startup error path must restore the timing baseline"
         );
-        let last_restore = body
-            .rfind("restore_signed_gddr5x_timings(lease, profile.id)")
-            .expect("restore call");
-        let run = body
-            .find("firmware.run_runtime(")
-            .expect("firmware ownership");
+        let after_run = &body[run..];
         assert!(
-            last_restore < run,
-            "restoration stays disabled once firmware owns the runtime"
+            after_run.contains("callback_ran = true;"),
+            "the runtime callback records that it took ownership"
+        );
+        assert!(
+            after_run.contains(
+                "if result.is_err() {\n        restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);\n    }"
+            ),
+            "a run_runtime failure restores only when the callback did not own the GPU"
+        );
+    }
+
+    #[test]
+    fn signed_pmu_runtime_failure_restores_the_gddr5x_baseline_before_callback() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn try_gp107_runtime_pmu(")
+            .expect("signed PMU runtime entry");
+        let body = &source[start..];
+        let end = body
+            .find("\nfn try_gp107_signed_runtime(")
+            .expect("next function");
+        let body = &body[..end];
+        assert!(
+            body.contains("callback_ran = true;"),
+            "the PMU runtime callback records that it took ownership"
+        );
+        assert!(
+            body.contains(
+                "restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);"
+            ),
+            "a Fatal PMU-runtime error restores the baseline only before the callback"
         );
     }
 }
@@ -4842,7 +4907,11 @@ mod pcie_gen_override_tests {
             true,
             |_| {},
         );
-        assert_eq!(res, None, "stale pre-PEX speed is not reported as success");
+        assert_eq!(
+            res,
+            Err(-5),
+            "a failed hold restore is surfaced instead of a stale pre-PEX success"
+        );
     }
 
     #[test]
@@ -4857,7 +4926,7 @@ mod pcie_gen_override_tests {
         );
         assert_eq!(
             res,
-            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
         );
         assert_eq!(with_pex.link_control, 0x0064_0003, "hold bit restored");
 
@@ -4871,7 +4940,7 @@ mod pcie_gen_override_tests {
         );
         assert_eq!(
             res,
-            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen1)),
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen1))),
             "non-Pascal paths keep the config-mirror result"
         );
     }

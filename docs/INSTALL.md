@@ -306,15 +306,16 @@ interrupted or failed snapshot update still preserves a restart owed by a
 legacy snapshot.
 
 The installer records each bound SR-IOV physical function's enabled VF count
-and verifies it after rollback. `nvidia_rs` disables unassigned VFs on
-unbind, and the installer does not recreate them, so teardown is refused
-while a bound PF has enabled VFs with no driver bound: disable them
-explicitly (`echo 0 | sudo tee /sys/bus/pci/devices/<bdf>/sriov_numvfs`) and
-rerun, or keep the VFs assigned to a driver (the driver leaves assigned VFs
-enabled). If a failed rollback left a PF's VFs disabled while a retained
-snapshot records an older enabled count, the retry refuses until the count
-is reconciled. Restore the recorded count and bind the VFs to a driver to
-keep them enabled, or once the PF's VFs are disabled, rerun with
+and verifies it after rollback. `nvidia_rs` disables a PF's SR-IOV VFs on
+unbind unless the kernel's `pci_vfs_assigned()` counts them as guest-assigned
+(`PCI_DEV_FLAGS_ASSIGNED`), and the installer does not recreate them. A VF
+bound to a host driver (such as `pci-stub`) does not establish that flag, and
+sysfs does not expose it, so teardown is refused while a bound PF has any
+enabled VFs: disable them explicitly (`echo 0 | sudo tee
+/sys/bus/pci/devices/<bdf>/sriov_numvfs`) and rerun. If a failed rollback left
+a PF's VFs different from the recorded count, or a retained snapshot records
+an older enabled count, the rollback or retry refuses until the count is
+reconciled. Once all of the PF's VFs are disabled, rerun with
 `RECONCILE_VF_COUNTS=1` to release the recorded count and adopt the disabled
 layout; the next successful recovery or installation then restarts
 `nvidia-persistenced` as recorded.

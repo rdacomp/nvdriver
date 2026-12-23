@@ -482,9 +482,9 @@ sudo() {
             replace_pci_device "$data"
             touch /work/legacy-unbind-replaced
           fi
-          if [ "${DISABLE_VFS_ON_UNBIND:-}" = "$data" ] &&
+          if [ "${ENABLE_VFS_ON_UNBIND:-}" = "$data" ] &&
              [ -f "/sys/bus/pci/devices/$data/sriov_numvfs" ]; then
-            printf '0\n' > "/sys/bus/pci/devices/$data/sriov_numvfs"
+            printf '2\n' > "/sys/bus/pci/devices/$data/sriov_numvfs"
           fi
           if [ -L "/sys/bus/pci/devices/$data/driver" ]; then
             rm -f "/sys/bus/pci/devices/$data/driver"
@@ -574,7 +574,7 @@ class InstallPrepareRollback(unittest.TestCase):
                  fail_snapshot_acl_write='0', fail_snapshot_commit='0',
                  fail_bind='', unbound_devices=(), publish_alias_on_bind='',
                  replace_recovered_binding_on_check='', work_dir=None,
-                 vf_counts=None, vf_assigned=(), disable_vfs_on_unbind='',
+                 vf_counts=None, vf_driver_bound=(), enable_vfs_on_unbind='',
                  fail_persistenced_start='0', extra_env=None):
         if work_dir is None:
             ctx = tempfile.TemporaryDirectory()
@@ -607,12 +607,15 @@ class InstallPrepareRollback(unittest.TestCase):
                         virtfn = pci_device / f'virtfn{i}'
                         if not virtfn.is_symlink():
                             virtfn.symlink_to(Path('..') / vf_bdf)
-                        if bdf in vf_assigned:
-                            vf_driver = work / 'sys/bus/pci/drivers/vfio-pci'
+                        if bdf in vf_driver_bound:
+                            # A VF bound to a host driver such as pci-stub is
+                            # not the kernel's PCI_DEV_FLAGS_ASSIGNED guest
+                            # assignment flag that pci_vfs_assigned() checks.
+                            vf_driver = work / 'sys/bus/pci/drivers/pci-stub'
                             vf_driver.mkdir(parents=True, exist_ok=True)
                             driver_link = vf_device / 'driver'
                             if not driver_link.is_symlink():
-                                driver_link.symlink_to('/sys/bus/pci/drivers/vfio-pci')
+                                driver_link.symlink_to('/sys/bus/pci/drivers/pci-stub')
 
             for bdf in devices:
                 (driver / bdf).mkdir(parents=True)
@@ -772,7 +775,7 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'FAIL_SNAPSHOT_ACL_WRITE', fail_snapshot_acl_write,
                        '--setenv', 'FAIL_SNAPSHOT_COMMIT', fail_snapshot_commit,
                        '--setenv', 'FAIL_BIND', fail_bind,
-                       '--setenv', 'DISABLE_VFS_ON_UNBIND', disable_vfs_on_unbind,
+                       '--setenv', 'ENABLE_VFS_ON_UNBIND', enable_vfs_on_unbind,
                        '--setenv', 'PUBLISH_ALIAS_ON_BIND', publish_alias_on_bind,
                        '--setenv', 'REPLACE_RECOVERED_BINDING_ON_CHECK',
                        replace_recovered_binding_on_check,
@@ -2876,20 +2879,19 @@ class InstallPrepareRollback(unittest.TestCase):
                 fail_unbind_after_effect='0000:01:00.0',
                 persistenced_active='1',
                 aliases='0',
-                vf_counts={'0000:01:00.0': 2},
-                vf_assigned=('0000:01:00.0',),
-                disable_vfs_on_unbind='0000:01:00.0',
+                vf_counts={'0000:01:00.0': 0},
+                enable_vfs_on_unbind='0000:01:00.0',
                 return_policy=True,
                 work_dir=work,
             )
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn(
-                'Incomplete rollback for 0000:01:00.0: expected 2 enabled VFs.',
+                'Incomplete rollback for 0000:01:00.0: expected 0 enabled VFs.',
                 proc.stderr,
             )
             self.assertNotIn('systemctl:start nvidia-persistenced', events)
             snapshot = work / 'device-node-policy' / 'snapshot'
-            self.assertIn('vf|0000:01:00.0|2', snapshot.read_text())
+            self.assertIn('vf|0000:01:00.0|0', snapshot.read_text())
 
     def test_retry_refuses_reduced_vf_count_from_retained_snapshot(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2914,11 +2916,11 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn(
                 'ABORT: the enabled VF count for 0000:01:00.0 changed since the '
-                'rollback snapshot: expected 2, found 0. The installer cannot '
-                'unbind a PF with unassigned SR-IOV VFs because the driver '
-                'disables them: restore the count and bind the VFs to a driver '
-                'before retrying, or disable all VFs and rerun with '
-                'RECONCILE_VF_COUNTS=1 to release the recorded count.',
+                'rollback snapshot: expected 2, found 0. The installer refuses '
+                'PF teardown while SR-IOV VFs are enabled because nvidia_rs may '
+                'disable them on unbind and the installer does not recreate them. '
+                'Disable all VFs and rerun with RECONCILE_VF_COUNTS=1 to release '
+                'the recorded count.',
                 proc.stderr,
             )
             self.assertNotIn('prepare:0000:01:00.0', events)
@@ -2950,56 +2952,43 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertIn('bind:0000:01:00.0', events)
             self.assertIn(
                 'ABORT: the enabled VF count for 0000:01:00.0 changed since the '
-                'rollback snapshot: expected 2, found 0. The installer cannot '
-                'unbind a PF with unassigned SR-IOV VFs because the driver '
-                'disables them: restore the count and bind the VFs to a driver '
-                'before retrying, or disable all VFs and rerun with '
-                'RECONCILE_VF_COUNTS=1 to release the recorded count.',
+                'rollback snapshot: expected 2, found 0. The installer refuses '
+                'PF teardown while SR-IOV VFs are enabled because nvidia_rs may '
+                'disable them on unbind and the installer does not recreate them. '
+                'Disable all VFs and rerun with RECONCILE_VF_COUNTS=1 to release '
+                'the recorded count.',
                 proc.stderr,
             )
             self.assertNotIn('prepare:0000:01:00.0', events)
             self.assertFalse([e for e in events if e.startswith('unbind:')])
             self.assertIn('vf|0000:01:00.0|2', snapshot.read_text())
 
-    def test_refuses_teardown_of_enabled_unassigned_vfs(self):
-        with tempfile.TemporaryDirectory() as td:
-            work = Path(td)
-            proc, events = self.exercise(
-                devices=('0000:01:00.0',),
-                persistenced_active='1',
-                vf_counts={'0000:01:00.0': 2},
-                work_dir=work,
-            )
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn(
-                'ABORT: 0000:01:00.0 has 2 enabled unassigned SR-IOV VFs; the '
-                'driver disables unassigned VFs on unbind and the installer does '
-                'not recreate them. Disable them with \'echo 0 | sudo tee '
-                '/sys/bus/pci/devices/0000:01:00.0/sriov_numvfs\' and rerun, or '
-                'bind them to a driver before installation.',
-                proc.stderr,
-            )
-            self.assertFalse(
-                [e for e in events if e.startswith(('prepare:', 'unbind:'))]
-            )
-            self.assertFalse((work / 'persistenced-stopped').exists())
-            self.assertNotIn('systemctl:start nvidia-persistenced', events)
-
-    def test_assigned_vfs_survive_failed_unbind_rollback(self):
-        with tempfile.TemporaryDirectory() as td:
-            work = Path(td)
-            proc, events = self.exercise(
-                devices=('0000:01:00.0',),
-                fail_unbind_after_effect='0000:01:00.0',
-                persistenced_active='1',
-                vf_counts={'0000:01:00.0': 2},
-                vf_assigned=('0000:01:00.0',),
-                work_dir=work,
-            )
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn('bind:0000:01:00.0', events)
-            self.assertIn('systemctl:start nvidia-persistenced', events)
-            self.assertFalse((work / 'device-node-policy').exists())
+    def test_refuses_teardown_of_enabled_vfs_regardless_of_driver_binding(self):
+        for driver_bound in (False, True):
+            with self.subTest(driver_bound=driver_bound), \
+                 tempfile.TemporaryDirectory() as td:
+                work = Path(td)
+                proc, events = self.exercise(
+                    devices=('0000:01:00.0',),
+                    persistenced_active='1',
+                    vf_counts={'0000:01:00.0': 2},
+                    vf_driver_bound=('0000:01:00.0',) if driver_bound else (),
+                    work_dir=work,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(
+                    'ABORT: 0000:01:00.0 has 2 enabled SR-IOV VFs. The installer '
+                    'cannot verify that the kernel counts them as guest-assigned, '
+                    'so nvidia_rs may disable them on unbind and they are not '
+                    'recreated. Disable them with \'echo 0 | sudo tee '
+                    '/sys/bus/pci/devices/0000:01:00.0/sriov_numvfs\' and rerun.',
+                    proc.stderr,
+                )
+                self.assertFalse(
+                    [e for e in events if e.startswith(('prepare:', 'unbind:'))]
+                )
+                self.assertFalse((work / 'persistenced-stopped').exists())
+                self.assertNotIn('systemctl:start nvidia-persistenced', events)
 
     def test_reconciles_retained_vf_count_when_operator_disabled_vfs(self):
         with tempfile.TemporaryDirectory() as td:
