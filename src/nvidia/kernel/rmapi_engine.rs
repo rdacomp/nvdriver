@@ -23302,6 +23302,7 @@ mod tests {
         assert!(eng3.pt_quiescence_unconfirmed());
 
         // (d) Genuine read of 0 on both RUNLIST_PREEMPT_REG and GR_CUR_CTX still reports clean stop.
+        use nv_rs_core::gpu::gr_golden as gg;
         let mut eng4 = LiveEngine::new();
         eng4.active = true;
         eng4.gpu_id = 56;
@@ -23316,10 +23317,19 @@ mod tests {
             m.hub_fault_status = 0;
             m.gr_busy_forever = false;
             m.fail_gr_cur_ctx_read = false;
+            // GR is out of reset: `wait_gr_idle` returns before `GR_CUR_CTX` otherwise.
+            m.plain_regs
+                .insert(u64::from(gg::PMC_ENABLE), gg::PMC_ENABLE_GR);
+            m.read_seq
+                .insert(u64::from(gg::GR_CUR_CTX), [0].into_iter().collect());
         });
         assert!(
             eng4.deactivate(),
             "successful preempt write + genuine 0 readback must report clean stop"
+        );
+        assert!(
+            mock.with(|m| m.read_seq[&u64::from(gg::GR_CUR_CTX)].is_empty()),
+            "the clean stop must rest on a read of GR_CUR_CTX"
         );
         assert!(!eng4.pt_quiescence_unconfirmed());
         assert_eq!(eng4.used_runlists, 0);
