@@ -8,7 +8,7 @@
 # The teardown runs with udev's exec queue stopped, so nothing loads a stock module while the GPU is unbound, and
 # every rmmod is timed (NV_RS_RMMOD_TIMEOUT, default 30 s): one that hangs stops the reload without a rollback.
 # NV_RS_RELEASE_RETAINED=1 lets a pinned nvidia_rs (GSP teardown kept its DMA memory) be freed by an FLR of the unbound
-# GPU (debugfs release_retained, a driver change not upstream yet) instead of rolling back. Never set it on geodd03 (AGENTS.md section 2).
+# GPU (the driver's release_retained attribute) instead of rolling back. Never set it on geodd03 (AGENTS.md section 2).
 # Run from an SSH session (stopping the display manager ends any active graphical session): the unit
 # display-manager.service names under systemd (gdm3, sddm), the enabled one under runit (nv_rs_dm_service).
 # The replacements must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh).
@@ -533,10 +533,10 @@ timed_rmmod() { # timed_rmmod MODULE: rmmod's status; exits when it does not com
 }
 
 # NV_RS_RELEASE_RETAINED=1 only: frees what pins an unbound nvidia_rs after a GSP teardown that kept the firmware's DMA
-# memory, by the driver's FLR of the GPU (debugfs release_retained, not upstream yet). Fails when not enabled, not
+# memory, by the driver's FLR of the GPU (its sysfs attribute release_retained). Fails when not enabled, not
 # available, the GPU is bound, or the module stays pinned.
 release_retained() {
-    local rel=/sys/kernel/debug/nvidia_rs/release_retained
+    local rel=/sys/bus/pci/drivers/nvidia_rs/release_retained
     [ "${NV_RS_RELEASE_RETAINED:-0}" = 1 ] && [ -e "${rel}" ] || return 1
     [ ! -e "/sys/bus/pci/devices/${PCI_BDF}/driver" ] || return 1
     echo "nvidia_rs is still pinned: resetting ${PCI_BDF} by FLR through ${rel}"

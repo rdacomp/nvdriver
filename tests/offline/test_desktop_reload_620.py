@@ -18,7 +18,8 @@ RELEASE = "620.73.04"
 BDF = "0000:01:00.0"
 
 # LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns. INSMOD_REJECT: the content of a
-# module file insmod refuses.
+# module file insmod refuses. PINNED: nvidia_rs stays pinned until its release_retained is written; its wait
+# for that then only moves the shell's clock.
 HOOKS = r'''
 for cmd in modprobe sv systemctl depmod chmod ln mknod; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
@@ -35,6 +36,13 @@ rmmod() {
     if [ "$1" = "${RMMOD_HANG:-}" ]; then sleep 30; fi
     [ "$1" != nvidia_rs ] || rm -r /sys/module/nvidia_rs
 }
+if [ -n "${PINNED:-}" ]; then
+    sleep() {
+        [ "${FUNCNAME[1]}" = wait_nvidia_rs_unloadable ] || { command sleep "$@"; return; }
+        SECONDS=$((SECONDS + 60))
+        [ ! -s /sys/bus/pci/drivers/nvidia_rs/release_retained ] || echo 0 > /sys/module/nvidia_rs/refcnt
+    }
+fi
 lsmod() { echo "Module Size Used"; for m in ${LOADED}; do echo "$m 1 0"; done; }
 mokutil() { echo "SecureBoot disabled"; }
 modinfo() {
@@ -52,7 +60,7 @@ modinfo() {
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class Reload620Tests(unittest.TestCase):
-    def reload(self, loaded, rmmod_hang="", insmod_reject="", absent="", udevadm_fail=""):
+    def reload(self, loaded, rmmod_hang="", insmod_reject="", absent="", udevadm_fail="", pinned=False, release="0"):
         """Reload with the build's modules, each holding its own name, over installed ones that hold "old NAME"
         (ABSENT was not installed). The udevadm command line UDEVADM_FAIL fails. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,7 +85,9 @@ class Reload620Tests(unittest.TestCase):
             # the GPU is bound to nvidia_rs, so the reload unbinds it and binds it again
             (work / "sys/bus/pci/drivers/nvidia_rs" / BDF).mkdir(parents=True)
             (work / "sys/module/nvidia_rs/holders").mkdir(parents=True)
-            (work / "sys/module/nvidia_rs/refcnt").write_text("0\n")
+            (work / "sys/module/nvidia_rs/refcnt").write_text(f"{int(pinned)}\n")
+            retained = work / "sys/bus/pci/drivers/nvidia_rs/release_retained"
+            retained.touch()
             result = subprocess.run(
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
                  "--die-with-parent", "--cap-drop", "ALL",
@@ -99,11 +109,13 @@ class Reload620Tests(unittest.TestCase):
                  "--setenv", "LOADED", " ".join(loaded),
                  "--setenv", "RMMOD_HANG", rmmod_hang, "--setenv", "INSMOD_REJECT", insmod_reject,
                  "--setenv", "UDEVADM_FAIL", udevadm_fail,
+                 "--setenv", "PINNED", "1" if pinned else "", "--setenv", "NV_RS_RELEASE_RETAINED", release,
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/reload_stage1.sh"],
                 capture_output=True, text=True, timeout=60,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
+            self.released = retained.read_text()
             self.installed = {ko.stem: ko.read_text() for ko in mod_dir.iterdir()}
             return result, ops
 
@@ -128,6 +140,17 @@ class Reload620Tests(unittest.TestCase):
                          ["nvidia_rs.ko", "nvidia_rs_drm.ko", "nvidia_rs_modeset.ko"])
         self.assertEqual(self.installed, {ko: ko for ko in OLD})
         self.assertFalse(any("bridge" in op or "nvidia-modeset" in op for op in ops), ops)
+
+    def test_a_pinned_core_is_released_only_when_asked(self):
+        loaded = ["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"]
+        result, ops = self.reload(loaded, pinned=True, release="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.released, BDF + "\n")
+        self.assertIn("rmmod nvidia_rs", ops)
+        result, ops = self.reload(loaded, pinned=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.released, "")
+        self.assertNotIn("rmmod nvidia_rs", ops)
 
     def test_a_loaded_stock_driver_is_refused_before_anything_changes(self):
         for stock in ("nvidia", "nvidia_modeset"):
