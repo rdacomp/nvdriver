@@ -1563,6 +1563,8 @@ impl Ga10xMem {
         } else {
             VfTlbInvalidate::VideoPdb(pdb)
         };
+        // stock calls `kbusFlush_HAL` before each `gvaspaceInvalidateTlb`
+        self.drain_pt_writes();
         command.issue(
             || self.invalidate_wait(),
             |reg, value| self.regs.wr(reg, value),
@@ -3399,6 +3401,10 @@ mod tests {
             mem.wr64(FLOOR, 1);
             mem.drain_pt_writes();
             assert_eq!(taken(), [('r', win), ('w', 0), ('r', 0), ('r', win)]);
+            // a TLB invalidate must not overtake the entries it is for
+            mem.wr64(WINDOW, 1);
+            mem.tlb_invalidate(0).unwrap();
+            assert_eq!(taken(), [('w', win), ('r', win), ('W', u64::from(fw::VF_MMU_INVALIDATE))]);
             mem.unmap_pt_bar2();
             mem.wr64(WINDOW, 1);
             assert_eq!(taken(), [('u', 0), ('w', win)]);

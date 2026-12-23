@@ -779,7 +779,7 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (pci)
         abort();
     if (gsp_regs_on) {
-        if (pt_trace_on && offset >> 20 == 7)
+        if (pt_trace_on && (offset >> 20 == 7 || offset == 0x00b830b0u)) /* PRAMIN and the TLB invalidate */
             pt_trace_add('W', offset);
         if (offset == 0x00070000u)
             value = 0;
