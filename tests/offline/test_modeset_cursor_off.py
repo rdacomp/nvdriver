@@ -107,7 +107,7 @@ struct nv_rs_kms_head_state {
 struct nv_rs_kms_device {
     struct mutex commit_lock;
     u8 *disp_bar0;
-    bool hw_channels_ready;
+    bool hw_channels_ready, gpu_removed;
     bool cursor_ready[4];
     struct nv_rs_kms_pb core_pb;
     u32 core_put;
