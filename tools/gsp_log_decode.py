@@ -23,10 +23,14 @@ Arguments that point into the GSP-RM image's read-only data are resolved against
 Call sites are annotated from tools/gsp_log_sites.tsv: our best guess of what each site prints, keyed by
 the firmware's `.fwversion` (site addresses change with every build). Grow it as sites are identified.
 
-Usage: gsp_log_decode.py gsp_logs.bin [--fw gsp_tu10x.bin] [--ring LOGRM] [--last N] [--sites]
+Decode the debugfs file itself where you can: only then are slots found that were refilled while it was read.
+A copy made with `cat` can hold a record with newer arguments.
+
+Usage: gsp_log_decode.py gsp_logs [--fw gsp_tu10x.bin] [--ring LOGRM] [--last N] [--sites]
 """
 import argparse
 import collections
+import os
 import struct
 import sys
 
@@ -52,6 +56,33 @@ def rings(data):
         off = body + size
     if off != len(data):
         raise TruncatedRing(f"trailing {len(data) - off} bytes are not a complete ring")
+
+
+def capture(path):
+    """The stream in `path`. debugfs serves it in chunks and the driver goes on copying between them, so each ring's
+    `put` is read again at the end: slots refilled since are marked lost, all of them if GSP-RM booted again. A saved
+    capture does not change and comes back as it is, and so does a pipe, which cannot be read twice."""
+    with open(path, "rb", buffering=0) as f:
+        data = bytearray()
+        while chunk := f.read(1 << 20):
+            data += chunk
+        off = 0 if f.seekable() else len(data)
+        while off + 32 <= len(data):
+            size, _, put = struct.unpack_from("<QQQ", data, off + 8)
+            ring, cap = off + 24, (size >> 3) - 1
+            off = ring + size
+            if cap <= 0 or not put or off > len(data):
+                continue
+            at = lambda i: ring + 8 * (1 + i % cap)
+            now, newest = os.pread(f.fileno(), 8, ring), os.pread(f.fileno(), 8, at(put - 1))
+            now = struct.unpack("<Q", now)[0] if len(now) == 8 else 0
+            again = now < put or newest != data[at(put - 1):at(put - 1) + 8]
+            if now == put and not again:
+                continue
+            # one more record may be half written before `put` moves
+            for i in range(max(0, put - cap), put if again else min(put, now + MAX_ARGS + 2 - cap)):
+                struct.pack_into("<Q", data, at(i), LOG_LOST_POISON)
+    return bytes(data)
 
 
 # The stripped logging metadata sits above every section the GSP-RM image keeps (.fwimage ELF ends near
@@ -100,9 +131,8 @@ def records(ring, lost=0):
                 task, site = 0, meta
             base = cur - n
             args = [q(base + i) for i in range(n - 2)]
-            # A loss gap is marked per qword, so it can end inside a packed record.
-            if packed and (ts == LOG_LOST_POISON or meta == LOG_LOST_POISON
-                           or any(a == LOG_LOST_POISON for a in args)):
+            # A loss gap is marked per qword, so it can end inside a record.
+            if LOG_LOST_POISON in (ts, meta, *args):
                 break
             out.append((ts, task, site, args))
             cur = base
@@ -174,7 +204,7 @@ def _elf_sections(elf):
         yield elf[names + h[0]:elf.index(b"\0", names + h[0])].decode(), h[3], h[4], h[5], h[1]
 
 
-SITES_DB = __import__("os").path.join(__import__("os").path.dirname(__file__), "gsp_log_sites.tsv")
+SITES_DB = os.path.join(os.path.dirname(__file__), "gsp_log_sites.tsv")
 
 
 def site_guesses(path, version):
@@ -229,7 +259,7 @@ def main():
     text = firmware_strings(a.fw) if a.fw else (lambda va: None)
     guess = site_guesses(SITES_DB, firmware_version(a.fw)) if a.fw else {}
     show = lambda x: f'"{text(x)}"' if text(x) else f"0x{x:x}"
-    data = open(a.stream, "rb").read()
+    data = capture(a.stream)
     try:
         ring_list = list(rings(data))
     except TruncatedRing as e:

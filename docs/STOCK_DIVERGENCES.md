@@ -634,8 +634,8 @@ a new entry starts at SD-26.
   `tools/gsp_log_sites.tsv`).
 - **Not mirrored:** a GMC profile (`LOGS_GMC`, eight rings, would cost 64 MiB of mirrors per GPU) and a ring
   whose mirror could not be allocated. There debugfs serves the live ring: only the last ring's worth (64 KiB,
-  4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten, and nothing is left once GSP-RM is torn
-  down.
+  4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten (slots lost during the read are marked in
+  the data), and nothing is left once GSP-RM is torn down.
 - **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
   `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`).
 - **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure.

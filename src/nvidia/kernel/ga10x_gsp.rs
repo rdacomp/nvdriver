@@ -450,6 +450,37 @@ fn log_commit_lost(mirror: &mut [u8], seen: u64, from: u64, put: u64, put_after:
     intact - seen
 }
 
+/// One drain of `ring`, whose cursor reads `put`, into `mirror`. `put_after` reads the cursor again once the slots are
+/// copied; if it cannot (`None`), all that was copied counts as overwritten. When GSP-RM booted again the mirror
+/// starts over, its loss count too. If that shows only after the copy, slots below the mirror's published `put` may
+/// hold the new boot's qwords, so nothing in it is offered until the next drain.
+fn drain_log_ring(
+    mirror: &mut [u8],
+    ring: &[u8],
+    put: u64,
+    seen: &mut u64,
+    lost: &mut u64,
+    put_after: impl FnOnce() -> Option<u64>,
+) {
+    if put < *seen {
+        nv_rs_core::le::idx::zero(&mut mirror[8..]);
+        (*seen, *lost) = (0, 0);
+    }
+    let cap = (ring.len() / 8 - 1) as u64;
+    let from = (*seen).max(put.saturating_sub(cap));
+    mirror_span(mirror, Some(ring), from, put);
+    let after = put_after().unwrap_or(u64::MAX);
+    let published = if after < put {
+        *lost = 0;
+        0
+    } else {
+        *lost += log_commit_lost(mirror, *seen, from, put, after, cap);
+        put
+    };
+    let _ = fw::wr64(mirror, 0, published);
+    *seen = published;
+}
+
 fn log_ring_name(gmc: bool, tu: bool, i: usize) -> Option<&'static [u8]> {
     if gmc {
         LOGS_GMC.get(i).map(|l| l.0)
@@ -1589,31 +1620,12 @@ impl Ga10xGsp {
                 (core::slice::from_raw_parts(cpu.cast_const(), bytes), core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES))
             };
             let put = read_put();
-            let mut seen = self.log_seen[i];
-            if put == seen || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err() {
+            if put == self.log_seen[i] || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err() {
                 continue;
             }
-            if put < seen {
-                // the ring started over (GSP-RM booted again)
-                nv_rs_core::le::idx::zero(&mut mirror[8..]);
-                seen = 0;
-            }
-            let cap = (bytes / 8 - 1) as u64;
-            let from = seen.max(put.saturating_sub(cap));
-            mirror_span(mirror, Some(ring), from, put);
             // `put` again, ordered after the copy: GSP-RM may have lapped part of what was copied
-            if self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_err() {
-                continue;
-            }
-            let put_after = read_put();
-            if put_after < put {
-                // booted again during the copy: the next drain starts over, also when `put` has passed `seen` by then
-                self.log_seen[i] = 0;
-                continue;
-            }
-            self.log_lost[i] += log_commit_lost(mirror, seen, from, put, put_after, cap);
-            let _ = fw::wr64(mirror, 0, put);
-            self.log_seen[i] = put;
+            let put_after = || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_ok().then(read_put);
+            drain_log_ring(mirror, ring, put, &mut self.log_seen[i], &mut self.log_lost[i], put_after);
         }
     }
 
@@ -1624,10 +1636,13 @@ impl Ga10xGsp {
     /// (`tools/gsp_log_decode.py`): the format strings live in `gsp_log_*.bin`, which is not shipped. Returns the
     /// bytes copied, 0 past the end.
     ///
+    /// The header's count is for mirrors. A live ring's stays 0: its slots are read after the header, so what was
+    /// overwritten by then is marked in the slots themselves, with [`LOG_LOST_POISON`].
+    ///
     /// Only a read at offset 0 drains the rings, so the chunks of one capture do not move the mirror under it
     /// themselves. RPC waits and event drains still copy into it between chunks; that changes only slots past the
-    /// `put` the capture read, which alias its oldest ones once a mirror has wrapped. A reader that needs every
-    /// record intact reads `put` again after its slots and drops those it lapped.
+    /// `put` the capture read, which alias its oldest ones once a mirror has wrapped. A reader therefore reads `put`
+    /// again after its slots and drops those it lapped, as `capture()` in `tools/gsp_log_decode.py` does.
     #[inline(never)]
     pub(crate) fn log_read(&mut self, off: u64, dst: &mut [u8]) -> usize {
         if off == 0 {
@@ -8570,6 +8585,36 @@ mod log_mirror_tests {
             (super::LOG_LOST_POISON, super::LOG_LOST_POISON, 0)
         );
         assert_eq!((word(&m, 150), word(&m, 199), word(&m, 89)), (0x150, 0x199, u64::MAX));
+    }
+
+    #[test]
+    fn a_restarted_ring_starts_the_mirror_and_its_loss_count_over() {
+        use super::drain_log_ring;
+        let old = ring(100, &[(0, 0xa0), (59, 0xa9)]);
+        let new = ring(100, &[(0, 0xb0), (1, 0xb1)]);
+        let drained = |lost| {
+            let (mut m, mut seen, mut lost) = (std::vec![0u8; 8 + 50 * 8], 0, lost);
+            drain_log_ring(&mut m, &old, 60, &mut seen, &mut lost, || Some(60));
+            (m, seen, lost)
+        };
+        // seen before the copy
+        let (mut m, mut seen, mut lost) = drained(7);
+        assert_eq!((seen, lost), (60, 7));
+        drain_log_ring(&mut m, &new, 2, &mut seen, &mut lost, || Some(2));
+        assert_eq!((seen, lost, m[0], word(&m, 0), word(&m, 9)), (2, 0, 2, 0xb0, 0));
+        // seen only after it: the copy went over the mirror's oldest slots, so its `put` is gone too
+        for after in [0, 5] {
+            let (mut m, mut seen, mut lost) = drained(7);
+            drain_log_ring(&mut m, &new, 70, &mut seen, &mut lost, || Some(after));
+            assert_eq!((seen, lost, m[..8].iter().all(|b| *b == 0)), (0, 0, true));
+            drain_log_ring(&mut m, &new, 2, &mut seen, &mut lost, || Some(2));
+            assert_eq!((seen, lost, m[0], word(&m, 0), word(&m, 1)), (2, 0, 2, 0xb0, 0xb1));
+        }
+        // not known: only the new qwords are lost, the older ones stay
+        let (mut m, mut seen, mut lost) = drained(7);
+        drain_log_ring(&mut m, &old, 70, &mut seen, &mut lost, || None);
+        assert_eq!((seen, lost, m[0], word(&m, 59)), (70, 17, 70, 0xa9));
+        assert!((60..70).all(|i| word(&m, i) == super::LOG_LOST_POISON));
     }
 
     #[test]

@@ -3,7 +3,9 @@
 import os
 import struct
 import sys
+import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsp_log_decode as g  # noqa: E402
@@ -31,6 +33,62 @@ class LibOS2Split(unittest.TestCase):
         hour = 3_600_000_000_000
         recs = g.records(ring(16, [SITE, 1_000, SITE + 8, 1_000 + 2 * hour]))
         self.assertEqual([r[0] for r in recs], [1_000, 1_000 + 2 * hour])
+
+
+    def test_first_record_with_a_lost_argument_is_dropped(self):
+        self.assertEqual([r[0] for r in g.records(ring(16, [g.LOG_LOST_POISON, SITE, 1_000, SITE, 2_000]))], [2_000])
+
+
+class Capture(unittest.TestCase):
+    """The driver copies into a wrapped mirror between the chunks of one read."""
+
+    def capture(self, change, put=None):
+        cap, qwords = 64, [v for ts in range(1, 41) for v in (SITE, ts)]
+
+        def stream(qwords, put=None):
+            body = ring(cap, qwords)
+            body = body if put is None else struct.pack("<Q", put) + body[8:]
+            return b"LOGRM\0\0\0" + struct.pack("<QQ", len(body), 0) + body
+
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(stream(qwords))
+            f.flush()
+            real = os.pread
+
+            def pread(*args):  # the first re-read of `put` comes after the slots
+                if change:
+                    with open(f.name, "r+b") as w:
+                        w.write(stream(change(qwords), put))
+                return real(*args)
+
+            with unittest.mock.patch.object(g.os, "pread", pread):
+                data = g.capture(f.name)
+            return data == stream(qwords), [r[0] for _, body, lost in g.rings(data) for r in g.records(body, lost)]
+
+    def test_a_capture_that_does_not_change_is_kept(self):
+        self.assertEqual(self.capture(None), (True, list(range(10, 41))))
+
+    def test_slots_refilled_during_the_read_are_lost(self):
+        same, got = self.capture(lambda q: q + [SITE, 41, SITE, 42])
+        self.assertFalse(same)
+        # qwords 16..42 are gone (84 written, one record of 22 in flight, 64 slots); 42 and 43 lack a predecessor
+        self.assertEqual(got, list(range(23, 41)))
+
+    def test_a_pipe_is_read_once(self):
+        r, w = os.pipe()
+        body = ring(4, [SITE, 10])
+        os.write(w, b"LOGRM\0\0\0" + struct.pack("<QQ", len(body), 0) + body)
+        os.close(w)
+        try:
+            self.assertEqual(g.capture(f"/dev/fd/{r}")[24:], body)
+        finally:
+            os.close(r)
+
+    def test_nothing_is_kept_when_gsp_rm_booted_again(self):
+        # the driver sets `put` to 0 and may leave the slot of the newest record as it was
+        self.assertEqual(self.capture(lambda q: q, put=0), (False, []))
+        for n in (0, 5, 40, 45):  # `put` below the old one, the same, and past it
+            self.assertEqual(self.capture(lambda q: [v for ts in range(n) for v in (SITE, 900 + ts)]), (False, []))
 
 
 class LibOS3Walk(unittest.TestCase):
