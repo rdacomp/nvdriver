@@ -3847,7 +3847,10 @@ impl Ga10xGsp {
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, tx, seq)?;
+        if let Err(e) = self.push(function, tx, seq) {
+            self.note_rpc_outcome(Some(e));
+            return Err(e); // no `flush_async`: it would wait for room once more
+        }
         let r = self.wait(function, seq, rx, RPC_TIMEOUT_MS);
         self.note_rpc_outcome(r.as_ref().err().copied());
         self.flush_async();

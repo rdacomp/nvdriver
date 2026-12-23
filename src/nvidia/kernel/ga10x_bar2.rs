@@ -218,6 +218,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_full_queue_counts_as_a_timeout_for_rpc_too() {
+        with_test_running_no_send_transport(|gsp| {
+            gsp.set_test_cmdq_full(true);
+            assert_eq!(gsp.rpc(UPDATE_BAR_PDE, &[0; 24], &mut [0; 24]), Err(crate::ga10x_gsp::ETIMEDOUT));
+            assert!(gsp.rpc_timed_out);
+        });
+    }
+
     /// Suspend and unload must not wait for a stuck GSP-RM once more than the RPCs before did.
     #[test]
     fn close_sends_nothing_after_an_rpc_that_timed_out() {
