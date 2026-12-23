@@ -162,6 +162,7 @@ struct nv_rs_modeset_sysmem_park {
 	u64 pin_token;
 	struct sg_table *sgt;
 	struct device *dma_dev;
+	u64 vram_token;
 	void *owner;
 };
 
@@ -299,7 +300,9 @@ struct nv_rs_kms_ops {
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
 	/* The GPU goes: system memory keeps its pages and kernel mapping for the consumers still holding them, and
-	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
+	 * leaves the device; free_memory(NULL, mem) frees it later. Other memory (video, or without `pages`) is
+	 * gone for the caller, and freed at once. While a head may still scan out, the backing of either outlives
+	 * this until the RM client's free is confirmed. */
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
 

@@ -118,9 +118,9 @@ class DrmTeardownRetention(unittest.TestCase):
         src = self.src
         self.assertIn("static bool nv_rs_fb_has_scanout_source(", src)
         chk = re.search(r"\nstatic int nv_rs_plane_atomic_check\(.*?\n\}", src, re.S).group(0)
-        self.assertRegex(chk, r"DRM_PLANE_TYPE_PRIMARY &&\s*!nv_rs_fb_has_scanout_source\(")
+        self.assertRegex(chk, r"if \(!nv_rs_kms_enter\(nv_dev, &idx\)\)\s*ret = -ENODEV;\s*else if \(!nv_rs_fb_has_scanout_source\(")
         tail = chk[chk.index("nv_rs_fb_has_scanout_source("):]
-        self.assertIn("return -EINVAL", tail)
+        self.assertRegex(tail, r"ret = -EINVAL;\s*nv_rs_kms_exit\(idx\);\s*if \(ret\)\s*return ret;")
 
     def test_no_unreachable_deferred_teardown_machinery(self):
         # The retry worker could never be scheduled (exit has exiting=true, gpu_remove handles its
@@ -526,7 +526,7 @@ struct nv_rs_kms_memory { u32 page_count; u8 is_vidmem; u64 vram_token, bar1_phy
                           void *kmap_addr; int bar1_lock; };
 struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; u32 fb_slot, unconfirmed_ctxdma_handle;
                              struct sg_table *sysmem_dma_sgt; struct device *sysmem_dma_dev;
-                             bool dma_unconfirmed, consumer_held, rm_pending; };
+                             bool dma_unconfirmed, consumer_held, rm_pending; u32 retained_gpu_id; };
 static int nv_rs_kms_disowned_lock __attribute__((unused));
 struct nv_rs_kms_semsurf_waiter { struct list_head link; };
 struct nv_rs_kms_semsurf { int lock; struct list_head waiters; u32 rm_client, rm_max_mem_handle, rm_sem_mem_handle,
@@ -800,7 +800,7 @@ class GpuRemovalLeak(unittest.TestCase):
                            input=REMOVED_IOCTL_HARNESS.replace("%s", body), text=True, check=True)
             subprocess.run([str(exe)], check=True)
         ops = "\n".join(fn(sig) for sig in ("static bool kms_release_entry_rm_handles(", "static void kms_release_sysmem_pages(",
-                                             "static void kms_release_sysmem_dma(", "static void kms_free_memory_entry(", "static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,\n\t\t\t\tstruct nv_rs_kms_semsurf *ss)\n{",
+                                             "static void kms_release_sysmem_dma(", "static void kms_unmap_mem_entry(", "static void kms_retain_mem_entry(", "static void kms_free_memory_entry(", "static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,\n\t\t\t\tstruct nv_rs_kms_semsurf *ss)\n{",
                                              "static int kms_validate_commit_locked(",
                                              "static int kms_validate_commit(struct",
                                              "static int kms_validate_mode(struct", "static int kms_enable_vblank("))
@@ -1004,8 +1004,12 @@ class KmsCloseOrdering(unittest.TestCase):
         self.assertRegex(close, r"if \(root_freed\) \{\s*LIST_HEAD\(retained_mem\);\s*unsigned long flags;\s*if \(dev->core_pb\.os_handle\)\s*nv_rs_modeset_dma_free")
         self.assertIn("list_add_tail(&ret->link, &nv_rs_retained_session_list);", close)
         mem = close[close.index("mutex_lock(&nv_rs_kms_lock);\n\tif (client_freed) {"):]
-        self.assertLess(mem.index("kms_free_memory_entry(dev, entry)"), mem.index("} else if (!list_empty(&dev->mem_list)) {"))
-        self.assertIn("leaking display memory", mem)
+        self.assertIn("kms_free_memory_entry(dev, entry)", mem)
+        # Memory still on the device's list then goes to the retained session, not to nobody.
+        kept = close[close.index("bool has_unconfirmed;"):close.index("has_unconfirmed = (unquiesced_mask")]
+        order = [kept.index(c) for c in ("kms_unmap_mem_entry(dev, entry);", "kms_retain_mem_entry(dev, entry);",
+                                         "list_splice_init(&dev->retained_mem_list, &retained_mem);")]
+        self.assertEqual(order, sorted(order))
         self.assertNotIn("nv_rs_kms_pending_roots", self.src)
 
 

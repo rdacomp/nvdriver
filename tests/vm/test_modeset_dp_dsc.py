@@ -2963,6 +2963,10 @@ static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{
     (void)d; (void)f; (void)h; (void)a;
 }}
+static inline void kms_unmap_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d; (void)e; }}
+static inline void kms_retain_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    list_add_tail(&e->link, &d->retained_mem_list);
+}}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
     if (d->h_client == 0U) /* as the driver: a DMA-mapped entry whose RM free is unconfirmed */
         list_add_tail(&e->link, &d->retained_mem_list);
@@ -3906,6 +3910,10 @@ static void nv_rs_modeset_unregister_irq_callback(u32 s) {{ (void)s; }}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
+static inline void kms_unmap_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d; (void)e; }}
+static inline void kms_retain_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    list_add_tail(&e->link, &d->retained_mem_list);
+}}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     if (probe_channels) {{

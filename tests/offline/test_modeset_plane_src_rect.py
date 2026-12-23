@@ -94,6 +94,8 @@ struct drm_crtc_state { int dummy; };
 struct drm_plane { enum drm_plane_type type; void *dev; };
 /* the PR's scanout-source rule is covered by its own tests: every fb here has one */
 #define to_nv_drm_dev(d) (d)
+#define nv_rs_kms_enter(d, i) ((void)(d), *(i) = 0, true)
+#define nv_rs_kms_exit(i) ((void)(i))
 #define nv_rs_fb_has_scanout_source(d, f) ((void)(d), (void)(f), true)
 struct drm_plane_state {
     struct drm_crtc *crtc;

@@ -127,6 +127,17 @@ static void nv_rs_rmapi_os_release_kms_pages(u64 token)
     released_pins[released_pin_count++] = token;
 }
 
+static u32 vram_gpu;
+static u64 vram_token;
+static unsigned int vram_frees;
+static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token)
+{
+    assert(token);
+    vram_gpu = gpu_id;
+    vram_token = token;
+    vram_frees++;
+}
+
 /* Stop verdicts: consumed by the reclaimer, only read by the drain. */
 static u32 quiesced_gpu[4];
 static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
@@ -183,6 +194,9 @@ struct nv_rs_kms_memory {
     u32 page_count;
     u64 sysmem_pin_token;
     struct page **pages;
+    u64 vram_token;
+    bool is_vidmem;
+    u32 refcount, rm_ctxdma_handle, rm_mem_handle;
 };
 
 struct nv_rs_kms_mem_entry {
@@ -193,6 +207,8 @@ struct nv_rs_kms_mem_entry {
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
+    bool disowned;
+    u32 retained_gpu_id, unconfirmed_ctxdma_handle, fb_slot;
     struct nv_rs_modeset_sysmem_park park;
 };
 
@@ -259,7 +275,7 @@ int main(void)
 
     /* Unload with every retained free refused so far: c1 holds a confirmed-path entry, an entry
      * disowned by DRM (no consumer left) and a parked notifier buffer; c2 and c3 one entry each. */
-    make_entry(&session_c1, 2, 0x11, false, false);
+    make_entry(&session_c1, 2, 0x11, false, false)->mem.vram_token = 0x9001;
     make_entry(&session_c1, 1, 0x12, true, false);
     held = make_entry(&session_c1, 1, 0x13, true, true);
     make_entry(&session_c2, 3, 0x21, false, false);
@@ -271,7 +287,7 @@ int main(void)
     kms_park_retained_mem_list(&session_c3, gpu_b, 0xc3);
     assert(list_empty(&session_c1) && list_empty(&session_c2) && list_empty(&session_c3));
     /* Nothing is released at unload: the firmware may still read through the refused ctxdma. */
-    assert(unmap_calls == 0 && put_page_calls == 0 && released_pin_count == 0 && kvfree_calls == 0);
+    assert(unmap_calls == 0 && put_page_calls == 0 && released_pin_count == 0 && kvfree_calls == 0 && !vram_frees);
     assert(list_count(&nv_rs_retained_sysmem_list) == 4);
     assert(destroy_sync_calls == 4);
     /* An entry that still claims a DRM consumer is neither parked nor freed under it. */
@@ -292,6 +308,7 @@ int main(void)
     assert(dma_free_calls == 1 && list_empty(&nv_rs_retained_dma_list));
     assert(unmap_calls == 2 && sg_free_calls == 2 && put_device_calls == 2);
     assert(put_page_calls == 3 && kvfree_calls == 2);
+    assert(vram_frees == 1 && vram_gpu == gpu_a && vram_token == 0x9001);
     assert(released_pin_count == 2 && pin_released(0x11) && pin_released(0x12));
     assert(list_count(&nv_rs_retained_sysmem_list) == 2);
 
@@ -326,7 +343,7 @@ int main(void)
         LIST_HEAD(session_c7);
         unsigned int pins_before, pages_before;
 
-        make_entry(&session_c6, 2, 0x61, false, false);
+        make_entry(&session_c6, 2, 0x61, false, false)->mem.vram_token = 0x9006;
         make_entry(&session_c7, 1, 0x71, false, false);
         kms_park_retained_mem_list(&session_c6, gpu_b, 0xc6);
         kms_park_retained_mem_list(&session_c7, gpu_a, 0xc7);
@@ -336,6 +353,7 @@ int main(void)
         nv_rs_modeset_dma_drain();
         assert(list_empty(&nv_rs_retained_sysmem_list));
         assert(released_pin_count == pins_before && put_page_calls == pages_before + 2);
+        assert(vram_frees == 1); /* like the pin: the RM node is already down */
         assert(op_calls == 5 && mutex_depth == 0);
     }
 
@@ -345,7 +363,142 @@ int main(void)
 """
 
 
+DISOWN_CASES = r"""
+static struct nv_rs_kms_device dev;
+
+static struct nv_rs_kms_mem_entry *vid(void)
+{
+    struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+
+    assert(e);
+    e->mem.is_vidmem = true;
+    e->mem.refcount = 1;
+    e->mem.rm_mem_handle = 7;
+    e->mem.vram_token = 0x9001;
+    list_add_tail(&e->link, &dev.mem_list);
+    return e;
+}
+static struct nv_rs_kms_mem_entry *sys(bool pages)
+{
+    struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+
+    assert(e);
+    e->mem.refcount = 1;
+    e->mem.sysmem_pin_token = 0x11;
+    if (pages) {
+        e->mem.page_count = 1;
+        e->mem.pages = calloc(1, sizeof(*e->mem.pages));
+        e->mem.pages[0] = (struct page *)&dev;
+    }
+    list_add_tail(&e->link, &dev.mem_list);
+    return e;
+}
+
+int main(void)
+{
+    struct nv_rs_kms_mem_entry *e;
+
+    INIT_LIST_HEAD(&dev.mem_list);
+    INIT_LIST_HEAD(&dev.retained_mem_list);
+    dev.gpu_id = 0x100;
+
+    /* Every head confirmed off: video memory is freed at once. */
+    kms_disown_memory(&dev, &vid()->mem);
+    assert(vram_frees == 1 && list_empty(&dev.mem_list) && list_empty(&dev.retained_mem_list));
+
+    /* Each way a head can be unconfirmed keeps it, off the CPU, until the client's free is confirmed. */
+    for (int how = 0; how < 3; how++) {
+        dev.heads[3] = (struct nv_rs_kms_head_state){ .hw_active = how == 0, .hw_detach_pending = how == 1,
+                                                      .hw_scanout_live = how == 2 };
+        vram_frees = handle_frees = unmaps = 0;
+        e = vid();
+        e->mem.refcount = 2;
+        kms_disown_memory(&dev, &e->mem);
+        assert(!vram_frees && !unmaps && list_count(&dev.mem_list) == 1); /* another holder is left */
+        kms_disown_memory(&dev, &e->mem);
+        assert(!vram_frees && !handle_frees && unmaps == 1);
+        assert(list_empty(&dev.mem_list) && list_count(&dev.retained_mem_list) == 1);
+        kms_release_retained_mem_list(&dev.retained_mem_list);
+        assert(vram_frees == 1 && vram_gpu == 0x100 && vram_token == 0x9001);
+    }
+
+    /* System memory without its own pages: the RM page pin is what the display reads. */
+    kms_disown_memory(&dev, &sys(false)->mem);
+    assert(released_pin_count == 0 && list_count(&dev.retained_mem_list) == 1);
+    kms_release_retained_mem_list(&dev.retained_mem_list);
+    assert(released_pin_count == 1);
+
+    /* With pages, consumer and client both have to let go, in either order. */
+    for (int client_first = 0; client_first < 2; client_first++) {
+        put_page_calls = 0;
+        e = sys(true);
+        kms_disown_memory(&dev, &e->mem);
+        assert(!put_page_calls && e->dma_unconfirmed && list_count(&dev.retained_mem_list) == 1);
+        if (client_first)
+            kms_release_retained_mem_list(&dev.retained_mem_list);
+        else
+            kms_free_memory(NULL, &e->mem);
+        assert(!put_page_calls);
+        if (client_first)
+            kms_free_memory(NULL, &e->mem);
+        else
+            kms_release_retained_mem_list(&dev.retained_mem_list);
+        assert(put_page_calls == 1 && list_empty(&dev.retained_mem_list));
+    }
+    /* Confirmed off: the consumer's release is the last one. */
+    memset(dev.heads, 0, sizeof(dev.heads));
+    put_page_calls = 0;
+    e = sys(true);
+    kms_disown_memory(&dev, &e->mem);
+    assert(!put_page_calls && list_empty(&dev.retained_mem_list));
+    kms_free_memory(NULL, &e->mem);
+    assert(put_page_calls == 1);
+    assert(mutex_depth == 0 && spin_depth == 0);
+    return 0;
+}
+"""
+
+DISOWN_ENV = r"""
+#include <string.h>
+#define NV_RS_KMS_MAX_HEADS 4U
+struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, hw_scanout_live; };
+struct nv_rs_kms_device { u32 gpu_id; int commit_lock, retained_mem_lock; struct list_head mem_list, retained_mem_list;
+                          struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
+static int nv_rs_kms_lock;
+static unsigned int handle_frees, unmaps;
+static void kms_unmap_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e)
+{
+    unmaps += d && e->mem.is_vidmem;
+}
+static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e, bool free_vram)
+{
+    handle_frees++;
+    if (d && free_vram && e->mem.vram_token)
+        nv_rs_modeset_vram_free(d->gpu_id, e->mem.vram_token);
+    return true;
+}
+"""
+
+
 class UnloadRetainedBackingTests(unittest.TestCase):
+    def test_unconfirmed_scanout_keeps_disowned_memory_until_the_client_is_gone(self):
+        modeset = MODESET_SOURCE.read_text()
+        park_record = extract_block(ABI_HEADER.read_text(), "struct nv_rs_modeset_sysmem_park {", "\n};\n")
+        functions = [extract_function(modeset, f"static {signature}(") for signature in (
+            "void kms_release_sysmem_pages", "void kms_release_sysmem_dma")]
+        body = modeset.index("static void kms_release_retained_mem_list(struct list_head *list)\n{")
+        functions.append(extract_function(modeset[body:], "static void kms_release_retained_mem_list("))
+        functions += [extract_function(modeset, f"static {signature}(") for signature in (
+            "void kms_retain_mem_entry", "void kms_free_memory_entry", "void kms_free_memory",
+            "bool kms_scanout_unconfirmed", "void kms_disown_memory")]
+        program = "\n".join((MOCK, park_record, ENTRY, DISOWN_ENV, *functions, DISOWN_CASES))
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "probe"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
+                 "-x", "c", "-", "-o", str(probe)], input=program, text=True, check=True)
+            subprocess.run([probe], cwd=tmp, check=True)
+
     def test_failed_free_then_unload_parks_backings_until_confirmed_teardown(self):
         modeset = MODESET_SOURCE.read_text()
         header = ABI_HEADER.read_text()

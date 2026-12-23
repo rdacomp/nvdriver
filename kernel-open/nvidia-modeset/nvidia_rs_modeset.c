@@ -829,6 +829,8 @@ struct nv_rs_kms_mem_entry {
 	bool dma_unconfirmed;
 	bool rm_pending;
 	bool consumer_held;
+	/* The GPU of `mem.vram_token`, for a release that has no device any more (kms_retain_mem_entry). */
+	u32 retained_gpu_id;
 	/* Filled only when this module unloads with the entry still retained (kms_park_retained_mem_list):
 	 * the core module then owns the backing and the entry's allocation, and frees both. */
 	struct nv_rs_modeset_sysmem_park park;
@@ -3189,6 +3191,8 @@ static void kms_release_retained_mem_list(struct list_head *list)
 		}
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
+		if (entry->mem.vram_token)
+			nv_rs_modeset_vram_free(entry->retained_gpu_id, entry->mem.vram_token);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 	}
@@ -3226,9 +3230,11 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 		p->pin_token = entry->mem.sysmem_pin_token;
 		p->sgt = entry->sysmem_dma_sgt;
 		p->dma_dev = entry->sysmem_dma_dev;
+		p->vram_token = entry->mem.vram_token;
 		p->owner = entry;
 		entry->mem.pages = NULL;
 		entry->mem.sysmem_pin_token = 0;
+		entry->mem.vram_token = 0;
 		entry->sysmem_dma_sgt = NULL;
 		entry->sysmem_dma_dev = NULL;
 		kms_destroy_mem_entry_sync(entry);
@@ -3236,70 +3242,88 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 	}
 }
 
+/* Takes every CPU mapping off the memory: user and kernel BAR1 mappings of video memory, the vmap of system
+ * memory. */
+static void kms_unmap_mem_entry(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem_entry *entry)
+{
+	void __iomem *kmap_io = NULL;
+
+	if (!entry->mem.is_vidmem) {
+		if (entry->mem.kmap_addr) {
+			vunmap(entry->mem.kmap_addr);
+			entry->mem.kmap_addr = NULL;
+		}
+		return;
+	}
+	if (entry->mem.bar1_phys)
+		kms_zap_mem_bar1_revokers(&entry->mem);
+	mutex_lock(&entry->mem.bar1_lock);
+	if (entry->mem.kmap_addr) {
+		kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
+		entry->mem.kmap_addr = NULL;
+	}
+	mutex_unlock(&entry->mem.bar1_lock);
+	if (kmap_io)
+		iounmap(kmap_io);
+	if (dev && entry->mem.bar1_cookie) {
+		nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
+		entry->mem.bar1_cookie = 0;
+		entry->mem.bar1_phys = 0;
+	}
+}
+
+/* Hands an entry already off its list to the device's retained-memory list: the display may still read it, so it is
+ * freed only once the free of the RM client is confirmed, by this device's close or by its retained session. The
+ * root free takes the entry's RM handles with it. */
+static void kms_retain_mem_entry(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem_entry *entry)
+{
+	unsigned long flags;
+
+	entry->retained_gpu_id = dev->gpu_id;
+	INIT_LIST_HEAD(&entry->link);
+	spin_lock_irqsave(&dev->retained_mem_lock, flags);
+	list_add_tail(&entry->link, &dev->retained_mem_list);
+	spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+}
+
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
 	if (!entry)
 		return;
+	kms_unmap_mem_entry(dev, entry);
 	if (entry->mem.is_vidmem) {
-		void __iomem *kmap_io = NULL;
-
-		if (entry->mem.bar1_phys)
-			kms_zap_mem_bar1_revokers(&entry->mem);
-		mutex_lock(&entry->mem.bar1_lock);
-		if (entry->mem.kmap_addr) {
-			kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
-			entry->mem.kmap_addr = NULL;
-		}
-		mutex_unlock(&entry->mem.bar1_lock);
-		if (kmap_io)
-			iounmap(kmap_io);
-		if (dev && entry->mem.bar1_cookie) {
-			nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
-			entry->mem.bar1_cookie = 0;
-			entry->mem.bar1_phys = 0;
-		}
 		(void)kms_release_entry_rm_handles(dev, entry, true);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 		return;
 	}
-	if (entry->mem.kmap_addr) {
-		vunmap(entry->mem.kmap_addr);
-		entry->mem.kmap_addr = NULL;
+	if (entry->dma_unconfirmed) {
+		unsigned long flags;
+		bool pending;
+
+		/* the consumer's final release: until the client's free is confirmed, the RM side's owner
+		 * (the retained-memory list) keeps the entry and frees it then */
+		spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+		entry->consumer_held = false;
+		pending = entry->rm_pending;
+		spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+		if (pending)
+			return;
+		kms_release_sysmem_dma(entry);
+		kms_release_sysmem_pages(entry);
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
+		return;
 	}
 	if (entry->sysmem_dma_sgt) {
 		/* A GSP-mirrored pre-C9 scanout sysmem handle holds a live GPU DMA
 		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
 		 * page references; on refusal, transfer ownership to the GPU session's
 		 * retained-memory list so cleanup runs once client teardown is confirmed. */
-		if (entry->dma_unconfirmed) {
-			unsigned long flags;
-			bool pending;
-
-			/* the consumer's final release: until the client's free is confirmed, the RM side's owner
-			 * (the retained-memory list) keeps the entry and frees it then */
-			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
-			entry->consumer_held = false;
-			pending = entry->rm_pending;
-			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
-			if (pending)
-				return;
-			kms_release_sysmem_dma(entry);
-			kms_release_sysmem_pages(entry);
-			kms_destroy_mem_entry_sync(entry);
-			kfree(entry);
-			return;
-		}
 		if (!kms_release_entry_rm_handles(dev, entry, false)) {
-			if (dev) {
-				unsigned long flags;
-
-				INIT_LIST_HEAD(&entry->link);
-				spin_lock_irqsave(&dev->retained_mem_lock, flags);
-				list_add_tail(&entry->link, &dev->retained_mem_list);
-				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-			}
+			if (dev)
+				kms_retain_mem_entry(dev, entry);
 			return;
 		}
 		kms_release_sysmem_dma(entry);
@@ -3644,6 +3668,14 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			unsigned long flags;
 			bool has_unconfirmed;
 
+			/* memory nobody released before the close: the display may still scan it out */
+			mutex_lock(&nv_rs_kms_lock);
+			list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+				list_del(&entry->link);
+				kms_unmap_mem_entry(dev, entry);
+				kms_retain_mem_entry(dev, entry);
+			}
+			mutex_unlock(&nv_rs_kms_lock);
 			spin_lock_irqsave(&dev->retained_mem_lock, flags);
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
@@ -3717,21 +3749,14 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		kfree(dev->session_retention);
 		dev->session_retention = NULL;
 	}
-	/* Scanout surfaces live on mem_list: release them only once the RM root, and
-	 * with it every display channel that could still fetch them, is confirmed
-	 * gone. After an unconfirmed root FREE they stay allocated with the root
-	 * (a leak is safe, freeing under live scanout is not). */
+	/* Scanout surfaces live on mem_list: release them only once the RM root, and with it every display
+	 * channel that may read them, is confirmed free. Otherwise the retained session took them above. */
 	mutex_lock(&nv_rs_kms_lock);
 	if (client_freed) {
 		list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
 			list_del(&entry->link);
 			kms_free_memory_entry(dev, entry);
 		}
-	} else if (!list_empty(&dev->mem_list)) {
-		pr_err("nvidia_rs_modeset: leaking display memory of gpu_id=0x%x: RM root 0x%x not freed\n",
-		       dev->gpu_id, client_h);
-		list_for_each_entry_safe(entry, tmp, &dev->mem_list, link)
-			list_del_init(&entry->link);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	/* With h_client gone kms_free_memory_entry() cannot confirm the frees of a DMA-mapped
@@ -5004,6 +5029,20 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 	kms_free_memory_entry(disowned ? NULL : dev, entry);
 }
 
+/* A head whose Window or Core detach was never confirmed: the display may still read any surface. */
+static bool kms_scanout_unconfirmed(struct nv_rs_kms_device *dev)
+{
+	bool live = false;
+	u32 i;
+
+	mutex_lock(&dev->commit_lock);
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+		live |= dev->heads[i].hw_active || dev->heads[i].hw_detach_pending ||
+			dev->heads[i].hw_scanout_live;
+	mutex_unlock(&dev->commit_lock);
+	return live;
+}
+
 /*
  * The GPU goes while the DRM side still holds `mem`: a PRIME importer or a kernel vmap may still use a system-memory
  * object's pages and kernel mapping, which have to stay valid until that consumer lets go (stock nvidia-drm keeps a
@@ -5014,28 +5053,50 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
  * mapping, page retention, and a scanout DMA mapping, which holds its own device reference). A handle whose free is
  * not confirmed is left to the client's free, and its framebuffer slot to the device's slot table. A scanout DMA
  * mapping behind such a handle goes on the device's retained-memory list as well (dma_unconfirmed): it is unmapped
- * once both the client's free is confirmed and the consumer has let go, whichever comes last. Video memory has no
- * host backing and is freed at once. Called under no nv_rs lock.
+ * once both the client's free is confirmed and the consumer has let go, whichever comes last. Video memory, and system
+ * memory without its own pages, has nothing a consumer may still use: the caller lets go of it and it is freed at once.
+ *
+ * While a head's scanout is unconfirmed (its disable and the forced quiesce failed), nothing the display may read is
+ * freed here: both kinds go on the retained-memory list with their RM handles, until the client's free is confirmed.
+ * shortcut: a system-memory framebuffer's own DMA mapping (nvidia_rs_drm's fbdev_sgt) is still unmapped by its GEM
+ * object's release, so a scanout that never stops reads an unmapped address there, not reused memory; retain it here
+ * too if such a stuck head must keep its picture. Called under no nv_rs lock.
  */
 static void kms_disown_memory(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem)
 {
 	struct nv_rs_kms_mem_entry *entry;
+	bool live;
 
 	if (!dev || !mem)
 		return;
-	if (mem->is_vidmem) {
-		kms_free_memory(dev, mem);
+	live = kms_scanout_unconfirmed(dev);
+	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
+	if (mem->is_vidmem || !mem->pages) {
+		/* the consumer lets go of it now */
+		if (!live) {
+			kms_free_memory(dev, mem);
+			return;
+		}
+		mutex_lock(&nv_rs_kms_lock);
+		if (mem->refcount > 1) {
+			mem->refcount--;
+			mutex_unlock(&nv_rs_kms_lock);
+			return;
+		}
+		list_del_init(&entry->link);
+		mutex_unlock(&nv_rs_kms_lock);
+		kms_unmap_mem_entry(dev, entry);
+		kms_retain_mem_entry(dev, entry);
 		return;
 	}
-	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
 	mutex_lock(&nv_rs_kms_lock);
 	if (!entry->disowned) {
 		list_del_init(&entry->link);
 		entry->disowned = true;
-		if (!kms_release_entry_rm_handles(dev, entry, false)) {
-			/* left to the device's RM client free at its final close */
-			if (entry->sysmem_dma_sgt) {
+		/* a live scanout keeps its RM handles for the root free, like an unconfirmed handle free */
+		if (live || !kms_release_entry_rm_handles(dev, entry, false)) {
+			if (live || entry->sysmem_dma_sgt) {
 				unsigned long flags;
 
 				spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
@@ -5043,9 +5104,7 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 				entry->rm_pending = true;
 				entry->consumer_held = true;
 				spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
-				spin_lock_irqsave(&dev->retained_mem_lock, flags);
-				list_add_tail(&entry->link, &dev->retained_mem_list);
-				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+				kms_retain_mem_entry(dev, entry);
 			}
 			entry->mem.rm_ctxdma_handle = 0;
 			entry->unconfirmed_ctxdma_handle = 0;
