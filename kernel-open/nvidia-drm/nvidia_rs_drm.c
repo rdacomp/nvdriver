@@ -731,7 +731,7 @@ static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_
 }
 
 /* Map BAR1 and cache the kernel ioremap. In-kernel clients need this before
- * accepting vidmem; later vmap reuses kmap_addr. Userspace stays lazy (SD-3). */
+ * accepting vidmem; later vmap reuses kmap_addr. */
 static int nv_rs_kms_mem_kernel_map(struct nv_rs_drm_device *nv_dev,
 				    struct nv_rs_kms_memory *mem)
 {
@@ -3932,8 +3932,10 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_gem_object *nv_gem;
+	bool in_kernel = !file_priv || !file_priv->filp;
+	bool usable = false;
 	u64 pitch, size;
-	int ret;
+	int idx, ret;
 
 	if (!args->width || !args->height || !args->bpp)
 		return -EINVAL;
@@ -3945,28 +3947,32 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	 * file_priv->filp == NULL) need a kernel vmap(). Like stock (SCANOUT vidmem +
 	 * nvKms->mapMemory, nvidia-drm-crtc.c:455-460) back them with video memory
 	 * marked kernel_map and establish the kernel CPU mapping before accepting it.
-	 * Page-backed sysmem is the fallback when the first allocation fails, vidmem
-	 * is unavailable, or that mapping fails (pre-C9 it scans out only when
-	 * DMA-contiguous, which a 4K console never is). */
+	 * Userspace draws into its dumb buffers with the CPU too: like stock
+	 * (nvidia-drm-gem-nvkms-memory.c:491-498) BAR1 is mapped here, where another
+	 * backing can still be chosen, and not at the mmap.
+	 * Page-backed sysmem is the fallback when the first allocation fails or that
+	 * mapping does, and for in-kernel clients when vidmem is unavailable (pre-C9 it
+	 * scans out only when DMA-contiguous, which a 4K console never is). */
 	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0U);
-	if (!file_priv || !file_priv->filp) {
-		bool use_sysmem = IS_ERR(nv_gem);
+	if (!IS_ERR(nv_gem)) {
+		struct nv_rs_kms_memory *mem;
 
-		if (!use_sysmem) {
-			use_sysmem = !nv_gem->kms_mem->is_vidmem;
-			if (!use_sysmem) {
-				nv_gem->kms_mem->kernel_map = 1;
-				if (nv_rs_kms_mem_kernel_map(nv_dev, nv_gem->kms_mem))
-					use_sysmem = true;
-			}
+		/* the GPU's removal gives kms_mem back */
+		mem = nv_rs_kms_enter(nv_dev, &idx) ? nv_gem->kms_mem : NULL;
+		if (mem && !mem->is_vidmem) {
+			usable = !in_kernel;
+		} else if (mem && in_kernel) {
+			mem->kernel_map = 1;
+			usable = nv_rs_kms_mem_kernel_map(nv_dev, mem) == 0;
+		} else if (mem) {
+			usable = nv_rs_kms_mem_bar1(nv_dev, mem) == 0;
 		}
-		if (use_sysmem) {
-			if (!IS_ERR(nv_gem))
-				drm_gem_object_put(&nv_gem->base);
-			nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0,
-							NV_RS_KMS_ALLOC_FORCE_SYSMEM);
-		}
+		nv_rs_kms_exit(idx);
+		if (!usable)
+			drm_gem_object_put(&nv_gem->base);
 	}
+	if (!usable)
+		nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM);
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 
@@ -4233,6 +4239,9 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
+	struct nv_rs_gem_object *nv_gem;
+	bool no_scanout;
+	int idx;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
@@ -4246,8 +4255,11 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 	/* Stock refuses every sysmem fb here (pSurface NULL); we only refuse sysmem whose
 	 * ContextDma failed (stock divergence SD-23). */
-	if (to_nv_fb(new_state->fb)->nv_gem && to_nv_fb(new_state->fb)->nv_gem->kms_mem &&
-	    to_nv_fb(new_state->fb)->nv_gem->kms_mem->no_scanout) {
+	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
+	no_scanout = nv_rs_kms_enter(to_nv_drm_dev(plane->dev), &idx) && nv_gem && nv_gem->kms_mem &&
+		     nv_gem->kms_mem->no_scanout;
+	nv_rs_kms_exit(idx);
+	if (no_scanout) {
 		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",
 				    plane->base.id, new_state->fb->base.id);
 		return -EINVAL;

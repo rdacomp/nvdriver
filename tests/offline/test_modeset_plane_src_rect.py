@@ -99,6 +99,8 @@ struct drm_crtc_state { int dummy; };
 struct drm_device;
 struct drm_plane { enum drm_plane_type type; struct drm_device *dev; struct { u32 id; } base; };
 #define to_nv_drm_dev(dev) (dev)
+static void *nv_rs_kms_enter(void *dev, int *idx) { *idx = 0; return dev ? dev : (void *)1; }
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 #define nv_rs_has_window(nv_dev) ((void)(nv_dev), true)
 #define pr_warn_ratelimited(...) ((void)0)
 struct drm_plane_state {
