@@ -28826,3 +28826,25 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
     sub.facts().refresh_tesla_clocks(|_| Some(0), tesla_slot());
     assert!(sub.facts().tesla_clocks().is_none());
 }
+
+#[test]
+fn gp100_throttle_status_requires_a_live_provider() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (cmd, len) in [
+        (CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS, 52),
+        (CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS, 1872),
+    ] {
+        let mut params = std::vec![0xa5u8; len];
+        // No PMU/RTOS throttle provider: do not report synthetic zero residency as
+        // evidence that hardware protections were not triggered.
+        assert_eq!(p100.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+        // The outer RM dispatcher rejects an invalid control buffer length first.
+        assert_eq!(
+            p100.control(cmd, &mut std::vec![0xa5u8; len - 1]),
+            status::INVALID_ARGUMENT.0
+        );
+        params.fill(0);
+        assert_eq!(v100.control(cmd, &mut params), status::OK.0);
+    }
+}
