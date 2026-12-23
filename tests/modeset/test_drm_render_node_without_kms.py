@@ -405,6 +405,8 @@ class RenderNodeWithoutKms(unittest.TestCase):
             function(source, "nv_rs_drm_postclose"),
             function(source, "nv_rs_drm_release"),
             function(source, "nv_rs_drm_destroy_device"),
+            function(source, "nv_rs_drm_get_modeset_dev"),
+            function(source, "nv_rs_drm_send_hotplug"),
             *(function(source, f"nv_rs_drm_cb_{n}")
               for n in ("gpu_remove", "gpu_suspend", "gpu_resume", "hotplug", "vblank")),
             *(function(source, f"nv_rs_ioctl_{n}") for n in ("get_dev_info", "dmabuf_supported", "fence_supported")),
