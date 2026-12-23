@@ -43,6 +43,24 @@ fn read_pex_link_control(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     Ok(value)
 }
 
+/// Reads `NV_XVE_LINK_SPEED_CONTROL`, rejects PRI/bus-loss words, and clears a
+/// pending bit-2 hold left by an earlier failed control-word restore. Returns
+/// the restored word with bit 2 clear.
+fn restore_link_speed_control_hold(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    let current = io.read32(NV_XVE_LINK_SPEED_CONTROL)?;
+    if super::bar0_poll::is_pri_fault_word(current) {
+        return Err(super::stage::GPU_IS_LOST);
+    }
+    // Bit 2 is the link-change hold bit (stock load clears it before touching
+    // the link). A prior call whose restore write failed leaves it set: clear
+    // it now to complete that pending restoration before a new operation.
+    let saved = current & !4;
+    if current & 4 != 0 {
+        io.write32(NV_XVE_LINK_SPEED_CONTROL, saved)?;
+    }
+    Ok(saved)
+}
+
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
 pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
 pub const LINK_CTRL_ASPM_MASK: u32 = 0x3;
@@ -261,17 +279,7 @@ impl PcieBifState {
         if !matches!(target, PcieSpeed::Gen1 | PcieSpeed::Gen2 | PcieSpeed::Gen3) {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
-        let current = io.read32(NV_XVE_LINK_SPEED_CONTROL)?;
-        if super::bar0_poll::is_pri_fault_word(current) {
-            return Err(super::stage::GPU_IS_LOST);
-        }
-        // Bit 2 is the link-change hold bit (stock load clears it before touching
-        // the link). A prior call whose restore write failed leaves it set: clear
-        // it now to complete that pending restoration before a new operation.
-        let saved = current & !4;
-        if current & 4 != 0 {
-            io.write32(NV_XVE_LINK_SPEED_CONTROL, saved)?;
-        }
+        let saved = restore_link_speed_control_hold(io)?;
         let result = (|| -> Result<PcieSpeed, NvStatus> {
             io.write32(NV_XVE_LINK_SPEED_CONTROL, saved | 4)?;
             let mut initial = read_pex_link_control(io)?;
@@ -460,6 +468,11 @@ impl PcieBifState {
             entry_speed
         };
         if before == effective {
+            // A settled speed readback does not complete a pending control-word
+            // restore left by an earlier failed PEX attempt; finish it before
+            // accepting the matching-speed result or reporting the saved target
+            // as restored.
+            restore_link_speed_control_hold(io).map_err(|st| (st, Some(before)))?;
             return Ok((before, before));
         }
         self.retrain_to_effective_speed(io, before, effective, delay_us)
@@ -1338,5 +1351,105 @@ mod tests {
                 assert_eq!(regs.writes_after_fault, 0, "no PEX write after fault");
             }
         }
+    }
+
+    struct LinkSpeedHoldRegs {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        speed_control_writes: u32,
+        fail_control_read: bool,
+        fail_control_write: bool,
+    }
+
+    impl RegisterIo for LinkSpeedHoldRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                NV_XVE_LINK_SPEED_CONTROL => {
+                    if self.fail_control_read {
+                        return Err(NvStatus(0x21));
+                    }
+                    Ok(self.link_control)
+                }
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL {
+                self.speed_control_writes += 1;
+                if self.fail_control_write {
+                    return Err(NvStatus(0x20));
+                }
+                self.link_control = value;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn matching_speed_recovery_clears_a_pending_link_speed_hold() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = LinkSpeedHoldRegs {
+            lcs: (16 << 20) | (3 << 16),
+            lcs2: 3,
+            link_control: 0x0064_0003 | 4,
+            speed_control_writes: 0,
+            fail_control_read: false,
+            fail_control_write: false,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(regs.link_control, 0x0064_0003);
+        assert_eq!(regs.speed_control_writes, 1);
+
+        // A failed cleanup propagates its error and keeps the baseline for rollback.
+        regs.link_control = 0x0064_0003 | 4;
+        regs.speed_control_writes = 0;
+        regs.fail_control_write = true;
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((NvStatus(0x20), Some(PcieSpeed::Gen3)))
+        );
+        assert_eq!(regs.link_control & 4, 4, "hold bit still pending");
+        regs.fail_control_write = false;
+        regs.fail_control_read = true;
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((NvStatus(0x21), Some(PcieSpeed::Gen3)))
+        );
+
+        // No pending hold: the accepted matching-speed path performs no control write.
+        regs.fail_control_read = false;
+        regs.link_control = 0x0064_0003;
+        regs.speed_control_writes = 0;
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(regs.speed_control_writes, 0);
     }
 }

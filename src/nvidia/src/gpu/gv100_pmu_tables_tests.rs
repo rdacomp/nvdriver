@@ -1258,6 +1258,7 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
 
     // In-range rows must still identify the Total GPU policy (type 0x21, channel 0).
+    rom[t + 0x0a] = 2;
     rom[p2] = 0x03;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);

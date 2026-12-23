@@ -294,10 +294,13 @@ exit after that bind rechecks and restricts those nodes independently of
 rollback. A node whose recorded policy cannot be verified leaves rollback
 incomplete with `nvidia-persistenced` stopped instead of accepting the
 driver's default creation mode. When the installer stopped
-`nvidia-persistenced` because it was active before teardown, the retained
-snapshot records that restart obligation; a retry restarts the daemon after
+`nvidia-persistenced` because it was active before teardown, it records that
+restart obligation separately from the rollback layout under
+`/run/nvdriver/persistenced-restart`; a retry restarts the daemon after
 verified recovery or a successful installation even if it is still stopped
-when the retry begins.
+when the retry begins. The obligation survives rollback-layout cleanup and
+module replacement, and is removed only after `systemctl start
+nvidia-persistenced` succeeds; remove that directory to cancel the restart.
 
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo
