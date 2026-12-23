@@ -130,9 +130,10 @@ pub(crate) fn open(g: &mut Ga10xGpu) {
 }
 
 /// Takes the root entry back while GSP-RM still runs. The caller drops the pool and stops GSP-RM next, so a failure is
-/// only logged. The RPC waits up to 10 s for a stuck GSP-RM. If an RPC timed out and none was answered since, it is not
-/// sent: that leaves the entry in place, as a timeout here would, and nothing accesses BAR2 any more. After an
-/// `open` that got no reply for another reason, this sends the first withdrawal.
+/// only logged. The RPC waits up to 10 s for a stuck GSP-RM. It is not sent if an RPC timed out and none was answered
+/// since, or if one more timeout would make GSP-RM fatal and cost it the unload request: that leaves the entry in place,
+/// as a timeout here would, and nothing accesses BAR2 any more. After an `open` that got no reply for another reason,
+/// this sends the first withdrawal.
 #[inline(never)]
 pub(crate) fn close(g: &mut Ga10xGpu) {
     let block = core::mem::take(&mut g.bar2_tables);

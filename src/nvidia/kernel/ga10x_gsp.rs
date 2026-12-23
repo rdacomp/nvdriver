@@ -2688,6 +2688,7 @@ impl Ga10xGsp {
         for s in self.stale.iter_mut() {
             if s.0 == function && s.0 != 0 && s.1 == seq {
                 *s = (0, 0);
+                self.rpc_timed_out = false; // late, but GSP-RM answers
                 return true;
             }
         }
@@ -3354,6 +3355,9 @@ impl Ga10xGsp {
                 self.ecc_ack_failed = false;
                 continue;
             };
+            if !no_wait {
+                self.note_rpc_outcome(Some(e)); // it waited for room as an RPC does
+            }
             self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(1);
             self.ecc_ack_failed = true;
             self.error(
@@ -3823,6 +3827,12 @@ impl Ga10xGsp {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         drained
+    }
+
+    /// Whether an RPC that teardown can do without may be sent: none is overdue ([`Self::rpc_timed_out`]), and one more
+    /// timeout would not make GSP-RM fatal, which would keep the unload request from being sent.
+    pub(crate) fn may_send_optional_rpc(&self) -> bool {
+        !self.rpc_timed_out && self.rpc_timeouts.saturating_add(1) < RPC_TIMEOUT_RESET_THRESHOLD
     }
 
     /// Keeps [`Self::rpc_timed_out`]: a timeout sets it, a reply clears it, another error leaves it.
@@ -7252,6 +7262,34 @@ fn third_unanswered_request_stops_all_further_rpcs() {
         assert_eq!(gsp.test_cmdq_writes(), sent);
         // SAFETY: as above
         unsafe { fixture_gsp_regs(false) };
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_reply_shows_that_gsp_rm_answers() {
+    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[])], |gsp| {
+        gsp.rpc_timed_out = true;
+        gsp.mark_stale(function::GSP_RM_CONTROL, 0);
+        assert!(!gsp.may_send_optional_rpc());
+        gsp.drain_events();
+        assert!(gsp.may_send_optional_rpc());
+        // one timeout more would make GSP-RM fatal
+        gsp.rpc_timeouts = RPC_TIMEOUT_RESET_THRESHOLD - 1;
+        assert!(!gsp.may_send_optional_rpc());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn an_ack_that_waited_for_room_in_vain_counts_as_a_timeout() {
+    with_test_running_no_send_transport(|gsp| {
+        gsp.set_test_cmdq_full(true);
+        gsp.ecc_acks_owed = 1;
+        gsp.flush_async_with(true);
+        assert!(!gsp.rpc_timed_out && gsp.ecc_acks_owed == 1);
+        gsp.flush_async();
+        assert!(gsp.rpc_timed_out);
     });
 }
 

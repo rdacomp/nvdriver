@@ -2531,11 +2531,11 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
     }
 
-    /// The transport runs and no RPC timed out since the last reply ([`Ga10xGsp::rpc_timed_out`]).
+    /// The transport runs and an RPC may be risked ([`Ga10xGsp::may_send_optional_rpc`]).
     pub(crate) fn transport_answers(&self) -> bool {
-        // SAFETY: `transport_running` found `self.gsp` non-null, so it is this GPU's `Ga10xGsp`; one plain `bool` field
-        // is read, no reference outlives the expression.
-        self.transport_running() && !unsafe { (*self.gsp).rpc_timed_out }
+        // SAFETY: `transport_running` found `self.gsp` non-null, so it is this GPU's `Ga10xGsp`; the
+        // reference does not outlive the expression.
+        self.transport_running() && unsafe { (*self.gsp).may_send_optional_rpc() }
     }
 
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
