@@ -5833,12 +5833,31 @@ impl<A: RmAlloc> Table<A> {
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
         let result = engine.promote_ctx(gpu_id, group_id, ch_id, ch_inst, &entries[..entry_count]);
         if result == status::OK && has_main {
-            for slot in self.channels.iter_mut().flatten() {
+            let mut restore_pending = false;
+            for (index, slot) in self.channels.iter_mut().enumerate() {
+                let Some(slot) = slot.as_mut() else {
+                    continue;
+                };
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
                 {
                     slot.bound = true;
-                    slot.eviction_fenced = false;
+                    // The context block written is the promoted channel's instance; an
+                    // evicted sibling keeps its fence until its own context promotion.
+                    if index == ch_index {
+                        if slot.eviction_fenced && !slot.enabled {
+                            // Promotion released the fence without enabling the channel: a
+                            // later normal schedule must restore the enable even when a
+                            // pending retry already cleared `schedule_pending` while the
+                            // fence suppressed it.
+                            slot.restore_enable_pending = true;
+                            restore_pending = true;
+                        }
+                        slot.eviction_fenced = false;
+                    }
                 }
+            }
+            if restore_pending && let Some(group) = self.group_mut(target_client, group_handle) {
+                group.compute_preemption_restore_pending = true;
             }
         }
         result
@@ -10360,5 +10379,126 @@ mod unit_tests {
         assert!(table.channel(client, ch_a).unwrap().enabled);
         assert!(table.channel(client, ch_a).unwrap().enable_staged);
         assert!(!table.group(client, group).unwrap().schedule_pending);
+    }
+
+    /// A retry that succeeds before promotion clears `schedule_pending` while
+    /// the fence suppresses the enable; promotion must record the enable
+    /// restoration so a later normal schedule re-enables the channel, while
+    /// `bSkipEnable` still postpones it.
+    #[test]
+    fn evicted_channel_enable_restores_after_retry_and_promotion() {
+        let (client, group, ch_a) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let resolver = DummyResolver;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch_a);
+        let mut engine = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            NvStatus(0x65)
+        );
+        let mut evict = [0u8; 20];
+        put(&mut evict, 12, client);
+        put(&mut evict, 16, ch_a);
+        assert_eq!(table.evict_ctx(&mut engine, client, &evict), status::OK);
+        assert!(table.channel(client, ch_a).unwrap().eviction_fenced);
+
+        // The retry succeeds while fenced: no enable, but the pending schedule clears.
+        engine.fail_submit = None;
+        let enables = engine.enables;
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(
+            engine.enables, enables,
+            "the fence keeps the retry from enabling"
+        );
+        assert!(!table.group(client, group).unwrap().schedule_pending);
+
+        // Promotion releases the fence and records the pending enable.
+        let mut promote = [0u8; 560];
+        put(&mut promote, 12, client);
+        put(&mut promote, 16, ch_a);
+        put(&mut promote, 40, 1);
+        assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
+        let promoted = table.channel(client, ch_a).unwrap();
+        assert!(
+            promoted.bound && !promoted.eviction_fenced && promoted.restore_enable_pending,
+            "promotion records the enable it could not apply"
+        );
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+
+        // bSkipEnable keeps the enable postponed.
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert!(!table.channel(client, ch_a).unwrap().enabled);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+
+        // A normal schedule restores the enable and clears the marker.
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        let restored = table.channel(client, ch_a).unwrap();
+        assert!(restored.enabled && restored.enable_staged && !restored.restore_enable_pending);
+        assert!(
+            !table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+    }
+
+    /// Promotion programs only the promoted channel's instance block, so an
+    /// evicted sibling stays fenced until its own context is promoted.
+    #[test]
+    fn promote_ctx_unfences_only_the_promoted_channel() {
+        let (client, group, first, second) = (
+            0xc1d0_0001u32,
+            0xa06c_0001u32,
+            0xc56f_0001u32,
+            0xc56f_0002u32,
+        );
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, first);
+        let mut sibling = table.channel(client, first).unwrap();
+        sibling.handle = second;
+        sibling.id = 3;
+        sibling.cid = 3;
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(sibling);
+        for ch in table.channels.iter_mut().flatten() {
+            ch.eviction_fenced = true;
+            ch.enabled = false;
+            ch.enable_staged = false;
+            ch.bound = false;
+        }
+        let mut engine = ScheduleRetryEngine::new(None);
+        let mut promote = [0u8; 560];
+        put(&mut promote, 12, client);
+        put(&mut promote, 16, first);
+        put(&mut promote, 40, 1);
+        assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
+        assert!(!table.channel(client, first).unwrap().eviction_fenced);
+        assert!(table.channel(client, second).unwrap().eviction_fenced);
+        assert!(table.channel(client, first).unwrap().restore_enable_pending);
+        assert!(
+            !table
+                .channel(client, second)
+                .unwrap()
+                .restore_enable_pending
+        );
     }
 }

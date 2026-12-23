@@ -4436,14 +4436,15 @@ impl ClockHardware {
             // Retain the upward-recovery obligation before the descending request:
             // only a verified baseline restore clears it.
             self.upward_restore_pending = true;
+            if rail_changed && target.rail.target_uv < baseline.rail.target_uv {
+                // The descending CLK request carries the lower rail record too, so
+                // record a possible below-baseline rail before it is posted: failed
+                // recovery must keep the obligation until a sufficient voltage is
+                // verified.
+                self.deep_rail_lowered = true;
+            }
             BoardGroups::request_fll(io, transport, target, false, packet)?;
             if rail_changed {
-                if target.rail.target_uv < baseline.rail.target_uv {
-                    // Record a possible below-baseline rail before the VOLT SET:
-                    // failed recovery must keep the obligation until a sufficient
-                    // voltage is verified.
-                    self.deep_rail_lowered = true;
-                }
                 BoardGroups::set_logic_voltage(
                     io,
                     transport,
@@ -4525,11 +4526,13 @@ impl ClockHardware {
                         self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                     let retried: Result<(), NvStatus> = (|| {
                         self.upward_restore_pending = true;
+                        if fallback_rail_changed
+                            && fallback.rail.target_uv < baseline.rail.target_uv
+                        {
+                            self.deep_rail_lowered = true;
+                        }
                         BoardGroups::request_fll(io, transport, fallback, false, packet)?;
                         if fallback_rail_changed {
-                            if fallback.rail.target_uv < baseline.rail.target_uv {
-                                self.deep_rail_lowered = true;
-                            }
                             BoardGroups::set_logic_voltage(
                                 io,
                                 transport,
@@ -5554,6 +5557,7 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
         rated: OperatingPoint,
         power_mw: Option<u32>,
+        rail_unverified: bool,
     ) -> Result<(), NvStatus> {
         let pci = io.aperture.guard.pci_token();
         let eff_power_cap_mw = self
@@ -5576,13 +5580,15 @@ impl ClockHardware {
             return Ok(());
         }
         // The step-down can outlive the sample. Record it now; completion publishes
-        // the rail without stamping this reading again.
+        // the rail without stamping this reading again. A failed transition leaves
+        // the cached rail unverified, so withhold it instead of publishing it as a
+        // measured sample.
         if let Some(mw) = power_mw {
-            let volt_uv = self.current.rail.target_uv;
+            let volt_uv = (!rail_unverified).then_some(self.current.rail.target_uv);
             publish_boost3_live(
                 pci,
                 assume_power,
-                Some(volt_uv),
+                volt_uv,
                 mw,
                 eff_power_cap_mw,
                 None,
@@ -5722,7 +5728,7 @@ impl ClockHardware {
             b3.gov.rebase(rated_idx);
         }
         if self.raised {
-            return self.fail_closed_step_down(io, transport, rated, None);
+            return self.fail_closed_step_down(io, transport, rated, None, false);
         }
         Ok(())
     }
@@ -5785,7 +5791,7 @@ impl ClockHardware {
     ) {
         let pci = io.aperture.guard.pci_token();
         let rated = self.rated_point();
-        let _ = self.fail_closed_step_down(io, transport, rated, None);
+        let _ = self.fail_closed_step_down(io, transport, rated, None, false);
         if let Some(b3) = self.boost3.as_mut() {
             b3.faulted = true;
             b3.fast_tick_on = false;
@@ -5825,7 +5831,7 @@ impl ClockHardware {
             // Whatever killed the transport, nothing on the tick can lower an above-rated
             // point any more: the step-down reports that and asks for retirement.
             if self.raised && gp10x_boost3::above_rated(self.current, rated) {
-                let _ = self.fail_closed_step_down(io, transport, rated, None);
+                let _ = self.fail_closed_step_down(io, transport, rated, None, false);
             }
             return;
         }
@@ -5893,7 +5899,7 @@ impl ClockHardware {
         if latched {
             // Context is latched at rated after repeated failures; ensure clocks are never boosted.
             if gp10x_boost3::above_rated(self.current, rated) {
-                let _ = self.fail_closed_step_down(io, transport, rated, None);
+                let _ = self.fail_closed_step_down(io, transport, rated, None, false);
             }
             return;
         }
@@ -5919,7 +5925,7 @@ impl ClockHardware {
                 b3.fast_tick_on = false;
             }
             unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-            let _ = self.fail_closed_step_down(io, transport, rated, None);
+            let _ = self.fail_closed_step_down(io, transport, rated, None, false);
             return;
         }
 
@@ -6057,7 +6063,7 @@ impl ClockHardware {
                 }
                 unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
             }
-            let _ = self.fail_closed_step_down(io, transport, live_rated, power_mw);
+            let _ = self.fail_closed_step_down(io, transport, live_rated, power_mw, false);
             return;
         }
 
@@ -6110,7 +6116,7 @@ impl ClockHardware {
                     b3.fast_tick_on = false;
                 }
                 unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-                let _ = self.fail_closed_step_down(io, transport, live_rated, None);
+                let _ = self.fail_closed_step_down(io, transport, live_rated, power_mw, true);
                 return;
             }
             self.emit_boost3_transition(io, target, power_mw, false);
@@ -7898,6 +7904,65 @@ mod tests {
                 .count(),
             2,
             "both the common and GP102 loops skip a fused-off GPC controller"
+        );
+    }
+
+    #[test]
+    fn deep_park_records_possible_lower_rail_before_descending_fll_request() {
+        let source = include_str!("gp107_pmu.rs");
+        let start = source.find("fn enter_deep_idle(").expect("deep idle entry");
+        let body = &source[start..];
+        let end = body
+            .find("\n    fn park_host_divider(")
+            .expect("next function");
+        let body = &body[..end];
+        assert_eq!(
+            body.matches("self.deep_rail_lowered = true;").count(),
+            2,
+            "both park attempts record the possible lower rail before their requests"
+        );
+        let first = body
+            .find("self.deep_rail_lowered = true;")
+            .expect("main park record");
+        let request = body
+            .find("BoardGroups::request_fll(io, transport, target, false, packet)")
+            .expect("main descending request");
+        assert!(first < request, "record before the descending FLL request");
+        let second = body[first + 1..]
+            .find("self.deep_rail_lowered = true;")
+            .map(|offset| offset + first + 1)
+            .expect("fallback park record");
+        let fallback = body
+            .find("BoardGroups::request_fll(io, transport, fallback, false, packet)")
+            .expect("fallback descending request");
+        assert!(second < fallback, "record before the fallback FLL request");
+    }
+
+    #[test]
+    fn boost3_failed_transition_step_down_keeps_the_tick_power_sample() {
+        let source = include_str!("gp107_pmu.rs");
+        let service = source
+            .split_once("fn service_boost3(")
+            .expect("service_boost3")
+            .1;
+        let service = &service[..service.find("\nimpl ClockHardware").expect("next")];
+        assert!(
+            service.contains(
+                "let _ = self.fail_closed_step_down(io, transport, live_rated, power_mw, true);"
+            ),
+            "a failed transition passes the tick's measured power to the step-down"
+        );
+        assert!(!service.contains("live_rated, None"));
+        let step = source
+            .split_once("fn fail_closed_step_down(")
+            .expect("step")
+            .1;
+        let step = &step[..step.find("fn step_down_boost3_to_rated(").expect("next")];
+        assert!(
+            step.contains(
+                "let volt_uv = (!rail_unverified).then_some(self.current.rail.target_uv);"
+            ),
+            "an unverified rail after a failed transition is withheld from telemetry"
         );
     }
 

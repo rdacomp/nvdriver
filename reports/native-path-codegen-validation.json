@@ -19,12 +19,12 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      504
+      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
+      712
     ],
     [
-      "<nv_rs_codegen_audit::pci::LinuxPci>::service_pmu_irq",
-      504
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
+      520
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -43,7 +43,7 @@
       360
     ],
     [
-      "<nv_rs_codegen_audit::vram::VramOwner>::discover",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
       344
     ],
     [
@@ -51,7 +51,7 @@
       344
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
+      "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
     [
@@ -59,20 +59,20 @@
       328
     ],
     [
-      "<nv_rs_core::gpu::pmu_init::Receiver>::receive::<nv_rs_core::gpu::pmu_dmem::BootstrapPort<nv_rs_codegen_audit::pci::IrqRegisters>>",
+      "nv_rs_codegen_audit::ga10x_kchan::build_inner",
       328
     ],
     [
-      "nv_rs_codegen_audit::ga10x_kchan::build_inner",
-      328
+      "nv_rs_codegen_audit::ga10x_kchan::channel",
+      312
     ],
     [
       "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
-      "nv_rs_codegen_audit::ga10x_kchan::channel",
-      312
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
+      296
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push_with",
@@ -83,15 +83,15 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
       280
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
       280
     ]
   ],
-  "object_sha256": "a1e7453de9599a04da0e01cc2ed12007160f066263e6211ce0b7cd2838e9dd1f",
+  "object_sha256": "ade95fa37efaa802161d352c6527595ae136129d265f2bff19e12676da225cc5",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

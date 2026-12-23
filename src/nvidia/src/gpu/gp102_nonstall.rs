@@ -245,21 +245,31 @@ fn top_inner(
     if gr_pending {
         if gr_status & NONSTALL_BIT != 0 {
             io.wr(GR_NONSTALL_STATUS, NONSTALL_BIT);
-            t.slots |= 1 << SLOT_GR0;
+            if !io.failed() {
+                t.slots |= 1 << SLOT_GR0;
+            }
         } else {
             t.stuck |= 1 << routing.gr_bit;
         }
     }
-    for (i, &b) in routing.ce_bit.iter().enumerate() {
-        if b >= 32 || p & (1 << b) == 0 {
-            continue;
-        }
-        let r = CE_INTR_STATUS + CE_STRIDE * i as u32;
-        if ce_status[i] & NONSTALL_BIT != 0 {
-            io.wr(r, NONSTALL_BIT);
-            t.slots |= 1 << slot_of_lce(i);
-        } else {
-            t.stuck |= 1 << b;
+    // A refused acknowledgement leaves that source and every later one
+    // unacknowledged: keep the slots already acknowledged, but do not
+    // record a source whose clear write did not reach BAR0.
+    if !io.failed() {
+        for (i, &b) in routing.ce_bit.iter().enumerate() {
+            if b >= 32 || p & (1 << b) == 0 {
+                continue;
+            }
+            let r = CE_INTR_STATUS + CE_STRIDE * i as u32;
+            if ce_status[i] & NONSTALL_BIT != 0 {
+                io.wr(r, NONSTALL_BIT);
+                if io.failed() {
+                    break;
+                }
+                t.slots |= 1 << slot_of_lce(i);
+            } else {
+                t.stuck |= 1 << b;
+            }
         }
     }
     let cleared = routing_bits_of_slots(routing, t.slots);

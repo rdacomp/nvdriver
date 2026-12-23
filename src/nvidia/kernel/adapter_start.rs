@@ -3300,8 +3300,13 @@ fn try_gp107_signed_runtime(
         }
     }
     if let Err(error) = unsafe { gp107_firmware::scrub_protected_video(lease, profile.id) } {
-        restore_signed_gddr5x_timings(lease, profile.id);
-        return Err(error);
+        // Only a confirmed NVDEC retirement proves the scrubber is no longer a
+        // memory user; an unconfirmed one retains the baseline with no timing
+        // writes, like the post-retirement guard below.
+        if error.retirement_confirmed {
+            restore_signed_gddr5x_timings(lease, profile.id);
+        }
+        return Err(error.code);
     }
     let protected = match shadow.checked_add(0x40000) {
         Some(protected) => protected,
@@ -4858,7 +4863,13 @@ mod pm_verify_tests {
                 .matches("restore_signed_gddr5x_timings(lease, profile.id)")
                 .count(),
             5,
-            "every pre-firmware signed-startup error path must restore the timing baseline"
+            "every pre-firmware signed-startup error path reaches the timing baseline restore"
+        );
+        assert!(
+            body.contains(
+                "if error.retirement_confirmed {\n            restore_signed_gddr5x_timings(lease, profile.id);\n        }"
+            ),
+            "the scrub error path restores timings only after confirmed NVDEC retirement"
         );
         let after_run = &body[run..];
         assert!(

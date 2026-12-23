@@ -451,10 +451,14 @@ unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Entry>();
         e.on.store(false, Ordering::SeqCst);
-        if !e.lost.load(Ordering::Acquire) {
-            e.clear_owned(&mut Io::new(e.pci()));
+        if e.lost.load(Ordering::Acquire) {
+            return 0;
         }
-        0
+        let mut io = Io::new(e.pci());
+        e.clear_owned(&mut io);
+        // A refused enable clear leaves the owned PMC sources enabled: report it
+        // so the IRQ owner keeps the handle and retries the mask.
+        if io.failed() { ENODEV } else { 0 }
     }
 }
 
@@ -737,13 +741,16 @@ pub(crate) fn start(pci: *mut c_void) {
     // SAFETY: `irq` is the non-null vector handle returned by `nv_rs_irq_prepare`.
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc != 0 {
-        e.irq.store(core::ptr::null_mut(), Ordering::Release);
         // SAFETY: `irq` is the handle returned by `nv_rs_irq_prepare` and owns its vector.
         let closed = unsafe { nv_rs_irq_close(irq) };
+        if closed == 0 {
+            e.irq.store(core::ptr::null_mut(), Ordering::Release);
+        }
         e.clear_owned(&mut io);
         // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
         // The vector was live for a moment, so the deferred worker may be looking at the slot.
+        // A failed close keeps the handle on the slot so a later `stop` retries it.
         e.closed.store(closed == 0, Ordering::Release);
         return;
     }
@@ -775,14 +782,17 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     }
     e.lost.store(abandoned, Ordering::Release);
     e.on.store(false, Ordering::SeqCst);
-    let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    let irq = e.irq.load(Ordering::Acquire);
     let closed = if irq.is_null() {
         0
     } else {
-        // SAFETY: `irq` was published by `start` and is removed from the slot above,
-        // so this frees the vector exactly once.
+        // SAFETY: `irq` was published by `start`; a successful close frees the
+        // vector exactly once, while a failed close keeps the handle for retry.
         unsafe { nv_rs_irq_close(irq) }
     };
+    if closed == 0 {
+        e.irq.store(core::ptr::null_mut(), Ordering::Release);
+    }
     let mut io = Io::new(pci);
     if !abandoned {
         e.clear_owned(&mut io);
@@ -880,5 +890,69 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
             post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_irq_write_fail(fail: bool);
+    }
+
+    #[test]
+    fn mask_reports_a_refused_enable_clear_and_retries_it() {
+        let cell = EMPTY;
+        // SAFETY: `cell` is a test-local `UnsafeCell`, only shared references to the
+        // all-atomic `Entry` are taken, and the C fixture records IRQ writes in its
+        // own test-only table with a null pci token.
+        unsafe {
+            let e = &*cell.get();
+            e.owned_nonstall.store(1 << 12, Ordering::Release);
+            e.owned_stall.store(0, Ordering::Release);
+            let ctx = core::ptr::from_ref(e).cast_mut().cast::<c_void>();
+            fixture_gsp_regs(true);
+            fixture_irq_write_fail(true);
+            assert_eq!(gp102_mask(ctx), ENODEV);
+            fixture_irq_write_fail(false);
+            assert_eq!(gp102_mask(ctx), 0);
+            let mut word = 0u32;
+            assert_eq!(
+                nv_rs_pci_read32_irq(
+                    core::ptr::null_mut(),
+                    u64::from(ns::PMC_INTR_EN_CLEAR_NONSTALL),
+                    &mut word,
+                ),
+                0
+            );
+            assert_eq!(word, 1 << 12);
+            fixture_gsp_regs(false);
+        }
+    }
+
+    #[test]
+    fn close_failure_keeps_the_irq_handle_for_retry() {
+        let source = include_str!("gp102_events.rs");
+        let start = source
+            .split_once("pub(crate) fn start(")
+            .expect("start")
+            .1;
+        let start = &start[..start.find("\n/// `abandoned`").expect("stop")];
+        assert!(
+            start.contains(
+                "if closed == 0 {\n            e.irq.store(core::ptr::null_mut(), Ordering::Release);\n        }"
+            ),
+            "an arming failure that cannot close the vector keeps its handle"
+        );
+        let stop = source.split_once("pub(crate) fn stop(").expect("stop").1;
+        let stop = &stop[..stop.find("\n/// Frees the slot").expect("next")];
+        assert!(
+            stop.contains(
+                "if closed == 0 {\n        e.irq.store(core::ptr::null_mut(), Ordering::Release);\n    }"
+            ),
+            "a failed close leaves the handle on the slot for a later retry"
+        );
     }
 }
