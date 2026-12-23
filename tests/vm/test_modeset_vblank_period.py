@@ -179,7 +179,8 @@ class VblankPeriodTests(unittest.TestCase):
         start = source.index("static u64 kms_vblank_ticks(")
         end = source.index("static void nv_rs_modeset_signal_unicast_file(", start)
         enable = source.index("static int kms_enable_vblank(", end)
-        disable = source.index("static int kms_get_crc32(", enable)
+        # up to the closing brace of kms_disable_vblank, whatever follows it
+        disable = source.index("\n}\n", source.index("static void kms_disable_vblank(", enable)) + 3
         program = MOCK + source[start:end] + source[enable:disable] + WRAPPER
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "period"
