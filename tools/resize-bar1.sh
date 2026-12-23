@@ -24,6 +24,11 @@ set -u
 
 DRIVER_MOD=${NVDRIVER_MODULE:-nvidia_rs}
 
+reload_driver() {
+  modprobe "$DRIVER_MOD" 2>/dev/null || true
+  systemctl start nvidia-persistenced 2>/dev/null || true
+}
+
 echo "== stopping GPU users, unloading driver =="
 systemctl stop nvidia-persistenced 2>/dev/null
 fuser -k /dev/nvidia* 2>/dev/null
@@ -46,8 +51,7 @@ done
 echo "root ports:$ports"
 if [ -z "$ports" ]; then
   echo "ABORT: no GPU root ports resolved; refusing to rescan."
-  modprobe "$DRIVER_MOD" 2>/dev/null || true
-  systemctl start nvidia-persistenced 2>/dev/null || true
+  reload_driver
   exit 1
 fi
 
@@ -64,14 +68,16 @@ done
 if [ -n "$foreign" ] && [ "${RESIZE_BAR1_FORCE:-0}" != "1" ]; then
   echo "ABORT: non-NVIDIA devices share a GPU root port and would be removed too:$foreign"
   echo "       (set RESIZE_BAR1_FORCE=1 to proceed anyway). Reloading ${DRIVER_MOD} at the old BAR size."
-  modprobe "$DRIVER_MOD" 2>/dev/null || true
-  systemctl start nvidia-persistenced 2>/dev/null || true
+  reload_driver
   exit 1
 fi
 
 echo "== programming Resizable BAR control (BAR1 -> max supported) =="
-python3 - <<'PY'
-import glob, struct, sys
+# From here to the rescan a GPU has memory decode off: Ctrl+C or a closed terminal must not stop in between.
+trap '' INT TERM HUP
+# $gpus: only the GPUs whose root ports were checked above and are removed below
+python3 - $gpus <<'PY'
+import struct, sys
 
 def rd32(f, off):
     f.seek(off); return struct.unpack('<I', f.read(4))[0]
@@ -79,23 +85,19 @@ def rd32(f, off):
 def wr32(f, off, val):
     f.seek(off); f.write(struct.pack('<I', val))
 
-gpus = []
-for dev in sorted(glob.glob('/sys/bus/pci/devices/*')):
-    try:
-        vendor = open(dev + '/vendor').read().strip()
-        cls = open(dev + '/class').read().strip()
-    except OSError:
-        continue
-    if vendor == '0x10de' and (cls.startswith('0x0300') or cls.startswith('0x0302')):
-        gpus.append(dev)
-if not gpus:
-    print('no NVIDIA GPU devices found'); sys.exit(1)
+gpus = ['/sys/bus/pci/devices/' + bdf for bdf in sys.argv[1:]]
+
+def open_config(dev):
+    return open(dev + '/config', 'r+b', buffering=0)  # unbuffered: each read asks the device
 
 def restore(dev, cmd, bar1, undo):
-    with open(dev + '/config', 'r+b') as f:
+    with open_config(dev) as f:
         for off, ctrl in undo:
             wr32(f, off, ctrl)
         wr32(f, 0x14, bar1[0]); wr32(f, 0x18, bar1[1])
+        # sysfs does not report a write the device refused, and decoding a large BAR1 at the old address is worse than none
+        if (rd32(f, 0x14), rd32(f, 0x18)) != bar1 or any((rd32(f, off) ^ ctrl) & 0x3F00 for off, ctrl in undo):
+            raise OSError('the old BAR1 size or address does not read back')
         f.seek(4); f.write(struct.pack('<H', cmd))
 
 # A size write leaves BAR1's address undefined, and Linux has no window of the new size yet: memory decode stays off
@@ -103,7 +105,7 @@ def restore(dev, cmd, bar1, undo):
 ok, touched = True, []
 def program(dev):
     name = dev.split('/')[-1]
-    with open(dev + '/config', 'r+b') as f:
+    with open_config(dev) as f:
         off, rebar, seen = 0x100, None, set()
         while off and off not in seen:
             seen.add(off)
@@ -139,7 +141,7 @@ def program(dev):
             back = rd32(f, ctl_off)
             done = (back >> 8) & 0x3F == want
             print(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
-    return done  # the file is closed by now, so a failed write has been raised
+    return done
 
 for dev in gpus:
     try:
@@ -151,24 +153,28 @@ if not ok:
         try:
             restore(*gpu)
         except (OSError, struct.error) as e:
-            print(gpu[0], 'NOT RESTORED, memory decode may be off:', e)
+            print(gpu[0], 'NOT RESTORED, memory decode stays off until a reboot:', e)
 sys.exit(0 if ok else 1)
 PY
-[ $? -ne 0 ] && { echo "ABORT: ReBAR programming failed, nothing removed"; exit 1; }
+if [ $? -ne 0 ]; then
+  echo "ABORT: ReBAR programming failed, nothing removed. Reloading ${DRIVER_MOD} at the old BAR size."
+  reload_driver
+  exit 1
+fi
 
 echo "== removing GPU root-port subtrees =="
+bad=0
 for port in $ports; do
   echo "  removing $port"
-  echo 1 > "/sys/bus/pci/devices/$port/remove"
+  echo 1 > "/sys/bus/pci/devices/$port/remove" || { echo "  $port: NOT REMOVED"; bad=1; }
 done
 sleep 2
 
 echo "== rescanning PCI bus =="
-echo 1 > /sys/bus/pci/rescan
+echo 1 > /sys/bus/pci/rescan || { echo "  RESCAN FAILED"; bad=1; }
 sleep 3
 
 echo "== verifying BAR1 assignment =="
-bad=0
 for dev in $(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}'); do
   res="/sys/bus/pci/devices/$dev/resource"
   [ -r "$res" ] || { echo "  $dev: gone after rescan"; bad=1; continue; }
@@ -183,10 +189,10 @@ if dmesg | tail -200 | grep -q "BAR 1 .*can't assign; no space"; then
   echo "  dmesg: 'BAR 1 ... can't assign; no space' seen"; bad=1
 fi
 if [ $bad -ne 0 ]; then
-  echo "FAIL: BAR1 resize did not take effect; loading ${DRIVER_MOD} anyway so the box stays usable, but P2P will be limited."
+  echo "FAIL: BAR1 resize did not take effect. A GPU named above has memory decode off, so ${DRIVER_MOD} cannot drive it"
+  echo "      until a reboot. Loading ${DRIVER_MOD} for the others."
 fi
 
 echo "== reloading driver =="
-modprobe "$DRIVER_MOD" || true
-systemctl start nvidia-persistenced 2>/dev/null || true
+reload_driver
 exit $bad
