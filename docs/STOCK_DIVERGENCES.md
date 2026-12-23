@@ -99,7 +99,8 @@ a new entry starts at SD-26.
 ### SD-57: `SYS_COH` where stock picks `SYS_NONCOH` for a system-memory mapping without the snoop flag
 - **Stock:** `_nv026096rm` (`dmaAllocMapping`, 580.178.04): without `CACHE_SNOOP` in the NVOS46 flags the PTE aperture of
   system memory is `SYS_NONCOH`, whatever the CPU caching of the pages.
-- **nvdriver:** follows the flag only for an uncached or write-combined allocation whose kernel mapping is uncached. It
+- **nvdriver:** on Pascal and GV100 it ignores the flag and always writes `SYS_COH`. On GSP GPUs it follows the flag
+  only for an uncached or write-combined allocation whose kernel mapping is uncached. There it
   writes `SYS_COH` for CPU-cached allocations, shared pages and pinned user pages. While any DMA map of any allocation
   or GPU goes through a bounce buffer or is not coherent, it writes `SYS_COH` for every new mapping.
 - **Why:** those pages, and bounce buffers, have a write-back CPU mapping, so their newest data can be in the CPU cache
@@ -128,7 +129,8 @@ a new entry starts at SD-26.
 - **nvdriver:** 4 s for an L2 operation, 100 ms for an FB flush, 200 ms for a TLB invalidate. After a timeout the next
   one of that kind waits 10 ms, until one completes. For the FB flush and the invalidate only callers that keep the
   memory on a failure do so; there the next invalidate may not be issued at all. On GH100, GB100 and GB102 the FB flush
-  is a GSP control instead: it waits up to the RPC limit (10 s) every time.
+  is a GSP control, as in stock (`_nv039551rm`, `0x20800a70`): here it waits up to the RPC limit (10 s) every time; how
+  long stock waits for it was not derived.
 - **Why:** releases run one after the other under the node lock, so a stuck GPU would block every program for minutes.
 - **Stock's likely reason:** guess: a timeout there leads to a GPU reset, so it is not repeated for each object.
 - **Suspect it when:** releases fail, or memory stays allocated, on a GPU that was only slow for a moment.
@@ -142,7 +144,8 @@ a new entry starts at SD-26.
 - **nvdriver:** a fault word (`0xbad.....`) counts as busy. All ones end the FB flush wait and the Turing-to-Ada L2 wait at
   once, as a failure. The TLB invalidate waits to its limit: a single bad read must not skip it. From GH100 on, an L2
   wait fails at once when the read that issues the ticket gives a fault word or all ones; in the polls after it both
-  count as busy, because all ones are also a valid pending ticket.
+  count as busy, because all ones are also a valid pending ticket. The XAL FB flush (GB10B,
+  GB10C, GB11x, GB20x, Rubin) also fails at once when the read that issues it gives a fault word.
 - **Why:** the callers free memory after a completed flush. A failed one keeps it (SD-61).
 - **Stock's likely reason:** guess: a lost GPU cannot write memory any more, so the caller may go on.
 - **Suspect it when:** memory stays allocated after a GPU fell off the bus, or after a register access fault.
@@ -157,8 +160,8 @@ a new entry starts at SD-26.
   may still write are left allocated` for the second; the UVM pins have no line of their own.
 - **Why:** the GPU may still reach the memory. A leak after a failure is safer than a write into reused pages.
 - **Stock's likely reason:** guess: stock resets the GPU after such a timeout.
-- **Suspect it when:** VRAM or system memory is missing after a flush timeout, or registering pages again fails
-  with `NV_ERR_NOT_SUPPORTED` because a kept DMA map of them goes through a bounce buffer.
+- **Suspect it when:** VRAM or system memory is missing after a flush timeout, or registering pages again, or
+  mapping them after that, is refused because a kept DMA map of them goes through a bounce buffer.
 - **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`unmap_ctx_bufs`), `src/nvidia/kernel/rmapi_node.rs`
   (`flush_gpu_tlb_for_release`).
 - **Status:** open. Trying the flush again later is #1736.
