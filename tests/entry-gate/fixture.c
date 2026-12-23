@@ -38,7 +38,7 @@ static void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->m); }
 /* one lock and condition for every queue; a wake-up is a broadcast, a signal is a flag of the sleeping thread */
 static pthread_mutex_t world = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
-static atomic_int asleep;
+static atomic_int sleeps; /* how often a task found its gate closed and went to sleep, again after a wake-up too */
 static _Thread_local atomic_bool *my_signal;
 typedef int wait_queue_head_t;
 #define DECLARE_WAIT_QUEUE_HEAD(name) wait_queue_head_t name
@@ -61,14 +61,15 @@ static bool sleep_until_woken(long ms)
     if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
     return pthread_cond_timedwait(&changed, &world, &t) == 0;
 }
-#define WOKEN() CHECK(sleep_until_woken(10000)) /* no polling: a wake-up the gate forgets fails the test */
-#define wait_event(q, cond) do { (void)(q); pthread_mutex_lock(&world); asleep++; \
+/* no polling: a wake-up the gate forgets fails the test */
+#define WOKEN() do { sleeps++; CHECK(sleep_until_woken(10000)); } while (0)
+#define wait_event(q, cond) do { (void)(q); pthread_mutex_lock(&world); \
     while (!(cond)) WOKEN(); \
-    asleep--; pthread_mutex_unlock(&world); } while (0)
+    pthread_mutex_unlock(&world); } while (0)
 #define wait_event_interruptible(q, cond) ({ \
-    int r_ = 0; (void)(q); pthread_mutex_lock(&world); asleep++; \
+    int r_ = 0; (void)(q); pthread_mutex_lock(&world); \
     while (!(cond)) { if (my_signal && *my_signal) { r_ = -ERESTARTSYS; break; } WOKEN(); } \
-    asleep--; pthread_mutex_unlock(&world); r_; })
+    pthread_mutex_unlock(&world); r_; })
 #define wait_event_timeout(q, cond, ms) ({ \
     long end_ = now_ms() + (ms), left_; bool c_; (void)(q); pthread_mutex_lock(&world); \
     while (!(c_ = (cond)) && (left_ = end_ - now_ms()) > 0) sleep_until_woken(left_); \
@@ -142,7 +143,8 @@ static void start(struct entry *e, bool release)
     e->signal = false; e->release = release; e->result = 0;
     CHECK(!pthread_create(&e->t, NULL, one_entry, e));
 }
-static void until_asleep(int n) { long end = now_ms() + 5000; while (asleep != n) { CHECK(now_ms() < end); usleep(500); } }
+/* until tasks went to sleep `n` times since `sleeps` was set to 0; one that got in instead never does, and this fails */
+static void until_slept(int n) { long end = now_ms() + 5000; while (sleeps < n) { CHECK(now_ms() < end); usleep(500); } }
 
 static void test_basic(void)
 {
@@ -161,14 +163,15 @@ static void test_sleepers(void)
 {
     struct entry call, killed, release;
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0);
+    sleeps = 0;
     start(&call, false); start(&killed, false); start(&release, true);
-    until_asleep(3);
+    until_slept(3);
     killed.signal = release.signal = true;
     wake_up_all(NULL); /* a signal wakes its task */
     pthread_join(killed.t, NULL);
     CHECK(killed.result == -ERESTARTSYS);
-    usleep(20000);
-    CHECK(call.result == 0 && release.result == 0); /* a release does not look at signals */
+    until_slept(5); /* the other two looked and sleep again: a release does not look at signals */
+    CHECK(call.result == 0 && release.result == 0);
     nv_rs_gate_open(&gpu_a);
     pthread_join(call.t, NULL); pthread_join(release.t, NULL);
     CHECK(call.result == 1 && release.result == 1);
@@ -179,12 +182,14 @@ static void test_closers(void)
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0);
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0); /* counts once */
     CHECK(nv_rs_gate_close(&gpu_b, 1000) == 0);
+    sleeps = 0;
     start(&e, false);
-    until_asleep(1);
+    until_slept(1);
     nv_rs_gate_open(&gpu_a);
     nv_rs_gate_open(&gpu_a);
-    usleep(20000);
-    CHECK(e.result == 0); /* b still holds it */
+    wake_up_all(NULL);
+    until_slept(2); /* b still holds it */
+    CHECK(e.result == 0);
     nv_rs_gate_open(&gpu_b);
     pthread_join(e.t, NULL);
     CHECK(e.result == 1);

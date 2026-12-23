@@ -129,17 +129,27 @@ static int asleep(pid_t pid)
     p = strrchr(stat, ')');
     return p && p[1] == ' ' && (p[2] == 'S' || p[2] == 'D');
 }
+static pid_t gate_children[8]; /* started and not reaped; 0: none */
+/* Its exit status, -1 if it did not exit by itself. */
+static int reap(pid_t *child)
+{
+    int status;
+    if (waitpid(*child, &status, 0) != *child)
+        return -1;
+    *child = 0;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
 static void on_alarm(int number) { (void)number; }
 /* The entry gate (entry_gate.h): while it is closed an open of the GPU node, an ioctl and a close sleep, a signal ends
  * an ioctl with EINTR, and all of them go through once it opens. An open of the control node does not wait. Not counted
  * in `checks`: the recorded results keep their number. */
-static int gate_checks(void)
+static int gate_checks(int fd)
 {
     struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
     const struct timespec tick = { 0, 5000000 };
     const struct itimerval every = { { 0, 100000 }, { 0, 100000 } }, off = { { 0, 0 }, { 0, 0 } };
     struct version v;
-    int fd = open(NODE, O_RDWR | O_CLOEXEC), status, result, error;
+    int result, error;
 
     CHECK(fd >= 0 && gate(1) == 0);
     CHECK(sigaction(SIGALRM, &interrupt, NULL) == 0);
@@ -155,7 +165,7 @@ static int gate_checks(void)
         int ready[2];
         char byte;
         CHECK(pipe(ready) == 0);
-        pid_t pid = fork();
+        pid_t pid = gate_children[0] = fork();
         CHECK(pid >= 0);
         if (!pid) {
             /* one byte right before the call and one when it returned */
@@ -178,20 +188,19 @@ static int gate_checks(void)
         for (int n = 0; n < 1000 && asleep(pid) != 1; n++)
             nanosleep(&tick, NULL);
         nanosleep(&tick, NULL);
-        CHECK(waitpid(pid, &status, WNOHANG) == 0 && asleep(pid) == 1);
+        CHECK(asleep(pid) == 1);
         CHECK(fcntl(ready[0], F_SETFL, O_NONBLOCK) == 0);
         CHECK(read(ready[0], &byte, 1) == -1 && errno == EAGAIN);
         CHECK(close(ready[0]) == 0);
         CHECK(gate(0) == 0);
-        CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(reap(&gate_children[0]) == 0);
         CHECK(gate(1) == 0);
     }
     CHECK(gate(0) == 0);
     /* eight processes call while the gate closes and opens: no call may fail and no close may time out */
-    pid_t busy[8];
     for (int i = 0; i < 8; i++) {
-        CHECK((busy[i] = fork()) >= 0);
-        if (!busy[i]) {
+        CHECK((gate_children[i] = fork()) >= 0);
+        if (!gate_children[i]) {
             for (int n = 0; n < 4000; n++)
                 if (ioctl(fd, ESC(0xd2, sizeof v), &v) != 0)
                     _exit(1);
@@ -201,18 +210,27 @@ static int gate_checks(void)
     for (int n = 0; n < 200; n++)
         CHECK(gate(1) == 0 && gate(0) == 0);
     for (int i = 0; i < 8; i++)
-        CHECK(waitpid(busy[i], &status, 0) == busy[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    CHECK(close(fd) == 0);
+        CHECK(reap(&gate_children[i]) == 0);
     return 0;
 }
 static int gate_check(void)
 {
     const unsigned counted = checks;
-    int failed = gate_checks();
+    int fd = open(NODE, O_RDWR | O_CLOEXEC), failed = gate_checks(fd);
 
-    /* a check that failed with the gate closed must not leave this process asleep in its own close() */
-    if (gate(0) != 0)
+    /* after a failed check the gate may be closed and children may run, whose files keep the module loaded; with the
+     * gate closed their exit and the close() here would sleep */
+    if (gate(0) != 0) {
         failed = 1;
+    } else {
+        for (int i = 0; i < 8; i++)
+            if (gate_children[i] > 0) {
+                kill(gate_children[i], SIGKILL);
+                reap(&gate_children[i]);
+            }
+        if (fd >= 0 && close(fd) != 0)
+            failed = 1;
+    }
     checks = counted;
     return failed;
 }
