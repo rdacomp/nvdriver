@@ -10386,7 +10386,12 @@ mod tests {
             params.size = 0x0040_0000;
             params.kind = 1; // NVOS32_TYPE_DEPTH
             params.attr = attr;
-            resources_for_arch(&mut params, space, turing_plus, space == Space::System)
+            let arch = if turing_plus {
+                PteArch::TuringPlus
+            } else {
+                PteArch::Gm200ToVolta
+            };
+            resources_for_arch(&mut params, space, arch, space == Space::System)
                 .map(|_| (params.format, params.attr & 0x007f_ffff))
         };
         // (ZS_PACKING and Z_TYPE bits, plain kind, compressible kind)
