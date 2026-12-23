@@ -2701,11 +2701,74 @@ impl VbiosThermalChannel {
     };
 }
 
+/// Safe access handle for per-GPU decoded VBIOS tables referenced from
+/// [`crate::rmapi::gpu::GpuFacts`].
+///
+/// Unit tests construct `Static(&'static T)` directly, while live kernel activation stores
+/// `Live { gpu_id, with_table }` so `rmapi_node` never exposes `&'static T` references into
+/// resettable/republishable static slot storage (even across copied `GpuFacts` values).
+#[derive(Clone, Copy)]
+pub enum VbiosTableRef<T: 'static> {
+    Static(&'static T),
+    Live {
+        gpu_id: u32,
+        with_table: fn(u32, &mut dyn FnMut(Option<&T>)),
+    },
+}
+
+impl<T: 'static> VbiosTableRef<T> {
+    /// Invokes `f` with the table referenced by this handle (`None` if a live slot was retired).
+    #[inline]
+    pub fn with_table<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
+        match *self {
+            Self::Static(table) => f(Some(table)),
+            Self::Live { gpu_id, with_table } => {
+                let mut f = Some(f);
+                let mut out = None;
+                with_table(gpu_id, &mut |table| {
+                    if let Some(cb) = f.take() {
+                        out = Some(cb(table));
+                    }
+                });
+                out.expect("VbiosTableRef live provider must invoke callback exactly once")
+            }
+        }
+    }
+}
+
+impl<T: PartialEq + 'static> PartialEq for VbiosTableRef<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Static(a), Self::Static(b)) => a == b,
+            (
+                Self::Live {
+                    gpu_id: a,
+                    with_table: fa,
+                },
+                Self::Live {
+                    gpu_id: b,
+                    with_table: fb,
+                },
+            ) => a == b && core::ptr::fn_addr_eq(*fa, *fb),
+            (live @ Self::Live { .. }, Self::Static(s))
+            | (Self::Static(s), live @ Self::Live { .. }) => live.with_table(|t| t == Some(*s)),
+        }
+    }
+}
+
+impl<T: Eq + 'static> Eq for VbiosTableRef<T> {}
+
+impl<T: core::fmt::Debug + 'static> core::fmt::Debug for VbiosTableRef<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.with_table(|t| core::fmt::Debug::fmt(&t, f))
+    }
+}
+
 /// Resets a `VbiosThermalChannel` record to empty field-by-field without emitting `memcpy`/`memset`.
 #[inline(never)]
 pub fn reset_vbios_thermal_channel(out: &mut VbiosThermalChannel) {
     out.channel_mask = 0;
-    out.pri_ch_idx.fill(0xff);
+    out.pri_ch_idx = [core::hint::black_box(0xffu8); 5];
     for e in &mut out.entries {
         e.ch_type = 0;
         e.rel_loc = 0;
@@ -2910,10 +2973,14 @@ pub fn read_prom_vbios_thermal_channel_into(
                 {
                     continue;
                 }
-                let scaling =
-                    i16::from_le_bytes([prom_u8(&mut rd32, ep + 1), prom_u8(&mut rd32, ep + 2)]);
-                let offset_hw =
-                    i16::from_le_bytes([prom_u8(&mut rd32, ep + 3), prom_u8(&mut rd32, ep + 4)]);
+                let scaling = crate::le::idx::u16(
+                    &[prom_u8(&mut rd32, ep + 1), prom_u8(&mut rd32, ep + 2)],
+                    0,
+                ) as i16;
+                let offset_hw = crate::le::idx::u16(
+                    &[prom_u8(&mut rd32, ep + 3), prom_u8(&mut rd32, ep + 4)],
+                    0,
+                ) as i16;
                 let e = &mut out.entries[ch_idx];
                 e.scaling_supported = 1;
                 e.scaling = scaling;
@@ -3020,16 +3087,7 @@ pub fn thermal_channel_info_with_regs(
     zero_slice(params);
     put(params, 0x000, 0x1);
     put(params, 0x004, vc.channel_mask);
-    put(
-        params,
-        0x024,
-        u32::from_le_bytes([
-            vc.pri_ch_idx[0],
-            vc.pri_ch_idx[1],
-            vc.pri_ch_idx[2],
-            vc.pri_ch_idx[3],
-        ]),
-    );
+    put(params, 0x024, crate::le::idx::u32(&vc.pri_ch_idx, 0));
     put(params, 0x028, u32::from(vc.pri_ch_idx[4]));
     for ch in 0..MAX_VBIOS_THERMAL_CHANNELS {
         if (vc.channel_mask & (1u32 << ch)) == 0 {
@@ -3083,11 +3141,12 @@ pub fn thermal_channel_info_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
-    thermal_channel_info_with_regs(
-        gpu.vbios_thermal_channel,
-        gpu.thermal_event_regs.as_ref(),
-        params,
-    )
+    match gpu.vbios_thermal_channel {
+        Some(handle) => handle.with_table(|vc| {
+            thermal_channel_info_with_regs(vc, gpu.thermal_event_regs.as_ref(), params)
+        }),
+        None => thermal_channel_info_with_regs(None, gpu.thermal_event_regs.as_ref(), params),
+    }
 }
 
 /// 0x2080853a on GP100 (Tesla P100): the GPU_AVG and GPU_MAX channels of the GV100 answer
@@ -3138,11 +3197,14 @@ pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus 
     if params.len() < 1832 {
         return status::INVALID_PARAM_STRUCT;
     }
+    let req_mask = get(params, 4);
+    zero_slice(params);
+    if req_mask == 0 {
+        return status::OK;
+    }
     if temp_celsius <= 0 {
         return status::NOT_SUPPORTED;
     }
-    let req_mask = get(params, 4);
-    zero_slice(params);
     put(params, 0, 0x1);
     put(params, 4, req_mask);
     let temp_fxp = (temp_celsius as u32) << 8;
@@ -3173,14 +3235,14 @@ pub fn thermal_channel_status_with_regs(
     if params.len() < 1832 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if temp_celsius <= 0 {
-        return status::NOT_SUPPORTED;
-    }
     let req_mask = get(params, 4);
     zero_slice(params);
     let eff_mask = req_mask & vc.channel_mask;
     if eff_mask == 0 {
         return status::OK;
+    }
+    if temp_celsius <= 0 {
+        return status::NOT_SUPPORTED;
     }
     put(params, 0, 0x1);
     put(params, 4, eff_mask);
@@ -3217,12 +3279,22 @@ pub fn thermal_channel_status_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
-    thermal_channel_status_with_regs(
-        gpu.temp_celsius,
-        gpu.vbios_thermal_channel,
-        gpu.thermal_event_regs.as_ref(),
-        params,
-    )
+    match gpu.vbios_thermal_channel {
+        Some(handle) => handle.with_table(|vc| {
+            thermal_channel_status_with_regs(
+                gpu.temp_celsius,
+                vc,
+                gpu.thermal_event_regs.as_ref(),
+                params,
+            )
+        }),
+        None => thermal_channel_status_with_regs(
+            gpu.temp_celsius,
+            None,
+            gpu.thermal_event_regs.as_ref(),
+            params,
+        ),
+    }
 }
 
 /// 0x2080a080 `_nv058498rm` (`NV2080_CTRL_CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS`,
@@ -10261,15 +10333,37 @@ mod tests {
         assert_eq!(word(&info, 0x074), 0x0100);
         assert_eq!(word(&info, 0x078), 0x0a00);
 
-        // Status: zero objMask returns all zeroes; req_mask=0x1000_0003 filters to 0x3 with Ch1 +11 C / +10 C offset.
+        // Status: zero objMask returns all zeroes (even when temp_celsius <= 0, both with and
+        // without a decoded VBIOS table), while non-zero active masks require temp_celsius > 0;
+        // req_mask=0x1000_0003 filters to 0x3 with Ch1 +11 C / +10 C offset.
         let mut stat0 = [0xaa; 1832];
         stat0[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(
-            thermal_channel_status_with_regs(37, Some(&ch), Some(&p4_regs), &mut stat0),
+            thermal_channel_status_with_regs(0, Some(&ch), Some(&p4_regs), &mut stat0),
             status::OK
         );
-        assert_eq!(word(&stat0, 0x00), 0);
-        assert_eq!(word(&stat0, 0x04), 0);
+        assert!(stat0.iter().all(|&b| b == 0));
+
+        let mut stat0_fallback = [0xaa; 1832];
+        stat0_fallback[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(thermal_channel_status(0, &mut stat0_fallback), status::OK);
+        assert!(stat0_fallback.iter().all(|&b| b == 0));
+
+        let mut stat0_active = [0u8; 1832];
+        stat0_active[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_regs(0, Some(&ch), Some(&p4_regs), &mut stat0_active),
+            status::NOT_SUPPORTED
+        );
+
+        let mut stat0_valid = [0xaa; 1832];
+        stat0_valid[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_regs(37, Some(&ch), Some(&p4_regs), &mut stat0_valid),
+            status::OK
+        );
+        assert_eq!(word(&stat0_valid, 0x00), 0);
+        assert_eq!(word(&stat0_valid, 0x04), 0);
 
         let mut stat3 = [0u8; 1832];
         stat3[4..8].copy_from_slice(&0x1000_0003u32.to_le_bytes());

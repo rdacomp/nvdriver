@@ -2779,7 +2779,9 @@ pub struct GpuFacts {
     pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
     /// Decoded VBIOS Thermal Channel Table (`BIT 'P'` v2 slot `0x48`), `None` when not read or
     /// unsupported so GV100 keeps its prior reply.
-    pub vbios_thermal_channel: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalChannel>,
+    pub vbios_thermal_channel: Option<
+        crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosThermalChannel>,
+    >,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.

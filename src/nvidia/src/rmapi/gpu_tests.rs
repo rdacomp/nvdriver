@@ -15862,14 +15862,18 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
     assert!(params[0x500..0x528].iter().all(|&b| b == 0));
     let mut p100_status = std::vec![0u8; 1832];
+    p100_status[4..8].copy_from_slice(&0x3u32.to_le_bytes());
     {
         let f = p100.node.gpus.facts_mut(p100.gpu_id).unwrap();
         f.temp_celsius = 37;
-        f.vbios_thermal_channel = Some(&crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY);
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
+            &crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY,
+        ));
     }
     assert_eq!(p100.control(0x2080_853b, &mut p100_status), status::OK.0);
     assert_eq!(word(&p100_status, 0x000), 1);
-    assert_eq!(word(&p100_status, 0x004), 0);
+    assert_eq!(word(&p100_status, 0x004), 0x3);
+    assert_eq!(word(&p100_status, 0x02c), 37 << 8);
     let mut params = std::vec![0u8; 1456];
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);
@@ -15927,7 +15931,7 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
         let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
         f.vbios_thermal_device = Some(&P4_DEVICE);
         f.temp_celsius = 37;
-        f.vbios_thermal_channel = Some(&P4_CHANNEL);
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(&P4_CHANNEL));
         f.thermal_event_regs = crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|off| {
             Some(match off {
                 0x2_0054 => 0x0000_5e00,
