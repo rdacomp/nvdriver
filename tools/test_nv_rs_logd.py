@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 
@@ -535,6 +536,39 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual(os.stat(kept).st_mode & 0o777, 0o600)
             self.assertTrue(os.path.islink(os.path.join(tree, "link")))
 
+    def test_directory_symlink_and_open_ancestor_are_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            target, tree = os.path.join(root, "target"), os.path.join(root, "tree")
+            os.makedirs(target)
+            os.makedirs(tree)
+            os.chmod(target, 0o755)
+            link = os.path.join(tree, "0000:01:00.0")
+            os.symlink(target, link)
+            with self.assertRaises(OSError):
+                d.Segments(link, "gsp", 300, lambda: None)
+            self.assertEqual(os.stat(target).st_mode & 0o777, 0o755)
+            self.assertEqual(os.listdir(target), [])
+            d.check_ancestors(os.path.join(tree, "not", "there", "yet"))
+            os.chmod(tree, 0o777)
+            with self.assertRaises(SystemExit):
+                d.check_ancestors(os.path.join(tree, "logs"))
+
+    def test_dead_recorder_leaves_no_per_cpu_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            exe, out = os.path.join(root, "trace-cmd"), os.path.join(root, "trace")
+            with open(exe, "w") as f:  # dies with a recorder still running, as after a crash
+                f.write('#!/bin/sh\nfor o; do :; done\necho x > "$o.cpu0"\n(while :; do echo x >> "$o.cpu1"; sleep 0.01; done) &\n'
+                        'sleep 0.1\nexit 1\n')
+            os.chmod(exe, 0o755)
+            with unittest.mock.patch.object(d.shutil, "which", lambda name: exe):
+                rec = d.TraceRecorder(out, 1 << 20, lambda: None)
+            rec.start()
+            rec.proc.wait(timeout=10)
+            self.assertEqual(len(os.listdir(out)), 2)
+            rec.tick()
+            time.sleep(0.1)
+            self.assertEqual(os.listdir(out), [])
+
 
 class Timeline(unittest.TestCase):
     def test_merge_order_and_offsets(self):
@@ -640,7 +674,7 @@ class Timeline(unittest.TestCase):
 
         # at each point where the daemon can act between two steps of the reader: before a listing or an open
         for compress in (False, True):
-            for step in range(4):
+            for step in range(5):
                 with self.subTest(compress=compress, step=step), tempfile.TemporaryDirectory() as root:
                     old = os.path.join(root, "gsp-20260101T000000.000000000Z.log")
                     for path, i in ((old, 1), (os.path.join(root, "current.log"), 2)):
@@ -649,7 +683,7 @@ class Timeline(unittest.TestCase):
                     calls = [0]
 
                     def racing(real):
-                        def call(path):
+                        def call(path, **kw):
                             if calls[0] == step:
                                 calls[0] += 1  # before the daemon's own work
                                 if compress:
@@ -657,14 +691,23 @@ class Timeline(unittest.TestCase):
                                 rotate(root, compress)
                             else:
                                 calls[0] += 1
-                            return real(path)
+                            return real(path, **kw)
                         return call
                     with unittest.mock.patch.object(tl, "_list_gsp_dir", racing(tl._list_gsp_dir)), \
+                            unittest.mock.patch.object(tl, "open", racing(open), create=True), \
                             unittest.mock.patch.object(tl, "open_text", racing(tl.open_text)):
                         events, _ = tl.gsp_events_for_members([root])
                     self.assertGreater(calls[0], step)
                     sites = [t.split("site ")[1] for _, t in events]
-                    self.assertEqual(sites, ["0x1", "0x2", "0x3"])
+                    # the third call (second listing) fixes the set of files: a later rotation is not part of it
+                    self.assertEqual(sites, ["0x1", "0x2", "0x3"] if step < 3 else ["0x1", "0x2"])
+
+    def test_endless_rotation_does_not_hang_the_reader(self):
+        with tempfile.TemporaryDirectory() as root:
+            names = iter(range(10**6))
+            with unittest.mock.patch.object(tl, "_list_gsp_dir", lambda path: [os.path.join(root, f"gsp-{next(names)}.log")]):
+                with self.assertRaises(SystemExit):
+                    tl.gsp_texts(root)
 
     def test_same_gpu_files_share_one_offset(self):
         with tempfile.TemporaryDirectory() as root:

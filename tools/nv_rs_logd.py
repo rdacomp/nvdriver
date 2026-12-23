@@ -38,11 +38,13 @@ events of a module loaded after trace-cmd started are not enabled.
 Usage (root): nv_rs_logd.py [--root /var/log/nvidia_rs] [--trace] [--fw gsp_tu10x.bin]
 """
 import argparse
+import errno
 import gzip
 import json
 import os
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -82,10 +84,31 @@ def segment_name(directory, prefix, ext):
         t += 1
 
 
+def check_ancestors(path):
+    """Refuse a --root below a directory where another user could swap a path component under the daemon."""
+    d = os.path.dirname(os.path.realpath(path))
+    while True:
+        if os.path.exists(d):
+            st = os.stat(d)
+            # group-writable is accepted: Ubuntu's /var/log is root:syslog 0775
+            if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o002 and not st.st_mode & stat.S_ISVTX:
+                raise SystemExit(f"nv_rs_logd: {path}: any user can write {d}, or it belongs to another user; choose another --root")
+        if d == os.path.dirname(d):
+            return
+        d = os.path.dirname(d)
+
+
 def make_private_dir(path):
-    """Create `path` (and parents) as 0700, and tighten an existing directory that is more open."""
+    """Create `path` (and parents) as 0700, and tighten an existing directory that is more open. A symlink or a
+    directory of another user is an error: with every directory ours and 0700, nobody else can plant a name."""
     os.makedirs(path, exist_ok=True)
-    os.chmod(path, DIR_MODE)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise PermissionError(errno.EPERM, "directory of another user", path)
+        os.fchmod(fd, DIR_MODE)
+    finally:
+        os.close(fd)
 
 
 def open_private(path, mode="a"):
@@ -102,7 +125,7 @@ def privatize_tree(root):
 
     Symlink entries are left alone: `chmod` would follow a file symlink and change the target."""
     for d, _, files in os.walk(root):
-        os.chmod(d, DIR_MODE)
+        make_private_dir(d)
         for f in files:
             p = os.path.join(d, f)
             if os.path.islink(p):
@@ -397,7 +420,15 @@ class TraceRecorder:
                 self.proc.wait()
         if self.proc.returncode:
             log(f"trace-cmd exited with status {self.proc.returncode}")
+        try:  # its per-CPU recorders outlive it when it dies; they share its session's process group
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         self.proc = None
+        for f in os.listdir(self.dir):  # never merged: neither size() nor the budget would see them again
+            if f.startswith(os.path.basename(self.out) + ".cpu"):
+                log(f"deleting unmerged trace-cmd file {f}")
+                os.unlink(os.path.join(self.dir, f))
         if os.path.exists(self.out) and os.path.getsize(self.out) > 0:
             os.chmod(self.out, FILE_MODE)
             compress(self.out)
@@ -443,6 +474,7 @@ def main():
         log(f"--fw {a.fw}: {e!r}; printing raw arguments without site guesses")
         show, guess = g.annotators("")
     os.umask(0o077)
+    check_ancestors(a.root)
     make_private_dir(a.root)
     privatize_tree(a.root)
     budget = lambda: enforce_budget(a.root, a.budget_bytes)

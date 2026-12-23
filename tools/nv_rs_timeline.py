@@ -26,6 +26,7 @@ import collections
 import datetime
 import glob
 import gzip
+import io
 import json
 import os
 import re
@@ -37,6 +38,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nv_rs_logd import COMPRESSED, iso_ns  # noqa: E402
 
+SNAPSHOT_TRIES = 100  # a pass is two directory listings; a rotation needs a full segment of new log
 TRACE_LINE = re.compile(r"^\s*(?P<task>.+?)\s+\[(?P<cpu>\d+)\]\s+(?:\S+\s+)?(?P<ts>\d+\.\d+):\s+(?P<rest>.*)$")
 
 
@@ -101,21 +103,23 @@ def _read_gsp_file(path):
 
 
 def gsp_texts(path):
-    """{logical file: lines} of one nv_rs_logd.py directory or file. `current.log` is read after the segments and
-    again while a rotation made a new segment since, so each record is in exactly one of them."""
+    """{logical file: lines} of one nv_rs_logd.py directory or file. The set of files is fixed before any is read:
+    `current.log` is opened between two listings that show no new segment, and an open file keeps its records when
+    a rotation renames it, so each record is in exactly one of them and later rotations do not matter."""
     if not os.path.isdir(path):
         return {_logical_gsp_seg(path): _read_gsp_file(path)}
-    texts, cur = {}, os.path.join(path, "current.log")
-    while True:
-        for seg in _list_gsp_dir(path):
-            if seg not in texts:
-                texts[seg] = _read_gsp_file(seg)
+    cur = os.path.join(path, "current.log")
+    for _ in range(SNAPSHOT_TRIES):
+        segs = _list_gsp_dir(path)
         try:
-            newest = open_text(cur)
+            newest = open(cur, errors="replace")
         except FileNotFoundError:  # not there yet, or between the two steps of a rotation
-            newest = []
-        if texts.keys() >= set(_list_gsp_dir(path)):
-            return {**texts, cur: newest}
+            newest = io.StringIO()
+        with newest:
+            if set(_list_gsp_dir(path)) <= set(segs):
+                texts = {seg: _read_gsp_file(seg) for seg in segs}
+                return {**texts, cur: newest.read().splitlines()}
+    raise SystemExit(f"nv_rs_timeline: {path}: rotated during each of {SNAPSHOT_TRIES} listings")
 
 
 def gsp_gpu_key(path):
