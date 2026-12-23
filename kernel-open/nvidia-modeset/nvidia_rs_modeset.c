@@ -5244,7 +5244,8 @@ static bool kms_scanout_unconfirmed(struct nv_rs_kms_device *dev)
  * freed here: both kinds go on the retained-memory list with their RM handles, until the client's free is confirmed.
  * shortcut: a system-memory framebuffer's own DMA mapping (nvidia_rs_drm's fbdev_sgt) is still unmapped by its GEM
  * object's release, so a scanout that never stops reads an unmapped address there, not reused memory; retain it here
- * too if such a stuck head must keep its picture. Called under no nv_rs lock.
+ * too if such a stuck head must keep its picture. An imported DMA-BUF is given back to its exporter the same way, and
+ * the exporter may reuse the pages. Called under no nv_rs lock.
  */
 static void kms_disown_memory(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem)
