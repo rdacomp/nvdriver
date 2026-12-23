@@ -1248,7 +1248,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     return rc;
 }
 
-/* Enters the gate (entry_gate.h) around the ioctl; .open and .release below do the same, .mmap runs under mmap_lock. */
+/* Enters the gate (entry_gate.h) around the ioctl; .release below does the same. .mmap runs under mmap_lock and .open
+ * under misc_mtx, where nobody may sleep for the gate; .open sets up host memory only. */
 static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
 {
     long result = nv_rs_gate_enter();
@@ -1641,17 +1642,6 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     return rc;
 }
 
-static int nv_rs_uvm_open_entry(struct inode *inode, struct file *file)
-{
-    int result = nv_rs_gate_enter();
-
-    if (result)
-        return result;
-    result = nv_rs_uvm_open(inode, file);
-    nv_rs_gate_exit();
-    return result;
-}
-
 static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file)
 {
     int result;
@@ -1664,7 +1654,7 @@ static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file)
 
 static const struct file_operations nv_rs_uvm_fops = {
     .owner = THIS_MODULE,
-    .open = nv_rs_uvm_open_entry,
+    .open = nv_rs_uvm_open,
     .release = nv_rs_uvm_release_entry,
     .mmap = nv_rs_uvm_mmap,
     .unlocked_ioctl = nv_rs_uvm_ioctl_entry,

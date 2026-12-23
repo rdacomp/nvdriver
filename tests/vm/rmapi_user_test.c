@@ -130,8 +130,9 @@ static int asleep(pid_t pid)
     return p && p[1] == ' ' && (p[2] == 'S' || p[2] == 'D');
 }
 static void on_alarm(int number) { (void)number; }
-/* The entry gate (entry_gate.h): while it is closed an open, an ioctl and a close sleep, a signal ends an ioctl with
- * EINTR, and all of them go through once it opens. Not counted in `checks`: the recorded results keep their number. */
+/* The entry gate (entry_gate.h): while it is closed an open of the GPU node, an ioctl and a close sleep, a signal ends
+ * an ioctl with EINTR, and all of them go through once it opens. An open of the control node does not wait. Not counted
+ * in `checks`: the recorded results keep their number. */
 static int gate_checks(void)
 {
     struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
@@ -159,12 +160,12 @@ static int gate_checks(void)
         if (!pid) {
             /* one byte right before the call and one when it returned */
             int own = -1, ok = 0;
-            if (what == 2 && (gate(0) != 0 || (own = open(NODE, O_RDWR | O_CLOEXEC)) < 0 || gate(1) != 0))
+            if (what == 2 && (own = open(NODE, O_RDWR | O_CLOEXEC)) < 0) /* the gate is closed: must not wait */
                 _exit(1);
             if (write(ready[1], "", 1) != 1)
                 _exit(1);
             if (what == 0)
-                ok = open(NODE, O_RDWR | O_CLOEXEC) >= 0;
+                ok = open(GPU_NODE, O_RDWR | O_CLOEXEC) >= 0;
             else if (what == 1)
                 ok = ioctl(fd, ESC(0xd2, sizeof v), &v) == 0;
             else

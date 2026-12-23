@@ -13586,7 +13586,11 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 }
 
 /* The file operations enter the gate (entry_gate.h) around the functions above. .poll reads host state only and stays
- * outside: events remain readable while it is closed. .mmap runs under mmap_lock, where nobody may sleep here. */
+ * outside: events remain readable while it is closed. .mmap runs under mmap_lock, where nobody may sleep here. The
+ * control node's .open sets up host memory only and stays outside too: misc_open() calls it with misc_mtx held, and a
+ * sleeper there would block every open, registration and removal of a misc device. The per-GPU node's .open starts the
+ * GPU and must enter; it has that problem as long as the node is a misc device. Sleep closes the gate with user tasks
+ * frozen, so nobody waits there then; whoever closes it while tasks run must give the node its own major first. */
 static int nv_rs_rmapi_open_gated(int (*open)(struct inode *, struct file *), struct inode *inode,
                                   struct file *file)
 {
@@ -13597,10 +13601,6 @@ static int nv_rs_rmapi_open_gated(int (*open)(struct inode *, struct file *), st
     result = open(inode, file);
     nv_rs_gate_exit();
     return result;
-}
-static int nv_rs_rmapi_open_entry(struct inode *inode, struct file *file)
-{
-    return nv_rs_rmapi_open_gated(nv_rs_rmapi_open, inode, file);
 }
 static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
 {
@@ -13621,7 +13621,7 @@ static int nv_rs_rmapi_release_entry(struct inode *inode, struct file *file)
 }
 
 static const struct file_operations nv_rs_rmapi_operations = {
-    .owner = THIS_MODULE, .open = nv_rs_rmapi_open_entry, .release = nv_rs_rmapi_release_entry,
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_open, .release = nv_rs_rmapi_release_entry,
     .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
