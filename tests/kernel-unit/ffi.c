@@ -345,6 +345,14 @@ int nv_rs_pci_upstream_set_target_gen(void *pci, u32 target_gen)
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 /* gp10x_mclk_p0 module parameter (gpu_owner.c): off in the host fixture. */
 u32 nv_rs_gp10x_mclk_p0(void) { return 0; }
+/* GP102 power-limit rejection logging (gpu_owner.c): no-op in the host fixture. */
+void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
+{
+    (void)gpu_id;
+    (void)req_mw;
+    (void)min_mw;
+    (void)max_mw;
+}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }

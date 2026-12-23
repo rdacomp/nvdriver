@@ -227,6 +227,23 @@ timeout() {
         replace_pci_device "$bdf"
         touch /work/minor-replaced
       fi
+      # Enable VFs or break the live VF count after prepare_remove, just
+      # before the pre-unbind revalidation reads the device minor.
+      if [ "${ENABLE_VFS_BEFORE_UNBIND:-}" = "$bdf" ] &&
+         [ ! -e /work/vfs-enabled ] &&
+         grep -q "^prepare:$bdf$" /work/events &&
+         [ -f "/sys/bus/pci/devices/$bdf/sriov_numvfs" ]; then
+        printf '2\n' > "/sys/bus/pci/devices/$bdf/sriov_numvfs"
+        touch /work/vfs-enabled
+      fi
+      if [ "${BREAK_VF_COUNT_BEFORE_UNBIND:-}" = "$bdf" ] &&
+         [ ! -e /work/vfs-broken ] &&
+         grep -q "^prepare:$bdf$" /work/events &&
+         [ -e "/sys/bus/pci/devices/$bdf/sriov_numvfs" ]; then
+        rm -f "/sys/bus/pci/devices/$bdf/sriov_numvfs"
+        mkdir -p "/sys/bus/pci/devices/$bdf/sriov_numvfs"
+        touch /work/vfs-broken
+      fi
       if [ -f "/work/minors/$bdf" ]; then cat "/work/minors/$bdf"; else echo 0; fi ;;
     *) printf 'unexpected:timeout %s\n' "$*" >> /work/events; return 98 ;;
   esac
@@ -2989,6 +3006,77 @@ class InstallPrepareRollback(unittest.TestCase):
                 )
                 self.assertFalse((work / 'persistenced-stopped').exists())
                 self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_live_vf_count_reenabled_after_prepare_refuses_unbind(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0',),
+            persistenced_active='0',
+            aliases='0',
+            vf_counts={'0000:01:00.0': 0},
+            extra_env={'ENABLE_VFS_BEFORE_UNBIND': '0000:01:00.0'},
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: 0000:01:00.0 has 2 enabled SR-IOV VFs before unbind. '
+            'The installer cannot verify that the kernel counts them as '
+            'guest-assigned, so nvidia_rs may disable them on unbind and '
+            'they are not recreated. Disable them with \'echo 0 | sudo tee '
+            '/sys/bus/pci/devices/0000:01:00.0/sriov_numvfs\' and rerun.',
+            proc.stderr,
+        )
+        self.assertIn('prepare:0000:01:00.0', events)
+        self.assertNotIn('unbind:0000:01:00.0', events)
+
+    def test_unreadable_live_vf_count_refuses_unbind(self):
+        proc, events = self.exercise(
+            devices=('0000:01:00.0',),
+            persistenced_active='0',
+            aliases='0',
+            vf_counts={'0000:01:00.0': 0},
+            extra_env={'BREAK_VF_COUNT_BEFORE_UNBIND': '0000:01:00.0'},
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'ABORT: the enabled VF count for 0000:01:00.0 could not be read '
+            'before unbind. Verify its SR-IOV configuration and rerun.',
+            proc.stderr,
+        )
+        self.assertIn('prepare:0000:01:00.0', events)
+        self.assertNotIn('unbind:0000:01:00.0', events)
+
+    def test_retained_vf_count_refusal_names_reconcile(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            identity = '0x10de:0x1b06:0x10de:0x1040'
+            snapshot.write_text(
+                'version|1\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+                'vf|0000:01:00.0|2\n'
+            )
+            proc, events, _, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='0',
+                aliases='0',
+                vf_counts={'0000:01:00.0': 2},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: 0000:01:00.0 has 2 enabled SR-IOV VFs. The installer '
+                'cannot verify that the kernel counts them as guest-assigned, '
+                'so nvidia_rs may disable them on unbind and they are not '
+                'recreated. Disable them with \'echo 0 | sudo tee '
+                '/sys/bus/pci/devices/0000:01:00.0/sriov_numvfs\' and rerun. '
+                'Set RECONCILE_VF_COUNTS=1 on the rerun to release the retained '
+                'VF count.',
+                proc.stderr,
+            )
+            self.assertNotIn('prepare:0000:01:00.0', events)
+            self.assertFalse([e for e in events if e.startswith('unbind:')])
 
     def test_reconciles_retained_vf_count_when_operator_disabled_vfs(self):
         with tempfile.TemporaryDirectory() as td:

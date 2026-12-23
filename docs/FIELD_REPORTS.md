@@ -5,6 +5,10 @@ Summaries of independent installs on real hardware. Each heading links the full 
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce GTX 1080 Ti (GP102, `10de:1b06`), VBIOS `86.02.39.00.9E` — [full report](FIELD-REPORT-gtx-1080ti-gp102.md)
+
+Boost 3.0 on the VBIOS factory OC curve with PMGR fn `0x08` board-power sampling, PCIe Gen3 `8.0 GT/s`, opt-in SM VF offset (`+75 MHz` -> `2100 MHz` core), GDDR5X `5508 MHz`, P8 deep idle at `139 MHz` core / `405 MHz` memory / `693.75 mV`, and a paired decode/prefill comparison against stock `580.95.05`.
+
 ## 2× GeForce RTX 3090 (GA102, NV4, 32 GiB BAR1 on `0b`), Linux 7.3.8-1-cachyos (`580.178.04` GSP-RM, bare `master` `2cef8910`) — [full report](FIELD-REPORT-rtx-3090-ga102-nv4-580.md)
 
 Both GA102s on bare metal, stock `nvidia` blacklisted at boot (`module_blacklist`), NV4 bridge attached, explicit `pci_target=0000:0b:00.0,0000:0c:00.0` override (module default `*`), all other module parameters default. Both GPUs bring up GSP-RM 580 (`GSP-RM up` 0b / 0c), `nvidia-smi` lists both (`580.178.04`, 24576 MiB, BDF `0B` / `0C`), and the in-tree CUDA smoke suite passes (`GA10X_CUDA_SMOKE_PASS`: vec-add, atomics, pinned host async, UVM managed, CUDA graph, CUDA VMM, two-process). Peer path: despite the attached NV4 bridge, `can_access_peer` is 0 both ways (all P2P attributes 0) and peer copies run at 6.27–6.34 GB/s — about half the same run's 13.47/13.56 GB/s H2D/D2H controls, i.e. host-staged — against the same pair's stock NV4 baseline of 52.8 / 44–48 GB/s; D2D control 396.7/418.8 GB/s, every row `VERIFY_OK`. No NVIDIA Xid/Oops; PyTorch/NCCL, display and suspend not tested. Capability-off cause split (translating IOMMU vs NVLink training) is open; `iommu=pt` is the next test.

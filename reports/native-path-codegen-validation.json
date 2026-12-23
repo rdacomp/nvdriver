@@ -19,12 +19,12 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      616
+      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
+      712
     ],
     [
-      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      600
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
+      616
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -83,15 +83,15 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
       280
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::create_instance",
-      264
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      280
     ]
   ],
-  "object_sha256": "e9b5d4ab98136513d5b712b27eec4c6d7918d6da2f6ec2ff154895bcc68b2973",
+  "object_sha256": "61b4b28ab115f0ccf7a83c99dd07d551e05c7626c3849fc671eb5108c6964588",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -495,6 +495,7 @@
     "                 U nv_rs_unlock_nvenc_sessions",
     "                 U nv_rs_unpriv_profiling",
     "                 U nv_rs_uvm_alloc_fault_ring",
+    "                 U nv_rs_uvm_alloc_insert_pages",
     "                 U nv_rs_uvm_alloc_pt_page",
     "                 U nv_rs_uvm_alloc_pt_page_for_dev",
     "                 U nv_rs_uvm_cached_dma_prefix",
