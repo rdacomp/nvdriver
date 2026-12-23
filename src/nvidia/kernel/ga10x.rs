@@ -3331,6 +3331,33 @@ impl Ga10xGpu {
         }
     }
 
+    /// Shutdown temperature in millidegrees Celsius from the cached thermal limits, running the
+    /// lazy hwmon probe when the limits are still pending. On R580 GSP-RM
+    /// `0x2080_8546` answers the shutdown event with `NOT_SUPPORTED`; the
+    /// `0x2080_852a`/`0x2080_852c` policy fallback supplies the threshold (94 C on a
+    /// CMP 50HX). The probe honours the shared `HwmonDiscovery::should_probe()` retry
+    /// schedule so a transient failure backs off instead of repeating discovery RPCs on
+    /// every query; the first request (no backoff yet) probes immediately. Callers encoding
+    /// the `0x2080_8546` event reply (whole degrees) divide by 1000; the hwmon sample keeps
+    /// the cached millidegrees so it matches what ordinary polling publishes (`94500` mC is
+    /// not truncated to `94000` mC).
+    pub(crate) fn thermal_shutdown_mc(&mut self) -> Option<i32> {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let pending = self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
+            || (self.hwmon_disc.temp_crit_state != ht::PROBE_READY
+                && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING);
+        if pending && self.hwmon_disc.should_probe() {
+            self.probe_hwmon_static();
+        }
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY
+            && (30_000..=150_000).contains(&self.hwmon_temp_crit_mc)
+        {
+            Some(self.hwmon_temp_crit_mc)
+        } else {
+            None
+        }
+    }
+
     /// Records the primary GPU voltage rail mask and logic rail index discovered from `0x2080_b201`.
     pub(crate) fn record_hwmon_volt_rail(&mut self, mask: u32, idx: u8) {
         if mask != 0 && idx < 32 {
