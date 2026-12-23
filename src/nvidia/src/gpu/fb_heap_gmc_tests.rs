@@ -137,6 +137,13 @@ fn rtx2080_total_is_stocks() {
         p.total(ACCESS_MAP, reserved, TURING_CONTEXT_RESERVE),
         7_984_064 * 1024
     );
+    // nvidia_rs's own split on this card leaves clients more than that, so the client heap has to be capped to it
+    let (base, last) = (0x700_0000, 0x1_f4c3_ffff);
+    assert_eq!(
+        cap_client_extent(base, last, 7_984_064 * 1024) - base + 1,
+        7_984_064 * 1024
+    );
+    assert!(last - base + 1 > 7_984_064 * 1024);
 }
 
 /// The same card without a console reservation: the CPU-RM asks for one only while the firmware framebuffer is at the
