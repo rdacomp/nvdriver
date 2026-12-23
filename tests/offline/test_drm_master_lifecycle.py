@@ -317,7 +317,7 @@ static void drm_atomic_helper_shutdown(struct drm_device *d) { (void)d; }
 static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
 }
-static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+static int nv_rs_drm_commit_checked(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
 }
 static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }

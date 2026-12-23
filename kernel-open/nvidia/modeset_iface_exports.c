@@ -49,7 +49,7 @@ extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
-extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
+extern int nv_rs_modeset_register_irq_callback_v2(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
                                                u32 rg_line_num,
                                                unsigned long callback_fn,
@@ -959,7 +959,7 @@ EXPORT_SYMBOL(nv_rs_modeset_interface);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
-EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
+EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback_v2);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);
 EXPORT_SYMBOL(nv_rs_modeset_vram_alloc);
@@ -1053,6 +1053,13 @@ EXPORT_SYMBOL(nv_rs_nvkms_validate_accel_vblank_sem_controls);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_63);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_64);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_from_edid);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_hotplug);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_probe);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_sink);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_retry);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_hold);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_finish);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_mode_output);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_exists);

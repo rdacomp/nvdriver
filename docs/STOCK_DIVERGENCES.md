@@ -333,7 +333,9 @@ a new entry starts at SD-26.
   (`nvkms-flip.c:1078-1180`) asks RM for up to 0.5 s whether methods are pending and then forces the channel idle.
 - **nvdriver:** after the window-off of a head that loses its primary framebuffer, the commit waits until the channel has
   read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
-  On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer.
+  On a timeout it returns `-ETIMEDOUT`. The DRM driver keeps the possible scanout surfaces and
+  the cursor sent before the clear until a new primary or a head disable completes (SD-38).
+  A later cursor change does not confirm the earlier clear.
 - **Why:** the armed state answers the question directly, without an RPC, and the methods being read does not mean that
   they took effect.
 - **Stock's likely reason:** guess: one path for all channels, and a surface must never be freed while it is in use.
@@ -354,6 +356,69 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`),
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
+
+## HDMI output and DRM flip completion
+
+### SD-37 — RGB depth and link selection for DRM
+
+- **Stock** 580.178.04 uses display colour attributes and the available sink modes. See
+  `nvkms-modeset.c` in the output depth selection and `nvkms-hdmi.c` in
+  `nvHdmiFrlQueryConfigOneColorSpaceAndBpc`. For uncompressed RGB, KMS `_nv002453kms`
+  checks whether video and audio fit at each FRL rate. In `_nv000023kms`, a call to
+  `_nv003229kms` (SET_HDMI_SINK_CAPS) proceeds to `_nv002747kms` regardless of RM status.
+  See `nvSendHdmiCapsToRm` and `nvDpyProbeMaxPixelClock` in the open modeset source.
+- **nvdriver** starts with the DRM framebuffer format and the active RGB8 override. It can keep a
+  10 bpc surface and send 8 bpc. On GSP it checks the DRM-selected EDID and the uncompressed
+  RGB line budget with the minimum two-channel audio allowance. Other paths retain the legacy
+  clock bands for four-lane FRL. This selector has no YCbCr or HDMI DSC fallback.
+  Discovery sees a newly accepted EDID immediately, even if an earlier commit holds
+  the RM record. Synchronous checks with modeset permission use this EDID. A real commit
+  can retry a rejected SET once for those displays before pinning them, provided no
+  earlier commit holds them. The pre-swap check and hardware programming use conservative
+  limits until RM accepts. Tearing flips and flips without modeset permission use those
+  limits from the start and never retry SET. This keeps an XB30 buffer usable on an
+  active 8 bpc link after a refusal.
+- **Why** The DRM path has a framebuffer format and timings but no full display colour policy.
+  Using the selected EDID also respects DRM overrides. A rejected SET should not hide a
+  timing, but the firmware may lack the scrambling or FRL capabilities needed to drive it.
+  The legacy trainer has no GSP sink control.
+- **Stock's likely reason (guess)** Stock can account for more output formats and the requested audio mode.
+- **Suspect it when** Stock offers a higher resolution or refresh rate, a different output depth,
+  or multichannel audio at a mode that nvdriver rejects.
+- **Code** See `HdmiLink::output` in `src/nvidia/src/nvkms/hdmi.rs`.
+- **Status** Open.
+
+### SD-38 — A rejected HDMI flip after the DRM state swap
+
+- **Stock** 580.178.04 tracks hardware surface references in `nvUpdateSurfacesFlipRefCount`
+  in `nvkms-hw-flip.c` and on modesets in `nvkms-modeset.c`. In `nvidia-drm-modeset.c`,
+  `nv_drm_atomic_commit_internal` logs a failed apply after the swap. Its flip queue can
+  defer an unconsumed event behind an earlier flip.
+- **nvdriver** holds display IDs through flip completion. Updating RM waits for existing
+  holds, while a plug or unplug invalidates the affected route. KMS rejects a primary
+  without a programmable Window address before changing Core or cursor state. Pre-C9
+  Windows require a bound ContextDma. DRM retains the programmed primary and
+  cursor framebuffers across a failed submission. After an immediate flip
+  times out waiting for Window consumption, it also retains the submitted pair and rejects
+  further tearing flips on that head until a synchronous replacement or disable. Both
+  pairs retire after a replacement, a confirmed Window clear or a head disable completes.
+  If a Window clear times out, SD-53 also applies. A failed HDMI flip signals an error
+  on the requested out-fence, delivers the event and schedules a bad link status and
+  hotplug notification.
+  A queued flip rechecks for a failure after waiting on older work. Only a successful
+  modeset can clear the failure.
+- **Why** DRM cannot return a late ioctl error and the event carries no status. The hardware
+  may still fetch the original surfaces after DRM discards its old plane states. The Linux
+  framebuffer references keep the GEM backing and any DMA mapping alive. Unlike
+  R580's optional force-idle path in `nvIdleMainLayerChannels`, a timeout here ends
+  the wait without cancelling the submitted update.
+- **Stock's likely reason (guess)** Its internal surface registry and per-head flip queue already track
+  hardware ownership and notification order separately from DRM state.
+- **Suspect it when** A monitor replacement coincides with a failed out-fence, a bad link
+  status or a framebuffer retained until the next modeset.
+- **Code** See `nv_rs_crtc_submit`, `nv_rs_crtc_finish_flip` and `nv_rs_atomic_commit_tail` in
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c`.
+- **Status** Open.
 
 ## RM API objects
 
