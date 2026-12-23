@@ -27,11 +27,14 @@ typedef uint16_t u16;
 #define IORESOURCE_UNSET 0x20000000
 #define IORESOURCE_MEM_64 0x100000
 #define PCI_CFG_SPACE_SIZE 0x100
+#define PCI_CFG_SPACE_EXP_SIZE 0x1000
 #define PCI_COMMAND 4
 #define PCI_COMMAND_MEMORY 2
 #define PCI_COMMAND_MASTER 4
 #define PCI_BASE_ADDRESS_0 0x10
 #define PCI_BASE_ADDRESS_MEM_MASK (~0x0fUL)
+#define PCI_EXT_CAP_ID(header) ((header) & 0xffff)
+#define PCI_EXT_CAP_NEXT(header) (((header) >> 20) & 0xffc)
 #define PCI_EXT_CAP_ID_REBAR 0x15
 #define PCI_REBAR_CTRL 8
 #define PCI_REBAR_CTRL_BAR_IDX 7
@@ -39,7 +42,8 @@ typedef uint16_t u16;
 #define PCI_REBAR_CTRL_BAR_SIZE 0x3f00
 
 #define BAR1_REG 0x14
-#define CAP 0x100
+#define FIRST_CAP 0x100 /* error reporting */
+#define CAP 0x200 /* ReBAR, the second node of the list */
 #define CTRL (CAP + PCI_REBAR_CTRL)
 #define BAR1_START 0x1200000000ull
 #define BAR1_SIZE 13 /* 8 GiB */
@@ -48,7 +52,7 @@ struct device { int unused; };
 struct pci_dev { struct device dev; int enables, cfg_size; };
 static u32 config[0x400], mmio[0x101010 / 4];
 static int read_error_at, read_error_skip, write_error_at, errors;
-static bool gone, has_rebar;
+static bool gone;
 static unsigned int checks;
 #define CHECK(v) do { assert(v); checks++; } while (0)
 #define dev_err(d, ...) ((void)(d), errors++, (void)snprintf(NULL, 0, __VA_ARGS__))
@@ -84,11 +88,6 @@ static int pci_write_config_dword(struct pci_dev *p, int at, u32 v)
     return 0;
 }
 static int pci_write_config_word(struct pci_dev *p, int at, u16 v) { return pci_write_config_dword(p, at, v); }
-static int pci_find_ext_capability(struct pci_dev *p, int id)
-{
-    (void)p;
-    return id == PCI_EXT_CAP_ID_REBAR && has_rebar && !gone && read_error_at != CAP ? CAP : 0;
-}
 static int nv_rs_pci_bar_index(struct pci_dev *p, unsigned int bar) { (void)p; return (int)bar; }
 static u64 pci_resource_start(struct pci_dev *p, int bar) { (void)p; return bar ? BAR1_START : 0xf0000000; }
 static u64 pci_bus_address(struct pci_dev *p, int bar) { return pci_resource_start(p, bar); }
@@ -148,13 +147,14 @@ static void after_reset(void)
     config[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
     config[BAR1_REG / 4] = (u32)BAR1_START | 0xc;
     config[BAR1_REG / 4 + 1] = BAR1_START >> 32;
+    config[FIRST_CAP / 4] = CAP << 20 | 1 << 16 | 1;
+    config[CAP / 4] = 1 << 16 | PCI_EXT_CAP_ID_REBAR;
     config[CTRL / 4] = 1 << 5 | 8 << 8 | 1;
     mmio[0] = 0x164000a1;
     mmio[0x100ce0 / 4] = 1;
     read_error_at = write_error_at = -1;
     read_error_skip = 0;
     gone = false;
-    has_rebar = true;
     unset_bar = -1;
     errors = 0;
 }
@@ -176,17 +176,29 @@ int main(void)
 
     /* No ReBAR capability: nothing to compare. An unreadable one is a failure, not "no capability". */
     after_reset();
-    has_rebar = false;
+    config[FIRST_CAP / 4] = 1 << 16 | 1; /* the list ends after its first node */
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && decodes());
+    after_reset();
+    config[FIRST_CAP / 4] = 0; /* an empty list */
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && decodes());
+    after_reset();
+    config[FIRST_CAP / 4] = FIRST_CAP << 20 | 1 << 16 | 1; /* a list that loops */
     CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && decodes());
     after_reset();
     read_error_at = CTRL;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes());
+    for (int node = FIRST_CAP; node <= CAP; node += CAP - FIRST_CAP) {
+        after_reset();
+        read_error_at = node; /* the capability list, which the PCI core reports as "not found" */
+        CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes());
+    }
     after_reset();
-    read_error_at = CAP; /* the capability list, which the PCI core reports as "not found" */
-    CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes());
+    read_error_at = PCI_COMMAND;
+    read_error_skip = 2; /* decode is on and its register reads twice, then no more */
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes() && straps_untouched());
     gpu.cfg_size = 0x100; /* no extended config space: there can be no ReBAR capability */
     after_reset();
-    read_error_at = CAP;
+    read_error_at = FIRST_CAP;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && decodes());
     gpu.cfg_size = 0x1000;
     after_reset();
