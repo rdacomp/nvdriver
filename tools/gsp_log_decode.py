@@ -106,11 +106,13 @@ def capture(path):
         now = struct.unpack_from("<Q", again)[0]
         # below this the slots were refilled
         refilled = put if now < put else log_intact_from(size, put, now)
-        for i in range(max(0, put - cap), put):
-            slot = 8 * (1 + i % cap)
-            old = data[ring + slot:ring + slot + 8]
-            if (i < refilled or old != again[slot:slot + 8]) and old != LOG_LOST_POISON.to_bytes(8, "little"):
-                struct.pack_into("<Q", data, ring + slot, LOG_LOST_POISON)
+        floor = max(0, put - cap)
+        _, _, q = _ring_reader(data[ring:off])
+        _, _, q_again = _ring_reader(again)
+        bad = {i for i in range(floor, put) if i < refilled or q(i) != q_again(i)}
+        for i in _whole_packed_records(q, put, floor, bad):
+            if q(i) != LOG_LOST_POISON:
+                struct.pack_into("<Q", data, ring + 8 * (1 + i % cap), LOG_LOST_POISON)
                 lost += 1
         struct.pack_into("<Q", data, ring - 8, lost)
     if unchecked:
@@ -203,6 +205,22 @@ def _poison_floor(q, end, stop):
             return i if i >= stop else None
         i -= 1
     return None
+
+
+def _whole_packed_records(q, end, floor, bad):
+    """`bad` and every other qword of the packed records it hits: what is left of a record that lost its metadata could
+    decode as another record."""
+    out = set(bad)
+    while end is not None and end >= floor + 2:
+        n = (q(end - 2) >> 48) & 0xFF
+        if 2 <= n <= RECORD_MAX_QWORDS and end - n >= floor:
+            record = range(end - n, end)
+            if not bad.isdisjoint(record):
+                out.update(record)
+            end -= n
+        else:
+            end = _poison_floor(q, end, floor)
+    return out
 
 
 def _unpacked_len(q, cur, floor, ts, start=None):

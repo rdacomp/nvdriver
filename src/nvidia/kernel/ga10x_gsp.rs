@@ -450,6 +450,15 @@ fn log_commit_lost(mirror: &mut [u8], seen: u64, from: u64, put: u64, put_after:
     intact - seen
 }
 
+fn log_qword(ring: &[u8], i: u64) -> u64 {
+    nv_rs_core::le::idx::u64(ring, (8 + i % (ring.len() / 8 - 1) as u64 * 8) as usize)
+}
+
+/// Whether slot `i` of the ring no longer holds `drained`, which an earlier drain copied from there.
+fn log_slot_changed(ring: &[u8], i: u64, drained: u64) -> bool {
+    drained != LOG_LOST_POISON && log_qword(ring, i) != drained
+}
+
 /// One drain of `ring`, whose cursor reads `put`, into `mirror`. `put_after` reads the cursor again once the slots are
 /// copied; if it cannot (`None`), all that was copied counts as overwritten. When GSP-RM booted again the mirror
 /// starts over, its loss count too. If that shows only after the copy, slots below the mirror's published `put` may
@@ -469,11 +478,10 @@ fn drain_log_ring(
     }
     let cap = (ring.len() / 8 - 1) as u64;
     let from = (*seen).max(put.saturating_sub(cap));
-    let word = |r: &[u8], i: u64| nv_rs_core::le::idx::u64(r, (8 + i % (r.len() / 8 - 1) as u64 * 8) as usize);
     let last = seen.saturating_sub(1);
-    let drained = word(mirror, last);
+    let drained = log_qword(mirror, last);
     mirror_span(mirror, Some(ring), from, put);
-    let changed = *seen > 0 && drained != LOG_LOST_POISON && word(ring, last) != drained;
+    let changed = *seen > 0 && log_slot_changed(ring, last, drained);
     let after = put_after().unwrap_or(u64::MAX);
     // a slot that GSP-RM lapped, or may have, changes without a boot
     let published = if after < put || (changed && last >= log_intact_from(0, put, after, cap)) {
@@ -1628,7 +1636,12 @@ impl Ga10xGsp {
             // twice when GSP-RM turns out to have booted again: the drain before a teardown has no next one
             for _ in 0..2 {
                 let put = read_put();
-                if put == self.log_seen[i]
+                let seen = self.log_seen[i];
+                // nothing new, unless GSP-RM booted again and logged exactly as much as before
+                if put == seen
+                    && (seen == 0
+                        || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_ok()
+                            && !log_slot_changed(ring, seen - 1, log_qword(mirror, seen - 1)))
                     || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err()
                 {
                     break;
@@ -8230,6 +8243,21 @@ mod log_ring_tests {
         let mut out = [0u8; 64];
         assert_eq!(gsp.log_read(0, &mut out), 64);
         assert_eq!(out[24..], [4u64, 0x33, 0x34, 0x35, 0x36].map(u64::to_le_bytes).concat());
+        assert!(gsp.fini().dma_closed);
+        close_ring(pci, state);
+    }
+
+    #[test]
+    fn a_new_log_as_long_as_the_old_one_replaces_it() {
+        let (pci, mut state) = open_ring(true);
+        let gsp = state.get();
+        for boot in [[0x11, 0x22], [0x33, 0x34]] {
+            log(gsp, 1, boot[0]);
+            log(gsp, 2, boot[1]);
+            let mut out = [0u8; 48];
+            assert_eq!(gsp.log_read(0, &mut out), 48);
+            assert_eq!(out[24..], [2, boot[0], boot[1]].map(u64::to_le_bytes).concat());
+        }
         assert!(gsp.fini().dma_closed);
         close_ring(pci, state);
     }

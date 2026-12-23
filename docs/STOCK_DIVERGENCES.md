@@ -632,6 +632,7 @@ a new entry starts at SD-26.
   teardown until the GPU is removed or GSP-RM boots again.
 - **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_decode.py`,
   `tools/gsp_log_sites.tsv`).
+- **Stock's likely reason:** guess: the RM log is what a bug report contains, and the RM has the format strings at hand.
 - **Not mirrored:** a GMC profile (`LOGS_GMC`, eight rings, would cost 64 MiB of mirrors per GPU) and a ring
   whose mirror could not be allocated. There debugfs serves the live ring: only the last ring's worth (64 KiB,
   4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten (slots lost during the read are marked in
