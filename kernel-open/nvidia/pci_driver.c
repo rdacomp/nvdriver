@@ -63,7 +63,7 @@ extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 #define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
 
 /* NVreg_DynamicPowerManagement (stock nv-reg.h): 0 never, 1 coarse, 2 fine, 3 default.
- * Default enables fine-grained RTD3 only for GA102+ notebooks with ACPI _PR3, exactly as
+ * Default enables fine-grained RTD3 only for GA102+ notebook or battery systems with ACPI _PR3, exactly as
  * rm_init_dynamic_power_management; servers (GV100) and VFIO guests without _PR3 stay off.
  * Limit, unlike stock: a GPU suspends only until its first open. The runtime worker that the open
  * starts keeps a runtime-PM reference until it stops: remove, shutdown, a PCI error, or a failed
@@ -74,7 +74,7 @@ static unsigned int dynamic_power_management = 3;
 module_param(dynamic_power_management, uint, 0400);
 module_param_named(NVreg_DynamicPowerManagement, dynamic_power_management, uint, 0400);
 MODULE_PARM_DESC(dynamic_power_management,
-                 "RTD3 runtime power management: 0 never, 1 coarse-grained, 2 fine-grained, 3 default (GA102+ notebooks with _PR3). A GPU that was opened stays in D0 while its runtime worker is parked, also when idle");
+                 "RTD3 runtime power management: 0 never, 1 coarse-grained, 2 fine-grained, 3 default (GA102+ notebook or battery systems with _PR3). A GPU that was opened stays in D0 while its runtime worker is parked, also when idle");
 static unsigned int dynamic_power_management_vram_threshold = 200;
 module_param_named(NVreg_DynamicPowerManagementVideoMemoryThreshold,
                    dynamic_power_management_vram_threshold, uint, 0400);

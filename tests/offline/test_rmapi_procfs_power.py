@@ -453,11 +453,16 @@ int main(void)
     def test_params_show_the_loaded_rtd3_parameters(self):
         pci = SOURCE.with_name("pci_driver.c").read_text()
         accessor = re.search(r"(?ms)^void nv_rs_rtd3_params\(.*?^}\n", pci).group()
-        show = re.search(r"(?ms)^static int nv_rs_proc_params_show\(.*?^}\n", SOURCE.read_text()).group()
+        node = SOURCE.read_text()
+        show = re.search(r"(?ms)^static int nv_rs_proc_params_show\(.*?^}\n", node).group()
+        major = re.search(r"(?ms)^static unsigned int nv_rs_parse_major_version\([^;{]*\)\n{.*?^}\n", node).group()
         fixture = """
 #define NV_RS_PROCFS_PARAMS_FIXTURE
 #include "procfs_params.h"
+#include <limits.h>
 #define seq_file _IO_FILE
+static const char *version;
+static void nv_rs_active_driver_version(char *ver, size_t len) { snprintf(ver, len, "%s", version); }
 static unsigned int dynamic_power_management = 1, dynamic_power_management_vram_threshold = 77;
 static bool nv_rs_unpriv_profiling(void) { return false; }
 static bool nv_rs_nvlink_enabled(void) { return true; }
@@ -465,18 +470,21 @@ static bool nv_rs_pci_resizable_bar_enabled(void) { return true; }
 static u32 nv_rs_registry_msi_options(const char **a, const char **b) { (void)a; (void)b; return 1; }
 static unsigned int device_file_uid, device_file_gid, device_file_mode = 0666;
 static u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
-""" + accessor + show + "int main(void) { return nv_rs_proc_params_show(stdout, 0); }\n"
+""" + accessor + major + show + "int main(int c, char **v) { return c != 2 || (version = v[1], nv_rs_proc_params_show(stdout, 0)); }\n"
         with tempfile.TemporaryDirectory() as tmp:
             src, binary = Path(tmp) / "params.c", Path(tmp) / "params"
             src.write_text(fixture)
             subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{SOURCE.parent}", src,
                             "-o", binary], check=True, timeout=60)
-            lines = subprocess.run([binary], check=True, timeout=5, capture_output=True, text=True).stdout.splitlines()
-        self.assertIn("DynamicPowerManagement: 1", lines)
-        self.assertIn("DynamicPowerManagementVideoMemoryThreshold: 77", lines)
-        # the values around the two are still in order
-        self.assertIn("EnableResizableBar: 1", lines)
-        self.assertIn("RmProfilingAdminOnly: 1", lines)
+            for version in ("580.178.04", "615.71.09", "620.85.02", "621.73.03"):
+                with self.subTest(version=version):
+                    lines = subprocess.run([binary, version], check=True, timeout=5, capture_output=True,
+                                           text=True).stdout.splitlines()
+                    self.assertIn("DynamicPowerManagement: 1", lines)
+                    self.assertIn("DynamicPowerManagementVideoMemoryThreshold: 77", lines)
+                    # the values around the two are still in order
+                    self.assertIn("EnableResizableBar: 1", lines)
+                    self.assertIn("RmProfilingAdminOnly: 1", lines)
 
 
 if __name__ == "__main__":
