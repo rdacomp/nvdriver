@@ -2225,6 +2225,8 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static void kms_unmap_mem_entry("),
+                extract_function(source, "static void kms_retain_mem_entry("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2359,16 +2361,16 @@ struct nv_rs_kms_mem_entry {
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
     bool exported;
-    void *sysmem_dma_sgt;
+    void *sysmem_dma_sgt; /* never set by an import */
     void *sysmem_dma_dev;    bool disowned;
-    bool dma_unconfirmed;
+    u32 retained_gpu_id; bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
 };
 static int nv_rs_kms_disowned_lock;
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready;
+    bool gpu_removed; bool rm_disp_ready; bool hw_channels_ready;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -2504,6 +2506,12 @@ int run_tests(void) {
     /* NULL dev/mem -> -EINVAL */
     if (kms_prepare_scanout(NULL, mems[1]) != -EINVAL) return 6;
     if (kms_prepare_scanout(&dev, NULL) != -EINVAL) return 7;
+
+    /* Removed GPU -> -ENODEV before any RM call */
+    dev.gpu_removed = true;
+    rc = kms_prepare_scanout(&dev, mems[1]);
+    dev.gpu_removed = false;
+    if (rc != -ENODEV || alloc_ctx_calls != 1 || mems[1]->rm_ctxdma_handle != 0U) return 60;
 
     /* alloc_ctxdma failure -> -ENOMEM, zero leaked ctx handles */
     fail_alloc_ctx = 1;

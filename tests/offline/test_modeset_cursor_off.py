@@ -107,7 +107,7 @@ struct nv_rs_kms_head_state {
 struct nv_rs_kms_device {
     struct mutex commit_lock;
     u8 *disp_bar0;
-    bool hw_channels_ready;
+    bool hw_channels_ready, gpu_removed;
     bool cursor_ready[4];
     struct nv_rs_kms_pb core_pb;
     u32 core_put;
@@ -175,6 +175,16 @@ static void nvdisp_pb_push1(struct nv_rs_kms_pb *pb, u32 *put, u32 method, u32 v
 static void nvdisp_pb_kickoff(void *ctrl, u32 put) {
     (void)ctrl; (void)put;
     g_core_kickoffs++;
+}
+static bool g_pb_drains = true, g_core_idles = true;
+static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {
+    (void)ctrl;
+    assert(g_dev.commit_lock.held == 1 && put == g_dev.core_put);
+    return g_pb_drains;
+}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev) {
+    assert(dev->commit_lock.held == 1);
+    return g_core_idles;
 }
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y) {
     (void)dev; (void)head; (void)x; (void)y;
@@ -249,6 +259,26 @@ int main(void) {
     g_dev.caps.core_channel_class = 0xc97dU;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
     assert(g_last_hbase == 0x2800U);
+
+    /* Step 6: an unconfirmed "off" fails and leaves a cache that matches neither "no cursor" nor any
+     * cursor, so the next DRM commit pushes and waits again. */
+    for (int i = 0; i < 2; i++) {
+        int closes = g_close_calls;
+        g_pb_drains = i != 0;
+        g_core_idles = i != 1;
+        g_dev.heads[1].hw_cursor_handle_id = cur_handle_id;
+        g_dev.heads[1].hw_cursor_w = cur_w;
+        payload[12] = 0xdeadbeefU;
+        assert(nv_rs_modeset_set_cursor_image(&f, &p) == -EBUSY);
+        assert(g_dev.heads[1].hw_cursor_handle_id == ~0ULL);
+        assert(g_dev.heads[1].hw_cursor_w == ~0U);
+        assert(payload[12] == 0xdeadbeefU);
+        assert(g_close_calls == closes + 1);
+        assert(g_dev.commit_lock.held == 0 && nv_rs_kms_lock.held == 0);
+        /* DRM falls back to a full commit, which restores the image, only if the move is refused. */
+        g_dev.heads[1].hw_active = true;
+        assert(kms_move_cursor(&g_dev, 1, 1, 1) == -EINVAL && g_cursor_moves == 0);
+    }
     return 0;
 }
 """

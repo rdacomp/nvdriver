@@ -68,7 +68,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         fresh=False, display_status=None, restore_health_status=0,
                         start_timeout=False, settle_status=0, restore_state="live",
                         load_state="loaded", activity=None, stop_status=0, live_uvm="Y",
-                        extra_args=("uvm_sysfs_compat=0",)):
+                        extra_args=("uvm_sysfs_compat=0",), setup=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -104,12 +104,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            # One pass: the fixture root can itself be below /dev or /run.
+            source = re.sub(r"/(?=(?:sys|proc|dev|run)/)", lambda _: f"{root}/", source)
+            if setup:
+                setup(root)
             if display_failure:
                 # Inject a wait result without unloading modules or delaying the test.
                 source = source.replace("SAVED_ALIASES=\n",
-                    'rmmod_wait() { echo "fixture-rmmod:$1" >&2; return "$TEST_DISPLAY_RC"; }\n'
+                    'rmmod_wait() { echo "fixture-rmmod:$1" >&2; [ "$1" != "$TEST_DISPLAY_MODULE" ] || return "$TEST_DISPLAY_RC"; }\n'
                     'SAVED_ALIASES=\n', 1)
             script = tools / "dev_reload.sh"
             script.write_text(source)
@@ -117,7 +119,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
                 'insmod) printf "%s\\n" "$*"; case "$2" in\n'
-                '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
+                '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;;\n'
+                '*nvidia_rs_drm.ko) echo "drm-loaded:$(cat "$2")"; [ -z "$TEST_REBUILD" ] || echo rebuilt > "$TEST_ROOT/nvidia_rs_drm.ko"\n'
+                '  exit "${TEST_DRM_STATUS:-0}" ;; esac\n'
                 '[ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
                 'mkdir -p "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
                 'bash) case "$3" in\n'
@@ -125,7 +129,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 '--unbind) printf "%s\\n" "$*"; exit "$TEST_UNBIND_STATUS" ;;\n'
                 '--bind) printf "%s\\n" "$*"; exit "$TEST_BIND_STATUS" ;;\n'
                 '*) exit 97 ;; esac ;;\n'
-                'systemctl|timeout) exec "$@" ;;\n'
+                'systemctl|timeout|cat|install|mv|rm) exec "$@" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
@@ -145,6 +149,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
                 'exec "$@"\n',
                 "ls": "exit 0\n",
+                # A fixture module holds its build ID as text.
+                "readelf": '[ ! -f "$2" ] || echo "    Build ID: $(cat "$2")"\n',
             }
             for name, body in commands.items():
                 command = bin_dir / name
@@ -158,6 +164,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
                        TEST_UNBIND_STATUS=str(unbind_status),
                        TEST_DISPLAY_RC=str(display_failure[1]) if display_failure else "",
+                       TEST_DISPLAY_MODULE=display_failure[0] if display_failure else "",
                        TEST_DISPLAY_STATUS=str(display_status or 0),
                        TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
                        TEST_RESTORE_STATE=restore_state, TEST_LOAD_STATE=load_state,
@@ -496,6 +503,98 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertEqual(proc.returncode, 1, proc.stderr)
                     self.assertIn("bash tools/bind_dev_nodes.sh --bind --only", proc.stdout)
                     self.assertNotIn("service:start nvidia-persistenced", calls)
+
+    def reload_display(self, old, new, saved=None, refs=1, modeset_rc=1, env=None):
+        """Both display modules are loaded; nvidia_rs_modeset then fails to unload with modeset_rc."""
+        kept = []
+
+        def setup(root):
+            drm = root / "sys/module/nvidia_rs_drm"
+            (drm / "notes").mkdir(parents=True)
+            (drm / "notes/.note.gnu.build-id").write_bytes(b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0" + bytes.fromhex(old))
+            modeset = root / "sys/module/nvidia_rs_modeset"
+            (modeset / "holders/nvidia_rs_drm").mkdir(parents=True, exist_ok=True)
+            (modeset / "refcnt").write_text(f"{refs}\n")
+            (root / "nvidia_rs_drm.ko").write_text(new)
+            kept.append(root / "run/nvidia-rs-dev-reload/nvidia_rs_drm.ko")
+            if saved:
+                kept[0].parent.mkdir(parents=True)
+                kept[0].write_text(saved)
+
+        # Read the kept copy before the fixture directory goes away.
+        real_run = subprocess.run
+
+        def run(*args, **kwargs):
+            proc = real_run(*args, **kwargs)
+            kept.append(kept[0].read_text() if kept[0].exists() else None)
+            return proc
+
+        with mock.patch.object(subprocess, "run", run), mock.patch.dict(os.environ):
+            os.environ.pop("NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK", None)
+            os.environ.update(env or {})
+            proc, calls = self.exercise_reload("nvidia-modeset", persisted=True, setup=setup,
+                                               display_failure=("nvidia_rs_modeset", modeset_rc))
+        loads = [line.split()[1].rsplit("/", 2)[-2:] for line in proc.stdout.splitlines()
+                 if line.startswith("insmod ")]
+        return proc, calls, loads, kept[1]
+
+    def test_failed_modeset_unload_restores_the_drm_that_was_loaded(self):
+        old, new, saved_dir = "ab" * 20, "cd" * 20, "nvidia-rs-dev-reload"
+        for name, current, saved, want in (
+                ("rebuilt, copy kept", new, old, [saved_dir, "nvidia_rs_drm.ko"]),
+                ("same build", old, None, [saved_dir, "nvidia_rs_drm.ko"]),
+                ("same build, stale copy", old, new, [saved_dir, "nvidia_rs_drm.ko"])):
+            with self.subTest(name):
+                proc, calls, loads, kept = self.reload_display(old, current, saved)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(loads, [want])
+                self.assertNotIn("no rollback copy", proc.stderr)
+                self.assertEqual(kept, old)
+                self.assertIn("service:start nvidia-persistenced", calls)
+
+    def test_no_matching_drm_copy_refuses_before_any_unload(self):
+        old, new = "ab" * 20, "cd" * 20
+        for saved in (None, "ef" * 20):
+            for env in ({}, {"NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK": "0"}):
+                with self.subTest(saved=saved, env=env):
+                    proc, calls, loads, _ = self.reload_display(old, new, saved, env=env)
+                    self.assertEqual((proc.returncode, loads), (1, []), proc.stderr)
+                    self.assertIn("refusing: nothing was unloaded. Set NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1", proc.stderr)
+                    self.assertIn("display can stay off until a reboot", proc.stderr)
+                    self.assertNotIn("fixture-rmmod", proc.stderr)
+                    self.assertNotIn("--unbind", proc.stdout)
+                    self.assertNotIn("service:stop", calls)
+            with self.subTest(saved=saved, opted_in=True):
+                env = {"NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK": "1"}
+                proc, _, loads, kept = self.reload_display(old, new, saved, modeset_rc=0, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("display can stay off until a reboot", proc.stderr)
+                self.assertEqual((loads[-1][-1], kept), ("nvidia_rs_drm.ko", new))
+
+    def test_successful_reload_keeps_a_copy_of_the_new_drm(self):
+        proc, _, loads, kept = self.reload_display("ab" * 20, "cd" * 20, "ab" * 20, modeset_rc=0)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([load[-1] for load in loads], ["driver.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"])
+        self.assertEqual(kept, "cd" * 20)
+
+    def test_kept_drm_is_the_one_that_was_loaded(self):
+        old, new = "ab" * 20, "cd" * 20
+        # A rebuild that lands during the insmod does not reach the kept copy.
+        proc, _, _, kept = self.reload_display(old, new, old, modeset_rc=0, env={"TEST_REBUILD": "1"})
+        self.assertEqual((proc.returncode, kept), (0, new), proc.stderr)
+        self.assertIn(f"drm-loaded:{new}", proc.stdout)
+        # A module that does not load does not replace the copy that did.
+        proc, _, _, kept = self.reload_display(old, new, old, modeset_rc=0, env={"TEST_DRM_STATUS": "1"})
+        self.assertEqual((proc.returncode, kept), (1, old), proc.stderr)
+
+    def test_modeset_in_use_stops_before_drm_is_unloaded(self):
+        proc, calls, loads, _ = self.reload_display("ab" * 20, "ab" * 20, refs=2)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("nothing was unloaded", proc.stderr)
+        self.assertNotIn("fixture-rmmod", proc.stderr)
+        self.assertNotIn("--unbind", proc.stdout)
+        self.assertEqual(loads, [])
+        self.assertIn("service:start nvidia-persistenced", calls)
 
     def test_reload_restores_only_saved_mounts_including_gpu_only(self):
         for aliases in ("", "nvidia12", "nvidia-uvm nvidia12 nvidia-modeset"):

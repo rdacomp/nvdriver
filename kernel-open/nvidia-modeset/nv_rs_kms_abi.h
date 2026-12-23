@@ -105,6 +105,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u8  is_virtual;       /* headless fallback: kms_hw_commit_head programs no Window for it */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -161,6 +162,7 @@ struct nv_rs_modeset_sysmem_park {
 	u64 pin_token;
 	struct sg_table *sgt;
 	struct device *dma_dev;
+	u64 vram_token;
 	void *owner;
 };
 
@@ -215,6 +217,7 @@ struct nv_rs_kms_head_commit {
 	u8  enable;
 	u8  tearing;
 	u8  pad[2];
+	u64 sink_epoch;       /* changes with every hotplug, status or EDID change of this display */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -297,10 +300,14 @@ struct nv_rs_kms_ops {
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
 	/* The GPU goes: system memory keeps its pages and kernel mapping for the consumers still holding them, and
-	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
+	 * leaves the device; free_memory(NULL, mem) frees it later. Other memory (video, or without `pages`) is
+	 * gone for the caller, and freed at once. While a head may still scan out, the backing of either outlives
+	 * this until the RM client's free is confirmed. */
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
 
+	/* A disable returns -EINPROGRESS when scanout is confirmed off but link or monitor
+	 * power cleanup is still pending: framebuffers may go, repeat it to retry the cleanup. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
@@ -337,6 +344,14 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+
+	/* Appended last so every older slot keeps its offset. Retries the Core head
+	 * detach of every head still scanning; 0 only when all are confirmed. Frees nothing. */
+	int (*quiesce_scanout)(struct nv_rs_kms_device *dev);
+	/* The check commit_head() makes before it touches the head, for a caller that has to turn
+	 * the head off first. */
+	int (*validate_commit)(struct nv_rs_kms_device *dev,
+			       const struct nv_rs_kms_head_commit *commit);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
