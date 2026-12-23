@@ -39,6 +39,7 @@ static void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->m); }
 static pthread_mutex_t world = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static int wakes; /* wake-ups so far, under `world` */
+static int drains; /* closers that found a task inside and slept, so far, under `world` */
 static _Thread_local int *my_sleep; /* `wakes` when this thread last found its gate closed and slept, under `world` */
 static _Thread_local atomic_bool *my_signal;
 typedef int wait_queue_head_t;
@@ -73,8 +74,11 @@ static bool sleep_until_woken(long ms)
     while (!(cond)) { if (my_signal && *my_signal) { r_ = -ERESTARTSYS; break; } WOKEN(); } \
     pthread_mutex_unlock(&world); r_; })
 #define wait_event_timeout(q, cond, ms) ({ \
-    long end_ = now_ms() + (ms), left_; bool c_; (void)(q); pthread_mutex_lock(&world); \
-    while (!(c_ = (cond)) && (left_ = end_ - now_ms()) > 0) sleep_until_woken(left_); \
+    long end_ = now_ms() + (ms), left_; bool c_, slept_ = false; (void)(q); pthread_mutex_lock(&world); \
+    while (!(c_ = (cond)) && (left_ = end_ - now_ms()) > 0) { \
+        if (!slept_) { slept_ = true; drains++; } \
+        sleep_until_woken(left_); \
+    } \
     pthread_mutex_unlock(&world); c_ ? 1L : 0L; })
 
 struct percpu_ref { pthread_mutex_t m; long count; bool dead, live; void (*release)(struct percpu_ref *); };
@@ -158,6 +162,18 @@ static void until_asleep(struct entry *e)
     }
 }
 
+/* until `count` closers have slept in their drain; one that does not wait for the task inside never does */
+static void until_drains(int count)
+{
+    for (long end = now_ms() + 5000;; usleep(500)) {
+        pthread_mutex_lock(&world);
+        bool reached = drains >= count;
+        pthread_mutex_unlock(&world);
+        if (reached) return;
+        CHECK(now_ms() < end);
+    }
+}
+
 static void test_basic(void)
 {
     CHECK(nv_rs_gate_enter() == 0);
@@ -212,22 +228,28 @@ static void test_closers(void)
     nv_rs_gate_exit();
 }
 static void *patient_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 5000); }
-/* A closer that waits while another one gives up still gets the gate once the task inside leaves; it can tell. */
+static void *one_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 400); }
+/* A closer that comes while another one drains gets the gate after that one gave up and the task inside left; it can
+ * tell from the count. */
 static void test_late_closer(void)
 {
-    pthread_t t;
+    pthread_t first, t;
     void *result;
     unsigned before = nv_rs_gate_timeouts();
+    int slept = drains; /* no closer runs */
     CHECK(nv_rs_gate_enter() == 0);
-    CHECK(nv_rs_gate_close(&gpu_a, 30) == -EBUSY);
+    CHECK(!pthread_create(&first, NULL, one_close, &gpu_a));
+    until_drains(slept + 1);
     CHECK(!pthread_create(&t, NULL, patient_close, &gpu_b));
+    CHECK(!pthread_join(first, &result) && (long)result == -EBUSY);
+    until_drains(slept + 2);
+    CHECK(pthread_tryjoin_np(t, &result) == EBUSY); /* it waits for the task inside */
     nv_rs_gate_exit();
     CHECK(!pthread_join(t, &result) && (long)result == 0 && nv_rs_gate_timeouts() == before + 1);
     nv_rs_gate_open(&gpu_b);
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0 && nv_rs_gate_timeouts() == before + 1);
     nv_rs_gate_open(&gpu_a);
 }
-static void *one_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 400); }
 /* Two closers at once with somebody inside: both give up within one timeout, not one after the other. */
 static void test_shared_timeout(void)
 {
@@ -276,8 +298,9 @@ static void test_stress(void)
         working = false;
         long before = entered;
         nv_rs_gate_open(&gpu_a);
-        /* mostly close again at once, but now and then somebody must get in first (or alarm() ends the test) */
-        if (++closes % 4 == 0) while (entered == before) usleep(50);
+        /* mostly close again at once, but now and then somebody must get in first (or alarm() ends the test);
+         * each of the 8 threads may still have to count an entry from before the close */
+        if (++closes % 4 == 0) while (entered <= before + 8) usleep(50);
     }
     stop = true;
     for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
