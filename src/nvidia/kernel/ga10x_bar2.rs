@@ -130,8 +130,8 @@ pub(crate) fn open(g: &mut Ga10xGpu) {
 }
 
 /// Takes the root entry back while GSP-RM still runs. The caller drops the pool and stops GSP-RM next, so a failure is
-/// only logged. The RPC waits up to 10 s for a stuck GSP-RM. If the last RPC already timed out it is not sent: that
-/// leaves the entry in place, as a timeout here would, and nothing accesses BAR2 any more.
+/// only logged. The RPC waits up to 10 s for a stuck GSP-RM. If an RPC timed out and none was answered since, it is not
+/// sent: that leaves the entry in place, as a timeout here would, and nothing accesses BAR2 any more.
 #[inline(never)]
 pub(crate) fn close(g: &mut Ga10xGpu) {
     let block = core::mem::take(&mut g.bar2_tables);
@@ -232,6 +232,10 @@ mod tests {
             });
             // room again: an RPC would be sent now
             gsp.set_test_cmdq_full(false);
+            // an RPC refused before it is sent says nothing about GSP-RM: the timeout still counts
+            let mut large = std::vec![0u8; 8 << 20];
+            let len = large.len();
+            assert_eq!(gsp.rpc_inplace(UPDATE_BAR_PDE, &mut large, len), Err(crate::ga10x_gsp::E2BIG));
             with_test_control_gpu(0x7777_0045, gsp, || {
                 let g = get(0x7777_0045).expect("test gpu");
                 // SAFETY: the fixture's handle is owned here until the close below.

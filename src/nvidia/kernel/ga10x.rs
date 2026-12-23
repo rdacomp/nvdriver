@@ -2531,7 +2531,7 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
     }
 
-    /// The transport runs and the last RPC did not time out ([`Ga10xGsp::rpc_timed_out`]).
+    /// The transport runs and no RPC timed out since the last reply ([`Ga10xGsp::rpc_timed_out`]).
     pub(crate) fn transport_answers(&self) -> bool {
         // SAFETY: `transport_running` found `self.gsp` non-null, so it is this GPU's `Ga10xGsp`; one plain `bool` field
         // is read, no reference outlives the expression.
