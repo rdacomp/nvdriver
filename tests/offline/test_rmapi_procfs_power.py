@@ -319,6 +319,103 @@ class ProcfsPowerTest(unittest.TestCase):
             ],
         )
 
+    def test_battery_is_found_by_its_technology(self):
+        """nv_acpi_is_battery_present of 580.178.04: _BIX element 4 or _BIF element 3 is 1 (rechargeable)."""
+        pci = SOURCE.with_name("pci_driver.c").read_text()
+        code = pci[pci.index("static bool nv_rs_acpi_battery_rechargeable("):]
+        code = code[:code.index("\n}\n", code.index("static bool nv_rs_battery_present(")) + 3]
+        code = "#ifdef CONFIG_ACPI\n" + code
+        fixture = """
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define CONFIG_ACPI 1
+typedef uint32_t u32;
+typedef int acpi_status;
+typedef const struct method *acpi_handle;
+union acpi_object { u32 type; struct { u32 type; uint64_t value; } integer;
+                    struct { u32 type, count; union acpi_object *elements; } package; };
+struct acpi_buffer { size_t length; void *pointer; };
+enum { ACPI_TYPE_INTEGER = 1, ACPI_TYPE_PACKAGE = 4, ACPI_TYPE_DEVICE = 6 };
+enum { AE_OK, AE_ERROR, AE_CTRL_TERMINATE = 0x4004 };
+#define ACPI_ALLOCATE_BUFFER 0
+#define ACPI_ROOT_OBJECT NULL
+#define ACPI_UINT32_MAX ~0U
+#define ACPI_FAILURE(s) ((s) != AE_OK)
+#define ACPI_SUCCESS(s) ((s) == AE_OK)
+static int live;
+static void kfree(void *p) { free(p); live--; }
+/* A device has the count of elements its _BIX and _BIF return (0: no such method) and the technology in them. */
+struct method { u32 count, at, value, type; };
+struct device { struct method bix, bif; };
+static struct device devices[2];
+static int visited;
+static acpi_status acpi_get_handle(acpi_handle h, const char *name, acpi_handle *out)
+{
+    const struct device *d = (const struct device *)h;
+
+    *out = strcmp(name, "_BIX") ? &d->bif : &d->bix;
+    return (*out)->count ? AE_OK : AE_ERROR;
+}
+static acpi_status acpi_evaluate_object(acpi_handle m, void *name, void *args, struct acpi_buffer *b)
+{
+    union acpi_object *o = calloc(m->count + 1, sizeof(*o));
+
+    o->package.type = m->type;
+    o->package.count = m->count;
+    o->package.elements = o + 1;
+    for (u32 i = 0; i < m->count; i++) {
+        o[1 + i].integer.type = ACPI_TYPE_INTEGER;
+        o[1 + i].integer.value = i == m->at ? m->value : 9;
+    }
+    b->pointer = o;
+    live++;
+    return AE_OK;
+}
+static void acpi_walk_namespace(int type, void *root, u32 depth,
+                                acpi_status (*pre)(acpi_handle, u32, void *, void **), void *post, void *ctx, void **ret)
+{
+    visited = 0;
+    for (int i = 0; i < 2; i++) {
+        visited++;
+        if (pre((acpi_handle)&devices[i], 1, ctx, ret) == AE_CTRL_TERMINATE)
+            return;
+    }
+}
+""" + code + """
+static bool with(struct method bix, struct method bif)
+{
+    devices[1] = (struct device){ bix, bif };
+    bool found = nv_rs_battery_present();
+    assert(!live);
+    return found;
+}
+int main(void)
+{
+    const struct method none = { 0 };
+    const u32 P = ACPI_TYPE_PACKAGE;
+
+    assert(!with(none, none));
+    assert(with((struct method){ 20, 4, 1, P }, none));
+    assert(with(none, (struct method){ 13, 3, 1, P }));
+    assert(!with((struct method){ 20, 4, 0, P }, (struct method){ 13, 3, 0, P }));   /* primary cells */
+    assert(with((struct method){ 20, 4, 0, P }, (struct method){ 13, 3, 1, P }));    /* _BIF decides then */
+    assert(!with((struct method){ 20, 3, 1, P }, (struct method){ 13, 4, 1, P }));   /* the other table's index */
+    assert(!with((struct method){ 4, 4, 1, P }, (struct method){ 3, 3, 1, P }));     /* too short */
+    assert(!with((struct method){ 20, 4, 1, ACPI_TYPE_INTEGER }, none));
+    devices[0].bix = (struct method){ 20, 4, 1, P };
+    assert(with(none, none) && visited == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "battery"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-fsanitize=address,undefined",
+                            "-x", "c", "-", "-o", str(exe)], input=fixture, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_params_show_the_loaded_rtd3_parameters(self):
         pci = SOURCE.with_name("pci_driver.c").read_text()
         accessor = re.search(r"(?ms)^void nv_rs_rtd3_params\(.*?^}\n", pci).group()

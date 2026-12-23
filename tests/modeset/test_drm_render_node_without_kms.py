@@ -30,7 +30,7 @@ typedef uint64_t u64;
 #define INIT_LIST_HEAD(l) ((void)(l))
 #define list_for_each_entry(p, h, m) for ((p) = listed; (p); (p) = NULL)
 #define list_add_tail(l, h) (listed = (void *)(l)) /* link is the first member */
-#define list_del_init(l) ((void)(l), listed = NULL)
+#define list_del_init(l) ((void *)(l) == listed ? (void)(listed = NULL) : (void)0) /* a GEM object is not on it */
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((u64)(a) - 1))
 #define PAGE_SIZE 4096ULL
@@ -44,7 +44,9 @@ typedef uint64_t u64;
 struct bus { int x; };
 static struct bus pci_bus_type;
 struct device { struct bus *bus; };
-struct pci_dev { struct device dev; int refs; };
+struct pci_dev { struct device dev; int refs; unsigned vendor, class; };
+#define PCI_VENDOR_ID_NVIDIA 0x10deU
+#define PCI_BASE_CLASS_DISPLAY 0x03U
 struct platform_device { struct device dev; };
 struct list_head { int x; };
 struct nv_rs_kms_device { int x; };
@@ -66,7 +68,9 @@ static struct nv_rs_drm_device *listed;
 static int nv_rs_drm_reg_lock, nv_rs_drm_list_lock, nv_rs_drm_devices;
 static bool nv_rs_drm_exiting, modeset, fbdev;
 static struct { const char *name; } nv_rs_drm_driver;
-static struct pci_dev gpu = { .dev = { .bus = &pci_bus_type } };
+static struct pci_dev gpu = { .dev = { .bus = &pci_bus_type }, .vendor = 0x10de, .class = 0x030200 };
+static struct pci_dev audio = { .vendor = 0x10de, .class = 0x040300 };
+static unsigned gpu_fn;
 static struct nv_rs_kms_device kms;
 static struct minor primary;
 static struct drm_device drm;
@@ -100,11 +104,13 @@ static struct {
 } nv_kms = { open_dev, open_dev, get_caps, close_dev, NULL, NULL, NULL, NULL, NULL };
 static struct pci_dev *to_pci_dev(struct device *d) { (void)d; return &gpu; }
 static struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refs++; return p; }
-static void pci_dev_put(struct pci_dev *p) { p->refs--; }
+static void pci_dev_put(struct pci_dev *p) { if (p) p->refs--; }
 static struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned bus, unsigned devfn)
 {
-    assert(domain == 1 && bus == 0x41U && devfn == 2U << 3);
-    return gpu_present ? pci_dev_get(&gpu) : NULL;
+    assert(domain == 1 && bus == 0x41U && devfn >> 3 == 2U);
+    if (!gpu_present || (devfn & 7U) > gpu_fn)
+        return NULL;
+    return pci_dev_get((devfn & 7U) == gpu_fn ? &gpu : &audio);
 }
 static struct platform_device *platform_device_register_simple(const char *n, int i, void *r, int c)
 {
@@ -193,10 +199,10 @@ static void nv_rs_drm_clear_master(struct nv_rs_drm_device *nv_dev);
 static int nv_rs_kms_srcu;
 #define srcu_read_lock(s) ((void)(s), 0)
 #define srcu_read_unlock(s, i) ((void)(s), (void)(i))
-/* GEM objects are not put on the device's list (list_add_tail is the DRM device list here), so the removal's
- * detach has none to visit and a free never waits for it. */
-static void nv_rs_gem_track(struct nv_rs_gem_object *g) { (void)g; }
-#define wait_for_completion(c) abort()
+/* list_add_tail is the DRM device list here, so the object is only marked, as the driver marks it. */
+static void nv_rs_gem_track(struct nv_rs_gem_object *g) { g->tracked = true; }
+#define wait_for_completion(c) assert((c)->done) /* the driver would wait for ever */
+#define complete_all(c) ((c)->done = true)
 /* PRIME imports have no KMS memory, and no fbdev buffer exists */
 static void nv_rs_gem_release_kms(struct nv_rs_gem_object *g, struct nv_rs_kms_device *k) { (void)k; assert(!g->kms_mem); }
 #define DMA_TO_DEVICE 1
@@ -259,6 +265,16 @@ static void use_without_kms(u32 gpu_id)
     assert(nv_rs_ioctl_gem_export_nvkms_memory(&drm, params, &file) == -EINVAL);
     assert(nv_rs_ioctl_gem_export_dmabuf_memory(&drm, params, &file) == -EINVAL);
 
+    /* The last release of an import does not wait for a KMS detach that never comes. */
+    {
+        struct nv_rs_gem_object *closed = (void *)nv_rs_gem_prime_import_sg_table(&drm, &attach, &sgt);
+
+        assert(!IS_ERR(closed) && closed->tracked && drm.refs == 4);
+        nv_rs_gem_free_object(&closed->base);
+        assert(sgt_frees == 1 && drm.refs == 3);
+        sgt_frees = 0;
+    }
+
     nv_rs_drm_cb_gpu_suspend(gpu_id);
     nv_rs_drm_cb_gpu_resume(gpu_id);
     nv_rs_drm_cb_hotplug(gpu_id, ~0U);
@@ -303,6 +319,13 @@ int main(void)
     gpu_present = false;
     assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == -EIO && registered == 0);
     gpu_present = true;
+    /* The GPU is not function 0 of its slot. */
+    gpu_fn = 1;
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0 && registered == 1 && gpu.refs == 1 && audio.refs == 0);
+    sgt_frees = 0;
+    use_without_kms(GPU_ID);
+    registered = 0;
+    gpu_fn = 0;
     open_rc = -ENODEV;
     assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == -ENODEV && registered == 0 && gpu.refs == 0);
     /* Every other error (boot timeout, no firmware file, old device still open) is like -EIO. */
@@ -373,6 +396,7 @@ class RenderNodeWithoutKms(unittest.TestCase):
             function(source, "nv_rs_kms_enter"),
             function(source, "nv_rs_kms_exit"),
             function(source, "nv_rs_drm_unplug_locked"),
+            function(source, "nv_rs_drm_gpu_pci_dev"),
             function(source, "nv_rs_drm_register_gpu"),
             function(source, "nv_rs_drm_issuer_id"),
             *(function(source, f"nv_rs_drm_{n}") for n in (

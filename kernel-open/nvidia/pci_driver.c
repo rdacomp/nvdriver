@@ -220,15 +220,50 @@ static bool nv_rs_chassis_notebook(void)
     return chassis && (!strcmp(chassis, "9") || !strcmp(chassis, "10"));
 }
 
-/* shortcut: nv_acpi_is_battery_present walks _BIX/_BIF battery types; an ACPI control-method
- * battery (PNP0C0A) is used instead. Only the default mode on GA102+ reads it. */
+#ifdef CONFIG_ACPI
+/* nv_acpi_find_battery_info: whether the battery information names a rechargeable battery. */
+static bool nv_rs_acpi_battery_rechargeable(acpi_handle method, u32 technology)
+{
+    struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER, NULL };
+    union acpi_object *pkg;
+    bool present;
+
+    if (ACPI_FAILURE(acpi_evaluate_object(method, NULL, NULL, &buf)) || !buf.pointer)
+        return false;
+    pkg = buf.pointer;
+    present = pkg->type == ACPI_TYPE_PACKAGE && pkg->package.count > technology &&
+              pkg->package.elements[technology].type == ACPI_TYPE_INTEGER &&
+              pkg->package.elements[technology].integer.value == 1;
+    kfree(buf.pointer);
+    return present;
+}
+
+/* nv_acpi_find_battery_device: the technology is element 4 of _BIX and element 3 of _BIF. */
+static acpi_status nv_rs_acpi_find_battery(acpi_handle handle, u32 level, void *found, void **ret)
+{
+    acpi_handle method;
+
+    if ((ACPI_SUCCESS(acpi_get_handle(handle, "_BIX", &method)) &&
+         nv_rs_acpi_battery_rechargeable(method, 4)) ||
+        (ACPI_SUCCESS(acpi_get_handle(handle, "_BIF", &method)) &&
+         nv_rs_acpi_battery_rechargeable(method, 3))) {
+        *(bool *)found = true;
+        return AE_CTRL_TERMINATE;
+    }
+    return AE_OK;
+}
+#endif
+
+/* nv_acpi_is_battery_present: any ACPI device with a rechargeable battery, also one whose slot is empty now. */
 static bool nv_rs_battery_present(void)
 {
+    bool found = false;
+
 #ifdef CONFIG_ACPI
-    return acpi_dev_present("PNP0C0A", NULL, -1);
-#else
-    return false;
+    acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT, ACPI_UINT32_MAX,
+                        nv_rs_acpi_find_battery, NULL, &found, NULL);
 #endif
+    return found;
 }
 
 /* nv_init_dynamic_power_management + rm_init_dynamic_power_management: returns the mode

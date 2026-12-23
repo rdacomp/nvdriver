@@ -5155,6 +5155,23 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
 
+/* The display function at the GPU's bus and slot (the gpu_id has no function number), with a reference. */
+static struct pci_dev *nv_rs_drm_gpu_pci_dev(u32 gpu_id)
+{
+	struct pci_dev *pdev;
+	u32 fn;
+
+	for (fn = 0; fn < 8U; fn++) {
+		pdev = pci_get_domain_bus_and_slot(gpu_id >> 16, (gpu_id >> 8) & 0xffU,
+						   PCI_DEVFN(gpu_id & 0xffU, fn));
+		if (pdev && pdev->vendor == PCI_VENDOR_ID_NVIDIA &&
+		    (pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
+			return pdev;
+		pci_dev_put(pdev);
+	}
+	return NULL;
+}
+
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
 	struct nv_rs_drm_device *nv_dev, *placeholder = NULL;
@@ -5222,10 +5239,11 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		/* The GPU, its display session or Core did not come up, or an old device of a
 		 * replaced GPU is still open.  As in stock, the render node of modeset=0 does not
 		 * need them: register it without a KMS device.  -ENODEV means that the GPU is gone. */
-		nv_dev->pdev = pci_get_domain_bus_and_slot(gpu_id >> 16, (gpu_id >> 8) & 0xffU,
-							   PCI_DEVFN(gpu_id & 0xffU, 0));
+		nv_dev->pdev = nv_rs_drm_gpu_pci_dev(gpu_id);
 		if (!nv_dev->pdev)
 			goto err_free;
+		/* no KMS device to detach: the release of an import must not wait for one */
+		complete_all(&nv_dev->kms_detached);
 	} else if (ret) {
 		goto err_free;
 	} else {
