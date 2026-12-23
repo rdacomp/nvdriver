@@ -3191,33 +3191,44 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
-#[inline(never)]
-pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+fn thermal_channel_status_inner(
+    temp_celsius: i32,
+    eff_mask: impl FnOnce(u32) -> u32,
+    offset_sw_for: impl Fn(usize) -> i32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 1832 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let req_mask = get(params, 4);
-    zero_slice(params);
-    if req_mask == 0 {
+    let eff = eff_mask(get(params, 4));
+    if eff == 0 {
+        zero_slice(params);
         return status::OK;
     }
     if temp_celsius <= 0 {
         return status::NOT_SUPPORTED;
     }
+    zero_slice(params);
     put(params, 0, 0x1);
-    put(params, 4, req_mask);
-    let temp_fxp = (temp_celsius as u32) << 8;
+    put(params, 4, eff);
+    let temp_fxp = temp_celsius << 8;
     for ch in 0..32usize {
-        if (req_mask & (1u32 << ch)) != 0 {
+        if (eff & (1u32 << ch)) != 0 {
             let base = 0x28 + ch * 0x38;
             if base + 8 <= params.len() {
-                put(params, base, 0x1); // valid
-                put(params, base + 4, temp_fxp);
+                put(params, base, 0x1);
+                let ch_temp = temp_fxp.saturating_add(offset_sw_for(ch)) as u32;
+                put(params, base + 4, ch_temp);
             }
         }
     }
     status::OK
+}
+
+/// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
+#[inline(never)]
+pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_channel_status_inner(temp_celsius, |req_mask| req_mask, |_| 0, params)
 }
 
 /// 0x2080853b (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes) driven by the decoded
@@ -3232,33 +3243,12 @@ pub fn thermal_channel_status_with_regs(
     let Some(vc) = vbios_channel else {
         return thermal_channel_status(temp_celsius, params);
     };
-    if params.len() < 1832 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let req_mask = get(params, 4);
-    zero_slice(params);
-    let eff_mask = req_mask & vc.channel_mask;
-    if eff_mask == 0 {
-        return status::OK;
-    }
-    if temp_celsius <= 0 {
-        return status::NOT_SUPPORTED;
-    }
-    put(params, 0, 0x1);
-    put(params, 4, eff_mask);
-    let temp_fxp = temp_celsius << 8;
-    for (ch, entry) in vc.entries.iter().enumerate() {
-        if (eff_mask & (1u32 << ch)) != 0 {
-            let base = 0x28 + ch * 0x38;
-            if base + 8 <= params.len() {
-                put(params, base, 0x1);
-                let offset_sw = resolve_channel_offset_sw_fxp(entry, thermal_event_regs);
-                let ch_temp = temp_fxp.saturating_add(offset_sw) as u32;
-                put(params, base + 4, ch_temp);
-            }
-        }
-    }
-    status::OK
+    thermal_channel_status_inner(
+        temp_celsius,
+        |req_mask| req_mask & vc.channel_mask,
+        |ch| resolve_channel_offset_sw_fxp(&vc.entries[ch], thermal_event_regs),
+        params,
+    )
 }
 
 /// 0x2080853b (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes) driven by the decoded
@@ -10349,12 +10339,23 @@ mod tests {
         assert_eq!(thermal_channel_status(0, &mut stat0_fallback), status::OK);
         assert!(stat0_fallback.iter().all(|&b| b == 0));
 
-        let mut stat0_active = [0u8; 1832];
+        let mut stat0_active = [0xAAu8; 1832];
         stat0_active[4..8].copy_from_slice(&0x3u32.to_le_bytes());
         assert_eq!(
             thermal_channel_status_with_regs(0, Some(&ch), Some(&p4_regs), &mut stat0_active),
             status::NOT_SUPPORTED
         );
+        // Failed `NOT_SUPPORTED` status checks must preserve caller's buffer untouched.
+        assert!(stat0_active[..4].iter().all(|&b| b == 0xAA));
+        assert_eq!(word(&stat0_active, 4), 0x3);
+        assert!(stat0_active[8..].iter().all(|&b| b == 0xAA));
+        assert_eq!(
+            thermal_channel_status(0, &mut stat0_active),
+            status::NOT_SUPPORTED
+        );
+        assert!(stat0_active[..4].iter().all(|&b| b == 0xAA));
+        assert_eq!(word(&stat0_active, 4), 0x3);
+        assert!(stat0_active[8..].iter().all(|&b| b == 0xAA));
 
         let mut stat0_valid = [0xaa; 1832];
         stat0_valid[4..8].copy_from_slice(&0u32.to_le_bytes());
@@ -10536,5 +10537,72 @@ mod tests {
         assert_ne!(static_ref, live_b);
         assert_ne!(live_a, live_b);
         assert_eq!(live_a, live_a);
+
+        // Negative malformed-table fixtures:
+        // (1) entry count > MAX_VBIOS_THERMAL_CHANNELS (33), (2) undersized hdr/ent,
+        // (3) invalid rel_loc / bit 7, (4) truncated slot 0x4c adjustment table.
+        let rd_vec = |buf: &[u8]| {
+            let b = buf.to_vec();
+            move |addr: u64| {
+                let idx = usize::try_from(addr.saturating_sub(PROM_BASE)).unwrap_or(usize::MAX);
+                if idx + 4 <= b.len() {
+                    u32::from_le_bytes([b[idx], b[idx + 1], b[idx + 2], b[idx + 3]])
+                } else {
+                    0
+                }
+            }
+        };
+        let mut bad_base = dup_adj;
+        bad_base[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0x0000_0400u32.to_le_bytes());
+        bad_base[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0u32.to_le_bytes());
+        bad_base[0x400..0x40e].copy_from_slice(&[
+            0x10, 0x09, 0x05, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, // header
+            0x01, 0x00, 0x00, 0x00, 0x00, // 1 valid entry
+        ]);
+        let mut bad_ch = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            rd_vec(&bad_base),
+            &mut bad_ch
+        ));
+
+        let mut too_many = bad_base;
+        too_many[0x403] = 33;
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&too_many),
+            &mut bad_ch
+        ));
+
+        let mut short_hdr = bad_base;
+        short_hdr[0x401] = 8;
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&short_hdr),
+            &mut bad_ch
+        ));
+
+        let mut short_ent = bad_base;
+        short_ent[0x402] = 4;
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&short_ent),
+            &mut bad_ch
+        ));
+
+        let mut bad_rel_loc = bad_base;
+        bad_rel_loc[0x40c] = 5; // rel_loc > 4
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&bad_rel_loc),
+            &mut bad_ch
+        ));
+        bad_rel_loc[0x40c] = 0x80; // bit 7 set
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&bad_rel_loc),
+            &mut bad_ch
+        ));
+
+        let mut trunc_adj = bad_base;
+        trunc_adj[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0x000f_fffcu32.to_le_bytes());
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&trunc_adj),
+            &mut bad_ch
+        ));
     }
 }
