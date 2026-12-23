@@ -3349,6 +3349,8 @@ mod tests {
         let entry = |index: usize| 0x0500 + 38 + index * 46;
         let write = |rom: &mut std::vec::Vec<u8>, index: usize, min: u32, rated: u32, max: u32| {
             let at = entry(index);
+            rom[at] = 0x21;
+            rom[at + 1] = 0;
             rom[at + 2..at + 6].copy_from_slice(&min.to_le_bytes());
             rom[at + 6..at + 10].copy_from_slice(&rated.to_le_bytes());
             rom[at + 10..at + 14].copy_from_slice(&max.to_le_bytes());
@@ -3359,6 +3361,18 @@ mod tests {
         assert_eq!(
             (cfg.min_power_mw, cfg.rated_power_mw, cfg.max_power_mw),
             (150_000, 250_000, 300_000)
+        );
+        // An in-range selector naming a non-TOTAL_GPU row is refused.
+        rom[entry(1)] = 0x03;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        rom[entry(1)] = 0x21;
+        rom[entry(1) + 1] = 1;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
         );
     }
 

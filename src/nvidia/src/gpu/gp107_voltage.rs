@@ -174,16 +174,18 @@ pub fn hwmon_volt_word(measured: Option<u32>) -> u32 {
 
 /// Publication of one steady tick.
 ///
-/// `requested_uv` is the rail the governor asked for (`current.rail.target_uv`),
-/// not a VID measurement. It is not published: doing so would revive a voltage
-/// a VID decode failure already cleared. Power and clock still publish.
+/// `measured_uv` is a live VID decode from the PTHERM PWM registers. The rail
+/// the governor requested (`current.rail.target_uv`) is not a measurement and
+/// must not be passed here. `None` means the VID acquisition failed and
+/// explicitly invalidates `in0_input`; a successful sample remains valid.
+/// Power and clock publish either way.
 pub fn steady_tick_publish(
-    _requested_uv: u32,
+    measured_uv: Option<u32>,
     power_mw: u32,
     gpc_mhz: Option<u32>,
 ) -> SteadyTickPublish {
     SteadyTickPublish {
-        volt_uv: None,
+        volt_uv: measured_uv,
         power_mw,
         gpc_mhz,
     }
@@ -577,16 +579,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleared_voltage_stays_invalid_across_a_steady_tick() {
-        // 843_750 µV and 120_000 mW are rails and power samples already used by
-        // the Boost 3.0 telemetry tests. 1582 MHz is a GP10x hwmon clock sample.
-        let requested_uv = 843_750;
-        let tick = steady_tick_publish(requested_uv, 120_000, Some(1582));
-        assert_eq!(hwmon_volt_word(tick.volt_uv), 0);
+    fn steady_tick_publishes_a_fresh_vid_and_keeps_invalidation_explicit() {
+        // 120_000 mW is a power sample and 1582 MHz a GP10x hwmon clock sample
+        // already used by the Boost 3.0 telemetry tests. 850_000 µV is the
+        // decode of period 160, duty 64 in the Boost 3.0 VID test.
+        let tick = steady_tick_publish(Some(850_000), 120_000, Some(1582));
+        assert_eq!(tick.volt_uv, Some(850_000));
+        assert_eq!(hwmon_volt_word(tick.volt_uv), 850_000);
         assert_eq!(tick.power_mw, 120_000);
         assert_eq!(tick.gpc_mhz, Some(1582));
-        // A live VID sample is what validates in0_input. 850_000 µV is the
-        // decode of period 160, duty 64 in the Boost 3.0 VID test.
+        // A failed VID acquisition is the explicit invalidation path.
+        let failed = steady_tick_publish(None, 120_000, Some(1582));
+        assert_eq!(failed.volt_uv, None);
+        assert_eq!(hwmon_volt_word(failed.volt_uv), 0);
         assert_eq!(hwmon_volt_word(Some(850_000)), 850_000);
     }
 

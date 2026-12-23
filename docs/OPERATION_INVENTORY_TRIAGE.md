@@ -6,9 +6,9 @@ and [`docs/PARITY_LEDGER.md`](PARITY_LEDGER.md).
 
 ## Summary
 
-- **Total open PRs triaged:** 87
+- **Total open PRs triaged:** 88
 - **Missing / Partial Operation:** 0
-- **Correction to Ported Operation:** 69
+- **Correction to Ported Operation:** 70
 - **Out of Scope (tooling, VM harness, docs, packaging, post-580 vGPU/SR-IOV):** 18
 
 ## Open PR Mapping Table

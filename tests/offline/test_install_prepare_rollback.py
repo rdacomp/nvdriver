@@ -461,6 +461,10 @@ sudo() {
             replace_pci_device "$data"
             touch /work/legacy-unbind-replaced
           fi
+          if [ "${DISABLE_VFS_ON_UNBIND:-}" = "$data" ] &&
+             [ -f "/sys/bus/pci/devices/$data/sriov_numvfs" ]; then
+            printf '0\n' > "/sys/bus/pci/devices/$data/sriov_numvfs"
+          fi
           if [ -L "/sys/bus/pci/devices/$data/driver" ]; then
             rm -f "/sys/bus/pci/devices/$data/driver"
           fi
@@ -492,6 +496,10 @@ sudo() {
             return 1
           fi
           mkdir -p "/sys/bus/pci/drivers/nvidia_rs/$data"
+          if [ -f "/sys/bus/pci/devices/$data/sriov_numvfs" ]; then
+            read -r _numvfs < "/sys/bus/pci/devices/$data/sriov_numvfs"
+            printf '%s\n' "$_numvfs" > "/sys/bus/pci/drivers/nvidia_rs/$data/sriov_numvfs"
+          fi
           recreate_policy_nodes
           if [ "${RECORD_BIND_BINDING:-}" = 1 ]; then
             printf 'bound-binding:%s:%s\n' "$data" \
@@ -544,7 +552,8 @@ class InstallPrepareRollback(unittest.TestCase):
                  pci_attributes=None, fail_persistenced_show='0',
                  fail_snapshot_acl_write='0', fail_snapshot_commit='0',
                  fail_bind='', unbound_devices=(), publish_alias_on_bind='',
-                 replace_recovered_binding_on_check='', work_dir=None):
+                 replace_recovered_binding_on_check='', work_dir=None,
+                 vf_counts=None, disable_vfs_on_unbind=''):
         if work_dir is None:
             ctx = tempfile.TemporaryDirectory()
         else:
@@ -567,12 +576,16 @@ class InstallPrepareRollback(unittest.TestCase):
                 (pci_device / 'device').write_text(f'{device}\n')
                 (pci_device / 'subsystem_vendor').write_text(f'{subsystem_vendor}\n')
                 (pci_device / 'subsystem_device').write_text(f'{subsystem_device}\n')
+                if vf_counts and bdf in vf_counts:
+                    (pci_device / 'sriov_numvfs').write_text(f'{vf_counts[bdf]}\n')
 
             for bdf in devices:
                 (driver / bdf).mkdir(parents=True)
                 if bdf not in legacy:
                     (driver / bdf / 'prepare_remove').touch()
                 write_pci_device(bdf)
+                if vf_counts and bdf in vf_counts:
+                    (driver / bdf / 'sriov_numvfs').write_text(f'{vf_counts[bdf]}\n')
             for bdf in unbound_devices:
                 write_pci_device(bdf)
             (work / 'modules').write_text('nvidia_rs 4096 1\n')
@@ -724,6 +737,7 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'FAIL_SNAPSHOT_ACL_WRITE', fail_snapshot_acl_write,
                        '--setenv', 'FAIL_SNAPSHOT_COMMIT', fail_snapshot_commit,
                        '--setenv', 'FAIL_BIND', fail_bind,
+                       '--setenv', 'DISABLE_VFS_ON_UNBIND', disable_vfs_on_unbind,
                        '--setenv', 'PUBLISH_ALIAS_ON_BIND', publish_alias_on_bind,
                        '--setenv', 'REPLACE_RECOVERED_BINDING_ON_CHECK',
                        replace_recovered_binding_on_check,
@@ -2660,6 +2674,92 @@ class InstallPrepareRollback(unittest.TestCase):
         )
         self.assertNotIn('until the reboot', proc.stderr)
         self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_failed_rollback_retains_expected_vf_count_and_withholds_persistenced(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                aliases='0',
+                vf_counts={'0000:01:00.0': 2},
+                disable_vfs_on_unbind='0000:01:00.0',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'Incomplete rollback for 0000:01:00.0: expected 2 enabled VFs.',
+                proc.stderr,
+            )
+            self.assertNotIn('systemctl:start nvidia-persistenced', events)
+            snapshot = work / 'device-node-policy' / 'snapshot'
+            self.assertIn('vf|0000:01:00.0|2', snapshot.read_text())
+
+    def test_retry_refuses_reduced_vf_count_from_retained_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            identity = '0x10de:0x1b06:0x10de:0x1040'
+            snapshot.write_text(
+                'version|1\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+                'vf|0000:01:00.0|2\n'
+            )
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='0',
+                aliases='0',
+                vf_counts={'0000:01:00.0': 0},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: the enabled VF count for 0000:01:00.0 changed since the '
+                'rollback snapshot: expected 2, found 0. Restore the snapshotted '
+                'VF configuration before retrying installation.',
+                proc.stderr,
+            )
+            self.assertNotIn('prepare:0000:01:00.0', events)
+            self.assertFalse([e for e in events if e.startswith('unbind:')])
+            self.assertNotIn('systemctl:start nvidia-persistenced', events)
+            self.assertIn('vf|0000:01:00.0|2', snapshot.read_text())
+
+    def test_retry_refuses_reduced_vf_count_after_recovering_retained_binding(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            identity = '0x10de:0x1b06:0x10de:0x1040'
+            snapshot.write_text(
+                'version|1\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+                'vf|0000:01:00.0|2\n'
+            )
+            proc, events, states, _ = self.exercise(
+                devices=(),
+                unbound_devices=('0000:01:00.0',),
+                aliases='0',
+                vf_counts={'0000:01:00.0': 0},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('bind:0000:01:00.0', events)
+            self.assertIn(
+                'ABORT: the enabled VF count for 0000:01:00.0 changed since the '
+                'rollback snapshot: expected 2, found 0. Restore the snapshotted '
+                'VF configuration before retrying installation.',
+                proc.stderr,
+            )
+            self.assertNotIn('prepare:0000:01:00.0', events)
+            self.assertFalse([e for e in events if e.startswith('unbind:')])
+            self.assertIn('vf|0000:01:00.0|2', snapshot.read_text())
 
 
 if __name__ == '__main__':

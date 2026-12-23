@@ -1398,10 +1398,13 @@ impl Transport {
             io.surface_read(source, target)?;
             (ReplyCopy::CallerFull, target[5])
         };
+        // The GP107/GP10x queue layout copies the private short reply's status
+        // into the caller's status word; GV100's private copy leaves the caller
+        // request untouched. Region registration uses the same status below.
+        if self.is_gp107() && reply.len() > 5 {
+            reply[5] = status_byte;
+        }
         if let Some(region) = self.registering_region {
-            if self.is_gp107() && reply.len() > 5 {
-                reply[5] = status_byte;
-            }
             if reply.len() > 5 && firmware_status(reply[5]) == NvStatus::OK {
                 self.acknowledged_region = Some(region);
             }

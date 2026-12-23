@@ -52,6 +52,13 @@ const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
     (GPC2CLK, 7, 0x1e1200), (GPC2CLK, 8, 0x1e1600),
     (XBAR2CLK, 2, 0x136400), (SYS2CLK, 0, 0x136e00),
 ];
+
+/// A GP107 board exposes controllers 3 and 4 (physical GPC0/GPC1); GP102
+/// exposes all six GPC controllers. A fused-off physical GPC's controller is
+/// absent and answers with a PRI error.
+const fn fll_controller_active(gp102: bool, id: u8, disabled_gpcs: u32) -> bool {
+    (gp102 || id <= 4) && gp107_clock_fll::controller_present(id, disabled_gpcs)
+}
 const PROM_BASE: u32 = 0x30_0000;
 const PROM_BYTES: usize = 0x40000;
 
@@ -1096,10 +1103,19 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 ];
 
 impl BoardGroups {
-    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, boost3_delta_khz: i32) -> Result<Self, i32> {
+    fn from_image(
+        image: ImageBuffer,
+        fuses: &gp107_clock_vin::Fuses,
+        gp102: bool,
+        boost3_delta_khz: i32,
+        disabled_gpcs: u32,
+    ) -> Result<Self, i32> {
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
         gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz)?, rom: image };
+        let clock = ClockBoard {
+            groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz, disabled_gpcs)?,
+            rom: image,
+        };
         Ok(Self { voltage, clock, gp102 })
     }
 
@@ -1111,6 +1127,7 @@ impl BoardGroups {
         pci: *mut c_void,
         fuses: &gp107_clock_vin::Fuses,
         gp102: bool,
+        disabled_gpcs: u32,
     ) -> Result<Self, i32> {
         unsafe {
             let image = Self::acquire_board_rom(pci)?;
@@ -1118,7 +1135,7 @@ impl BoardGroups {
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
             gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses, 0)?,
+                groups: Self::make_clock_groups(image.bytes(), fuses, 0, disabled_gpcs)?,
                 rom: image,
             };
             Ok(Self { voltage, clock, gp102 })
@@ -1129,7 +1146,7 @@ impl BoardGroups {
     /// runtime image (skipping UEFI 0x03) when ACPI `_ROM` is unavailable.
     #[inline(never)]
     pub(super) fn from_prom(
-        guard: &mut LockedGpuRegisters, fuses: &gp107_clock_vin::Fuses,
+        guard: &mut LockedGpuRegisters, fuses: &gp107_clock_vin::Fuses, disabled_gpcs: u32,
     ) -> Result<Self, i32> {
         let mut raw = ImageBuffer::allocate(PROM_BYTES)?;
         for (index, chunk) in raw.bytes_mut().chunks_exact_mut(4).enumerate() {
@@ -1153,7 +1170,7 @@ impl BoardGroups {
         } else {
             0
         };
-        Self::from_image(image, fuses, true, boost3_delta_khz)
+        Self::from_image(image, fuses, true, boost3_delta_khz, disabled_gpcs)
     }
 
     unsafe fn acquire_board_rom(pci: *mut c_void) -> Result<ImageBuffer, i32> {
@@ -1233,7 +1250,7 @@ impl BoardGroups {
 
     #[inline(never)]
     fn make_clock_groups(
-        rom: &[u8], fuses: &gp107_clock_vin::Fuses, boost3_delta_khz: i32,
+        rom: &[u8], fuses: &gp107_clock_vin::Fuses, boost3_delta_khz: i32, disabled_gpcs: u32,
     ) -> Result<ImageBuffer, i32> {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
@@ -1255,6 +1272,9 @@ impl BoardGroups {
                 4 => {
                     gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
                     for (domain, id) in FLL_READBACK {
+                        if !gp107_clock_fll::controller_present(id, disabled_gpcs) {
+                            continue;
+                        }
                         gp107_clock_fll::frequency_scale(payload, domain, Some(id)).map_err(errno)?;
                     }
                     Ok(())
@@ -1730,9 +1750,12 @@ impl BoardGroups {
             }
             scale.coefficient_mhz(coefficient).checked_mul(1000).ok_or(INVALID_STATE)
         };
+        let disabled_gpcs =
+            super::read_pri_status(io.aperture.guard, gp107_clock_fll::GPC_DISABLE_FUSE)
+                .map_err(|_| IO_ERROR)?;
         let mut gpc_khz = None;
         for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
-            if !gp102 && id > 4 { continue; }
+            if !fll_controller_active(gp102, id, disabled_gpcs) { continue; }
             let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
             let khz = read_with_scale(io, scale, base)?;
             if gpc_khz.is_some_and(|prev| prev != khz) {
@@ -2927,6 +2950,10 @@ impl Session {
             voltage_changed: hardware.voltage_changed,
             mclk_p0_active: hardware.mclk_p0_active,
             mclk_restore_failed: hardware.mclk_restore_failed,
+            deep_idle: hardware.deep_idle,
+            upward_restore_pending: hardware.upward_restore_pending,
+            video_lowered: hardware.video_lowered,
+            host_divider_parked: hardware.host_divider_parked,
         })
     }
 
@@ -5846,10 +5873,11 @@ impl ClockHardware {
             }
         }
 
-        // The requested rail is not a VID measurement. `None` leaves in0_input
-        // invalid after a decode failure; power and clock still publish.
+        // Publish a fresh VID decode, not the requested rail: `None` when the
+        // read fails invalidates in0_input explicitly; power and clock still publish.
+        let measured_uv = BoardGroups::read_vid(io, &self.vid).ok().map(|(_, uv)| uv);
         let tick = gp107_voltage::steady_tick_publish(
-            self.current.rail.target_uv,
+            measured_uv,
             power_mw.unwrap_or(0),
             None,
         );
@@ -7234,6 +7262,25 @@ mod tests {
         FllClocks, P8_HOST_DIVIDER_NOMINAL, P8_HOST_DIVIDER_PARKED,
     };
     use std::vec::Vec;
+
+    #[test]
+    fn fll_readback_skips_fused_off_gpc_controllers() {
+        for (gp102, id, fuse, active) in [
+            (false, 3, 0b00, true),
+            (false, 3, 0b01, false),
+            (false, 4, 0b01, true),
+            (false, 4, 0b10, false),
+            (false, 5, 0b00, false),
+            (true, 3, 0b01, false),
+            (true, 5, 0b00, true),
+        ] {
+            assert_eq!(
+                fll_controller_active(gp102, id, fuse),
+                active,
+                "gp102={gp102} id={id} fuse={fuse:#b}"
+            );
+        }
+    }
 
     struct MockDivider {
         register: u32,

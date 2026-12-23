@@ -33,6 +33,16 @@ const PEX_COMMAND_MASK: u32 = 31;
 const PEX_TRAIN_POLL_BUDGET: u32 = 200;
 const PEX_POLL_DELAY_US: u32 = 500;
 
+/// Reads the PEX link-training command register and rejects PRI/bus-loss words
+/// before they can be treated as an idle command or folded into a write.
+fn read_pex_link_control(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    let value = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+    if super::bar0_poll::is_pri_fault_word(value) {
+        return Err(super::stage::GPU_IS_LOST);
+    }
+    Ok(value)
+}
+
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
 pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
 pub const LINK_CTRL_ASPM_MASK: u32 = 0x3;
@@ -264,13 +274,13 @@ impl PcieBifState {
         }
         let result = (|| -> Result<PcieSpeed, NvStatus> {
             io.write32(NV_XVE_LINK_SPEED_CONTROL, saved | 4)?;
-            let mut initial = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+            let mut initial = read_pex_link_control(io)?;
             for _ in 0..200 {
                 if initial & PEX_COMMAND_MASK == 0 {
                     break;
                 }
                 delay_us(PEX_POLL_DELAY_US);
-                initial = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+                initial = read_pex_link_control(io)?;
             }
             let lanes = (io.read32(NV_XVE_LINK_CONTROL_STATUS)? >> 20) & 0x3f;
             let width = match lanes {
@@ -286,7 +296,7 @@ impl PcieBifState {
                 | ((width << PEX_WIDTH_SHIFT) & PEX_WIDTH_MASK);
             for _ in 0..200 {
                 io.write32(NV_XVE_PEX_LINK_CONTROL, command)?;
-                if io.read32(NV_XVE_PEX_LINK_CONTROL)? == command {
+                if read_pex_link_control(io)? == command {
                     break;
                 }
                 delay_us(PEX_POLL_DELAY_US);
@@ -309,8 +319,8 @@ impl PcieBifState {
                         break;
                     }
                     budget -= 1;
-                    let value = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
-                    if value != u32::MAX && value & PEX_COMMAND_MASK == 0 {
+                    let value = read_pex_link_control(io)?;
+                    if value & PEX_COMMAND_MASK == 0 {
                         break;
                     }
                     delay_us(PEX_POLL_DELAY_US);
@@ -321,7 +331,7 @@ impl PcieBifState {
                 }
             }
             if observed != target {
-                let value = io.read32(NV_XVE_PEX_LINK_CONTROL)?;
+                let value = read_pex_link_control(io)?;
                 let speed = match observed {
                     PcieSpeed::Gen2 => 1,
                     PcieSpeed::Gen3 => 0,
@@ -1269,5 +1279,64 @@ mod tests {
         assert!(delays >= 3, "busy reads must delay between polls");
         assert_eq!(regs.trigger_writes, 1);
         assert_eq!(regs.trigger_value, 0x8000_5801);
+    }
+
+    struct FaultWordPexRegs {
+        inner: MockPexRegs,
+        pex_reads: usize,
+        fail_at: usize,
+        fault: u32,
+        writes_after_fault: usize,
+    }
+
+    impl RegisterIo for FaultWordPexRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == NV_XVE_PEX_LINK_CONTROL {
+                self.pex_reads += 1;
+                if self.pex_reads == self.fail_at {
+                    return Ok(self.fault);
+                }
+            }
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_PEX_LINK_CONTROL && self.pex_reads >= self.fail_at {
+                self.writes_after_fault += 1;
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn pex_training_rejects_pri_fault_samples_before_writing() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        for fault in [u32::MAX, 0xbad0_0000] {
+            // 1: initial sample, 2: busy poll or command confirmation,
+            // 3: trigger completion, 14: final observed-speed RMW sample.
+            for (fail_at, train_speed, busy_reads) in [
+                (1usize, true, 0u32),
+                (2, true, 2),
+                (2, true, 0),
+                (3, true, 0),
+                (14, false, 0),
+            ] {
+                let mut regs = FaultWordPexRegs {
+                    inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
+                    pex_reads: 0,
+                    fail_at,
+                    fault,
+                    writes_after_fault: 0,
+                };
+                regs.inner.train_speed = train_speed;
+                regs.inner.busy_reads = busy_reads;
+                assert_eq!(
+                    bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| {}),
+                    Err(crate::gpu::stage::GPU_IS_LOST),
+                    "fault={fault:#x} fail_at={fail_at} busy={busy_reads}"
+                );
+                assert_eq!(regs.inner.link_control, 0x0064_0003);
+                assert_eq!(regs.writes_after_fault, 0, "no PEX write after fault");
+            }
+        }
     }
 }

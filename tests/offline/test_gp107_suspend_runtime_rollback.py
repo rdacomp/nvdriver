@@ -19,7 +19,8 @@ GPU_OWNER = ROOT / "kernel-open/nvidia/gpu_owner.c"
 def extract_function(source: str, return_type: str, name: str) -> str:
     pattern = rf"(?m)^(?:static )?{re.escape(return_type)} {re.escape(name)}\([^;{{}}]*?\)\n\{{[\s\S]*?\n\}}"
     match = re.search(pattern, source)
-    assert match is not None, f"could not extract {return_type} {name} from {GPU_OWNER}"
+    if match is None:
+        raise AssertionError(f"could not extract {return_type} {name} from {GPU_OWNER}")
     return match.group()
 
 

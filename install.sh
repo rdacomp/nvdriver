@@ -360,6 +360,7 @@ clear_node_policy_snapshot() {
   retained_recovery_alias_for_bdf=()
   retained_binding_minors=()
   retained_binding_identities=()
+  retained_vf_counts=()
   retained_pending_minors=()
   retained_persistenced_restart=0
 }
@@ -406,6 +407,7 @@ declare -A retained_recovery_minors=()
 declare -A retained_recovery_alias_for_bdf=()
 declare -A retained_binding_minors=()
 declare -A retained_binding_identities=()
+declare -A retained_vf_counts=()
 declare -A retained_pending_minors=()
 retained_persistenced_restart=0
 persistenced_restart_owed=0
@@ -664,7 +666,7 @@ alias_source_path() {
 load_node_policy_snapshot() {
   local meta line rec path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity acl_file
   local alias source alias_bdf alias_minor alias_identity extra expected_source version_seen=0
-  local binding_bdf binding_minor binding_identity persistenced_state existing
+  local binding_bdf binding_minor binding_identity persistenced_state existing vf_bdf vf_count
   meta=$(sudo cat -- "$node_policy_state_dir/snapshot" 2>/dev/null) || return 1
   [ -n "$meta" ] || return 1
   while IFS= read -r line; do
@@ -709,6 +711,13 @@ load_node_policy_snapshot() {
         done
         retained_binding_minors[$binding_bdf]=$binding_minor
         retained_binding_identities[$binding_bdf]=$binding_identity ;;
+      vf\|*)
+        IFS='|' read -r rec vf_bdf vf_count extra <<<"$line"
+        [ -z "${extra:-}" ] || return 1
+        [[ "$vf_bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
+        [[ "$vf_count" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+        [ -z "${retained_vf_counts[$vf_bdf]:-}" ] || return 1
+        retained_vf_counts[$vf_bdf]=$vf_count ;;
       persistenced\|*)
         IFS='|' read -r rec persistenced_state extra <<<"$line"
         [ "$persistenced_state" = restart ] && [ -z "${extra:-}" ] || return 1
@@ -758,6 +767,9 @@ load_node_policy_snapshot() {
     esac
   done <<<"$meta"
   [ "$version_seen" = 1 ] || return 1
+  for vf_bdf in "${!retained_vf_counts[@]}"; do
+    [ -n "${retained_binding_minors[$vf_bdf]:-}" ] || return 1
+  done
   for alias in "${!saved_alias_sources[@]}"; do
     alias_bdf=${saved_alias_bdfs[$alias]:-}
     if [ -n "$alias_bdf" ] && [ -n "${retained_binding_minors[$alias_bdf]:-}" ]; then
@@ -808,6 +820,7 @@ load_retained_node_policy_snapshot() {
     saved_alias_pci_identities=()
     retained_binding_minors=()
     retained_binding_identities=()
+    retained_vf_counts=()
     retained_persistenced_restart=0
     persistenced_restart_owed=0
   fi
@@ -815,7 +828,7 @@ load_retained_node_policy_snapshot() {
 persist_node_policy_snapshot() {
   local path acl_state acl_file acl_name alias meta=$'version|1\n' meta_file old_name
   local generation=a index=0 dev bdf minor identity
-  [ "${#saved_node_policies[@]}" -gt 0 ] || [ "${#saved_alias_sources[@]}" -gt 0 ] || [ "$persistenced_restart_owed" = 1 ] || return 0
+  [ "${#saved_node_policies[@]}" -gt 0 ] || [ "${#saved_alias_sources[@]}" -gt 0 ] || [ "${#saved_vf_counts[@]}" -gt 0 ] || [ "$persistenced_restart_owed" = 1 ] || return 0
   # Alternate between two complete ACL generations so a retry never truncates
   # an ACL file the committed snapshot still references.
   for old_name in "${node_policy_loaded_acl_names[@]}"; do
@@ -858,6 +871,9 @@ persist_node_policy_snapshot() {
     identity=${saved_pci_identities[$bdf]:-}
     [ -n "$minor" ] && [ -n "$identity" ] || continue
     meta+="binding|${bdf}|${minor}|${identity}"$'\n'
+  done
+  for dev in "${!saved_vf_counts[@]}"; do
+    meta+="vf|${dev##*/}|${saved_vf_counts[$dev]}"$'\n'
   done
   meta_file="$rollback_dir/node-policy-snapshot"
   if ! printf '%s' "$meta" > "$meta_file" ||
@@ -1204,6 +1220,26 @@ validate_retained_bindings() {
   done
   return 0
 }
+# A retained VF count belongs to the recovery layout: a serialized retry must
+# see the same enabled VFs as the snapshot instead of adopting a reduced count
+# left by a partially restored PF as its new baseline.
+enforce_retained_vf_counts() {
+  local bdf dev expected actual
+  for bdf in "${!retained_vf_counts[@]}"; do
+    dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+    expected=${retained_vf_counts[$bdf]}
+    if [ -z "${saved_bindings[$dev]:-}" ]; then
+      echo "ABORT: the enabled VF count for $bdf cannot be verified: its snapshotted binding is not restored." >&2
+      return 1
+    fi
+    if ! actual=$(cat "$dev/sriov_numvfs" 2>/dev/null) || [ "$actual" != "$expected" ]; then
+      echo "ABORT: the enabled VF count for $bdf changed since the rollback snapshot: expected $expected, found ${actual:-unreadable}. Restore the snapshotted VF configuration before retrying installation." >&2
+      return 1
+    fi
+    saved_vf_counts[$dev]=$expected
+  done
+  return 0
+}
 snapshot_node_policies() {
   local name path dev minor guard bdf
   validate_alias_obligations || return 1
@@ -1263,6 +1299,7 @@ snapshot_node_policies() {
   validate_retained_pci_devices || return 1
   validate_retained_bindings || return 1
   recover_retained_bindings || return 1
+  enforce_retained_vf_counts || return 1
   persist_node_policy_snapshot
 }
 node_policy_drm_matches() {
@@ -2095,7 +2132,7 @@ for dev in "${bound[@]}"; do
   fi
   minor_devices[$minor]=$dev
   saved_minors[$dev]=$minor
-  if [ -e "$dev/sriov_numvfs" ]; then
+  if [ -z "${retained_vf_counts[${dev##*/}]:-}" ] && [ -e "$dev/sriov_numvfs" ]; then
     if ! read -r num_vfs < "$dev/sriov_numvfs" || ! [[ "$num_vfs" =~ ^(0|[1-9][0-9]*)$ ]]; then
       echo "ABORT: could not save the enabled VF count for ${dev##*/}." >&2
       exit 1

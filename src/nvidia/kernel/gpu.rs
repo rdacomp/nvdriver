@@ -1030,6 +1030,9 @@ impl LockedGpuRegisters {
         }
     }
     pub(crate) fn gp10x_thermal_hard_latched(&self) -> bool {
+        // SAFETY: `LockedGpuRegisters` holds the register lock for this GPU and
+        // its `KernelGpu` allocation stays live for the borrow; the latch is an
+        // atomic, so concurrent shared access is sound.
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
                 .gp10x_thermal_hard_latched
@@ -1037,6 +1040,8 @@ impl LockedGpuRegisters {
         }
     }
     pub(crate) fn latch_gp10x_thermal_hard(&mut self) {
+        // SAFETY: `&mut self` holds the register lock and the `KernelGpu`
+        // allocation stays live for the borrow; the latch is an atomic.
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
                 .gp10x_thermal_hard_latched
