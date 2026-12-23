@@ -432,6 +432,9 @@ cat > "${STAGE}/nvidia-rs-mask.conf" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
+if [ "${RELOAD_STAGE}" = 2 ]; then
+    printf 'install %s /bin/true\n' nvidia_modeset nvidia_drm >> "${STAGE}/nvidia-rs-mask.conf"
+fi
 # Everything was checked; from here on the reload replaces the installed modules, stops the display manager and tears
 # the stack down. It runs to its end, where a failure restores the removed modules and restarts the display manager
 # (finish_recovery): an interruption between the stop and that point would leave the display manager stopped.
@@ -711,12 +714,6 @@ echo "=== 3. Loading Stage ${RELOAD_STAGE} modules ==="
 if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" /run/modprobe.d/nvidia-rs-mask.conf; then
     echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
     finish_recovery 1
-fi
-if [ "${RELOAD_STAGE}" = 2 ]; then
-    if ! printf 'install %s /bin/true\n' nvidia_modeset nvidia_drm >> /run/modprobe.d/nvidia-rs-mask.conf; then
-        echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
-        finish_recovery 1
-    fi
 fi
 
 modprobe drm_ttm_helper || true
