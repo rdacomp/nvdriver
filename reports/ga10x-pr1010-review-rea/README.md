@@ -110,7 +110,7 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
 
 | HAL slot (`_nv005925rm`) | selected for | function | result |
 |---|---|---|---|
-| `+0x1f0` `kmemsysNeedInvalidateGpuCacheOnMap` | GV100, Turing (mask word 0 `0xff000000`, word 1 `0x3ef`; decided at `0xbc7e9c`, `0xbc8ab0`) | `_nv041642rm` (`0x4c5280`) | `!vol && aperture in {PEER, NONCOH, COH}` |
+| `+0x1f0` `kmemsysNeedInvalidateGpuCacheOnMap` | Maxwell, Pascal, GV100, Turing (mask word 0 `0xff000000`, word 1 `0x3ef`, chip indexes from `_nv006052rm`: `0x18` GM107 to `0x29` TU117; decided at `0xbc7e9c`, `0xbc8ab0`) | `_nv041642rm` (`0x4c5280`) | `!vol && aperture in {PEER, NONCOH, COH}` |
 | same | GA100 and later | `_nv041641rm` (`0xbc7750`) | 0 |
 | `+0x1f8` `kmemsysNeedInvalidateGpuCacheOnUnmap` | Turing and earlier | `.text+0xbc8e50` | 0 |
 | same | GA100, GA10x, AD, GH, GB (word 1 `0xf9f8fc00`, word 2 `0xfe6`) | `_nv041644rm` (`0x4c6500`, source name `_T194`) | `!vol && (PEER \|\| NONCOH \|\| (COH && !bPlatformFullyCoherent))` |
@@ -133,7 +133,8 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
   `VOL` stock UVM picks for that buffer was not derived. The `VOL = 0` itself is master's (`channel_resource_pte` is not
   changed by this PR); the evict is what that PTE needs.
 - Round 3, not stock-derived: a failed FB flush no longer skips the TLB invalidate (`Ga10xGpu::flush_and_invalidate`).
-- Not covered here: the native (pre-GSP) GV100 RM path does not evict at map, although stock's mask includes GV100.
+- Not covered here: the native (pre-GSP) RM path does not evict at map, although stock's mask includes Maxwell, Pascal
+  and GV100.
 - Not run on hardware. Exercised by the kernel-unit register fixture (`ga10x_mem::tests`, `ga10x_objects::tests`).
 
 ## UVM managed ranges: what this PR changes for them

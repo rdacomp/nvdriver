@@ -1531,7 +1531,8 @@ fn unmap_ctx_bufs(
     }
     let retired = g.flush_for_release(invalidate_pdb);
     if let Err(err) = retired {
-        ga10x_gsp::error_ratelimited(
+        // Not rate limited: each line is memory lost, and the journal of an RC error would use up the shared limit.
+        ga10x_gsp::error(
             g.pci,
             b"context buffers not retired, their memory is kept (first va, bytes, root, errno)\0",
             vas.first().copied().unwrap_or(0),

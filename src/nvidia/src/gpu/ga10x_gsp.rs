@@ -1041,7 +1041,7 @@ pub fn rc_journal(p: &[u8], gmc: bool) -> (u32, &[u8]) {
 }
 
 /// Whether `v`, read back from a flush register, says it is idle. A bus-loss or PRI-fault word never does, as callers
-/// free memory on it; stock only tests the busy bits (stock divergence SD-60).
+/// free memory on it; stock's L2 poll up to Ada only tests the busy bits (stock divergence SD-60).
 const fn maintenance_idle(v: u32, busy: u32) -> bool {
     v & busy == 0 && !is_pri_fault_word(v)
 }
@@ -1446,8 +1446,8 @@ pub const fn mmu_invalidate_reg_val(all_pdb: bool, membar: bool) -> u32 {
 /// `expired` is checked after each busy read and acted on after one more, as `_nv041587rm` does: an
 /// operation that completed while the thread was off the CPU is not a timeout. The caller builds it from one deadline of
 /// [`L2_CACHE_OP_TIMEOUT_US`] for the whole operation, as stock does with one `GPU_TIMEOUT_DEFAULT`. All ones end the
-/// wait at once, as an error: the GPU is off the bus. Stock's poll (`_nv041588rm`) also ends there, but with `NV_OK`
-/// (stock divergence SD-60).
+/// wait at once, as an error: the GPU is off the bus. Stock's poll (`_nv041588rm`) ends with `NV_OK` once the
+/// GPU is marked lost (stock divergence SD-60).
 pub fn flush_l2_sysmem_tu102<E>(
     mut expired: impl FnMut() -> bool,
     etimedout: E,

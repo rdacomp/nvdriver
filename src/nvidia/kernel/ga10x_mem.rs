@@ -2749,7 +2749,7 @@ impl Ga10xGpu {
     }
 
     /// Before GPU-cached (`VOL = 0`) system-memory PTEs are installed: evicts L2 (580.178.04
-    /// `kmemsysNeedInvalidateGpuCacheOnMap_GV100`, Turing; a superset on later chips) and makes
+    /// `kmemsysNeedInvalidateGpuCacheOnMap`: Maxwell to Turing; a superset on later chips) and makes
     /// later downgrade invalidates evict it again, as `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`
     /// asks for from GA100 on. On an error the caller must not install the PTEs.
     /// Stock divergence SD-58.
