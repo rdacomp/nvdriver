@@ -301,6 +301,23 @@ verified recovery or a successful installation even if it is still stopped
 when the retry begins. The obligation survives rollback-layout cleanup and
 module replacement, and is removed only after `systemctl start
 nvidia-persistenced` succeeds; remove that directory to cancel the restart.
+The obligation is recorded before the rollback snapshot is replaced, so an
+interrupted or failed snapshot update still preserves a restart owed by a
+legacy snapshot.
+
+The installer records each bound SR-IOV physical function's enabled VF count
+and verifies it after rollback. `nvidia_rs` disables unassigned VFs on
+unbind, and the installer does not recreate them, so teardown is refused
+while a bound PF has enabled VFs with no driver bound: disable them
+explicitly (`echo 0 | sudo tee /sys/bus/pci/devices/<bdf>/sriov_numvfs`) and
+rerun, or keep the VFs assigned to a driver (the driver leaves assigned VFs
+enabled). If a failed rollback left a PF's VFs disabled while a retained
+snapshot records an older enabled count, the retry refuses until the count
+is reconciled. Restore the recorded count and bind the VFs to a driver to
+keep them enabled, or once the PF's VFs are disabled, rerun with
+`RECONCILE_VF_COUNTS=1` to release the recorded count and adopt the disabled
+layout; the next successful recovery or installation then restarts
+`nvidia-persistenced` as recorded.
 
 A GP107 binding that received removal preparation stays bound with new runtime
 starts closed until it is unbound and rebound; `prepare_remove` has no undo
@@ -318,6 +335,7 @@ and rebind before restarting workloads.
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
+| `RECONCILE_VF_COUNTS=1` | `RECONCILE_VF_COUNTS=1 ./install.sh` | Release a retained snapshot's SR-IOV VF count after the PF's VFs were intentionally left disabled (`sriov_numvfs=0`), instead of restoring the recorded count. |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.

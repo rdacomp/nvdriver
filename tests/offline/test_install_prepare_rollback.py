@@ -261,7 +261,12 @@ sudo() {
       local restart_dir=${state_dir%/}
       restart_dir=${restart_dir%/*}/persistenced-restart
       case "${*:2}" in
-        "-d -m 0700 -- $state_dir"|"-m 0600 /dev/null $state_dir/"*|        "-d -m 0700 -- $restart_dir")
+        "-d -m 0700 -- $restart_dir")
+          if [ "${FAIL_PERSISTENCED_OBLIGATION:-0}" = 1 ]; then
+            return 1
+          fi
+          command "$@"; return $? ;;
+        "-d -m 0700 -- $state_dir"|"-m 0600 /dev/null $state_dir/"*)
           command "$@"; return $? ;;
         "-d -m 0755 /lib/modules/"*|"-m 0644 "*"/lib/modules/"*) return 0 ;;
       esac
@@ -569,7 +574,7 @@ class InstallPrepareRollback(unittest.TestCase):
                  fail_snapshot_acl_write='0', fail_snapshot_commit='0',
                  fail_bind='', unbound_devices=(), publish_alias_on_bind='',
                  replace_recovered_binding_on_check='', work_dir=None,
-                 vf_counts=None, disable_vfs_on_unbind='',
+                 vf_counts=None, vf_assigned=(), disable_vfs_on_unbind='',
                  fail_persistenced_start='0', extra_env=None):
         if work_dir is None:
             ctx = tempfile.TemporaryDirectory()
@@ -595,6 +600,19 @@ class InstallPrepareRollback(unittest.TestCase):
                 (pci_device / 'subsystem_device').write_text(f'{subsystem_device}\n')
                 if vf_counts and bdf in vf_counts:
                     (pci_device / 'sriov_numvfs').write_text(f'{vf_counts[bdf]}\n')
+                    for i in range(int(vf_counts[bdf])):
+                        vf_bdf = f'{bdf[:-1]}{i + 1}'
+                        vf_device = work / 'sys/bus/pci/devices' / vf_bdf
+                        vf_device.mkdir(parents=True, exist_ok=True)
+                        virtfn = pci_device / f'virtfn{i}'
+                        if not virtfn.is_symlink():
+                            virtfn.symlink_to(Path('..') / vf_bdf)
+                        if bdf in vf_assigned:
+                            vf_driver = work / 'sys/bus/pci/drivers/vfio-pci'
+                            vf_driver.mkdir(parents=True, exist_ok=True)
+                            driver_link = vf_device / 'driver'
+                            if not driver_link.is_symlink():
+                                driver_link.symlink_to('/sys/bus/pci/drivers/vfio-pci')
 
             for bdf in devices:
                 (driver / bdf).mkdir(parents=True)
@@ -2859,6 +2877,7 @@ class InstallPrepareRollback(unittest.TestCase):
                 persistenced_active='1',
                 aliases='0',
                 vf_counts={'0000:01:00.0': 2},
+                vf_assigned=('0000:01:00.0',),
                 disable_vfs_on_unbind='0000:01:00.0',
                 return_policy=True,
                 work_dir=work,
@@ -2895,8 +2914,11 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn(
                 'ABORT: the enabled VF count for 0000:01:00.0 changed since the '
-                'rollback snapshot: expected 2, found 0. Restore the snapshotted '
-                'VF configuration before retrying installation.',
+                'rollback snapshot: expected 2, found 0. The installer cannot '
+                'unbind a PF with unassigned SR-IOV VFs because the driver '
+                'disables them: restore the count and bind the VFs to a driver '
+                'before retrying, or disable all VFs and rerun with '
+                'RECONCILE_VF_COUNTS=1 to release the recorded count.',
                 proc.stderr,
             )
             self.assertNotIn('prepare:0000:01:00.0', events)
@@ -2928,13 +2950,252 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertIn('bind:0000:01:00.0', events)
             self.assertIn(
                 'ABORT: the enabled VF count for 0000:01:00.0 changed since the '
-                'rollback snapshot: expected 2, found 0. Restore the snapshotted '
-                'VF configuration before retrying installation.',
+                'rollback snapshot: expected 2, found 0. The installer cannot '
+                'unbind a PF with unassigned SR-IOV VFs because the driver '
+                'disables them: restore the count and bind the VFs to a driver '
+                'before retrying, or disable all VFs and rerun with '
+                'RECONCILE_VF_COUNTS=1 to release the recorded count.',
                 proc.stderr,
             )
             self.assertNotIn('prepare:0000:01:00.0', events)
             self.assertFalse([e for e in events if e.startswith('unbind:')])
             self.assertIn('vf|0000:01:00.0|2', snapshot.read_text())
+
+    def test_refuses_teardown_of_enabled_unassigned_vfs(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='1',
+                vf_counts={'0000:01:00.0': 2},
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: 0000:01:00.0 has 2 enabled unassigned SR-IOV VFs; the '
+                'driver disables unassigned VFs on unbind and the installer does '
+                'not recreate them. Disable them with \'echo 0 | sudo tee '
+                '/sys/bus/pci/devices/0000:01:00.0/sriov_numvfs\' and rerun, or '
+                'bind them to a driver before installation.',
+                proc.stderr,
+            )
+            self.assertFalse(
+                [e for e in events if e.startswith(('prepare:', 'unbind:'))]
+            )
+            self.assertFalse((work / 'persistenced-stopped').exists())
+            self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_assigned_vfs_survive_failed_unbind_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events = self.exercise(
+                devices=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                vf_counts={'0000:01:00.0': 2},
+                vf_assigned=('0000:01:00.0',),
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('bind:0000:01:00.0', events)
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'device-node-policy').exists())
+
+    def test_reconciles_retained_vf_count_when_operator_disabled_vfs(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            identity = '0x10de:0x1b06:0x10de:0x1040'
+            snapshot.write_text(
+                'version|1\n'
+                f'/dev/nvidia-rs-rmapi-gpu0|1000:1001:600|none|-|'
+                f'/sys/bus/pci/drivers/nvidia_rs/0000:01:00.0||'
+                f'0000:01:00.0|{identity}\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+                'vf|0000:01:00.0|2\n'
+            )
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='0',
+                aliases='0',
+                vf_counts={'0000:01:00.0': 0},
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+                extra_env={'RECONCILE_VF_COUNTS': '1'},
+                fail_prepare='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'note: reconciling the retained VF count for 0000:01:00.0 '
+                'from 2 to 0 (all VFs disabled).',
+                proc.stderr,
+            )
+            self.assertIn('prepare:0000:01:00.0', events)
+            self.assertIn('vf|0000:01:00.0|0', snapshot.read_text())
+
+    def test_retry_recovers_retained_binding_and_reconciles_disabled_vfs(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            identity = '0x10de:0x1b06:0x10de:0x1040'
+            snapshot.write_text(
+                'version|1\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+                'vf|0000:01:00.0|2\n'
+            )
+            proc, events, _, _ = self.exercise(
+                devices=(),
+                unbound_devices=('0000:01:00.0',),
+                aliases='0',
+                vf_counts={'0000:01:00.0': 0},
+                extra_env={
+                    'RECONCILE_VF_COUNTS': '1',
+                    'CONFIGURE_MODPROBE': '0',
+                    'CONFIGURE_UDEV': '0',
+                    'BIND_DEV_NODES': '0',
+                    'MODPROBE_FAIL': '1',
+                },
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('bind:0000:01:00.0', events)
+            self.assertIn(
+                'note: reconciling the retained VF count for 0000:01:00.0 '
+                'from 2 to 0 (all VFs disabled).',
+                proc.stderr,
+            )
+            self.assertIn('rmmod:nvidia_rs', events)
+
+    def test_restart_obligation_recorded_before_legacy_snapshot_rewrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            identity = '0x10de:0x1b06:0x10de:0x1040'
+            snapshot.write_text(
+                'version|1\n'
+                f'/dev/nvidia-rs-rmapi-gpu0|1000:1001:600|none|-|'
+                f'/sys/bus/pci/drivers/nvidia_rs/0000:01:00.0||'
+                f'0000:01:00.0|{identity}\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+                'persistenced|restart\n'
+            )
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='0',
+                aliases='0',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+                extra_env={'FAIL_PERSISTENCED_OBLIGATION': '1'},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: could not record the nvidia-persistenced restart '
+                'obligation at /work/persistenced-restart.',
+                proc.stderr,
+            )
+            self.assertIn('persistenced|restart', snapshot.read_text())
+            self.assertFalse(
+                [e for e in events if e.startswith(('prepare:', 'unbind:'))]
+            )
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='0',
+                aliases='0',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+                recreate_policy_nodes='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'device-node-policy').exists())
+            self.assertFalse((work / 'persistenced-restart').exists())
+
+    def test_restart_obligation_recorded_before_snapshot_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            identity = '0x10de:0x1b06:0x10de:0x1040'
+            snapshot.write_text(
+                'version|1\n'
+                f'/dev/nvidia-rs-rmapi-gpu0|1000:1001:600|none|-|'
+                f'/sys/bus/pci/drivers/nvidia_rs/0000:01:00.0||'
+                f'0000:01:00.0|{identity}\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+                'persistenced|restart\n'
+            )
+            proc, events, _, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='0',
+                aliases='0',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+                fail_snapshot_commit='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'ABORT: could not save the device-node policy snapshot.',
+                proc.stderr,
+            )
+            self.assertTrue((work / 'persistenced-restart').is_dir())
+            self.assertIn('persistenced|restart', snapshot.read_text())
+            self.assertFalse(
+                [e for e in events if e.startswith(('prepare:', 'unbind:'))]
+            )
+
+    def test_legacy_obligation_recorded_when_snapshot_write_is_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            (snapshot_dir / 'snapshot').write_text(
+                'version|1\npersistenced|restart\n'
+            )
+            settings = {
+                'CONFIGURE_MODPROBE': '0',
+                'CONFIGURE_UDEV': '0',
+                'BIND_DEV_NODES': '0',
+            }
+            proc, events, _, _ = self.exercise(
+                devices=(),
+                persistenced_active='0',
+                extra_env={**settings, 'MODPROBE_FAIL': '1'},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertTrue((work / 'persistenced-restart').is_dir())
+            self.assertNotIn('systemctl:start nvidia-persistenced', events)
+            self.reset_work_except_snapshot(work)
+            module_dir = work / 'sys/module/nvidia_rs'
+            module_dir.mkdir(parents=True)
+            (module_dir / 'srcversion').write_text('fixture\n')
+            proc, events, _, _ = self.exercise(
+                devices=(),
+                persistenced_active='0',
+                extra_env=settings,
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'device-node-policy').exists())
+            self.assertFalse((work / 'persistenced-restart').exists())
 
 
 if __name__ == '__main__':

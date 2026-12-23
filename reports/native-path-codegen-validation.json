@@ -31,11 +31,11 @@
       456
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      "nv_rs_codegen_audit::native_program::constants",
       408
     ],
     [
-      "nv_rs_codegen_audit::native_program::constants",
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
       408
     ],
     [
@@ -51,11 +51,11 @@
       344
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
       344
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       344
     ],
     [
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "d2b1d0cd6c18172017ee631380e459860ddf12097e2ae7b831ece71b56dbfedc",
+  "object_sha256": "e139c809a231cc21bd9e2f1e7bf34f2eb10fc1c7dcffee6ee25cce38c25b9f5b",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
