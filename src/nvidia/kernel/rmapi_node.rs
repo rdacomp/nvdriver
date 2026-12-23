@@ -4723,10 +4723,12 @@ unsafe fn update_live_telemetry_with_guard(
         };
         let eff_power_mw =
             hw_power_mw.or_else(|| (cached.power_mw != 0).then_some(cached.power_mw));
-        // Master's range for every chip; the GTX 1080 Ti keeps #530's narrower 5 W..350 W
-        // window, so a reading outside it still publishes 0 as before the restack.
-        let power_range_mw = if boost3_scope { 5_000..=350_000 } else { 100..=450_000 };
-        if let Some(mw) = eff_power_mw.filter(|mw| power_range_mw.contains(mw)) {
+        // Master's range for every chip; Boost 3.0 accepts the PMGR producer's full
+        // 5..=500 W plausible window so a supported 375/400 W configuration's readings
+        // (measured power can exceed the configured target) are not replaced with 0.
+        if let Some(mw) = eff_power_mw
+            .filter(|&mw| nv_rs_core::gpu::gp10x_boost3::measured_power_plausible(boost3_scope, mw))
+        {
             f.live_power_mw = mw;
         } else {
             f.live_power_mw = 0;

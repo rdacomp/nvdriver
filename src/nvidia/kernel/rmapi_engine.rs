@@ -17332,7 +17332,10 @@ mod tests {
             mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
             assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), expected);
             assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), wfi);
-            assert_eq!(eng.evict_ctx(0x100, 6, 0x10, instance), status::OK);
+            assert_eq!(
+                eng.evict_ctx(0x100, 6, 0x10, instance),
+                Eviction::disabled(status::OK)
+            );
             eng.clear_and_free();
         }
         // A TSG_PREEMPT word that cannot be read while polling is a failed access, not a timeout.
@@ -17344,7 +17347,15 @@ mod tests {
         let mut gv = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2100, 0), (0x259c, 0)]);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().latching_regs.push(0x2630));
         gv.arch_mode = EngineArchMode::VoltaGv100;
-        assert!(gv.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 2 }).is_some());
+        assert!(gv
+            .tracked_tsgs
+            .push(TsgTrack {
+                preempt_command: Some(0x0100_0000 | 6),
+                staged_command: None,
+                tsg_id: 6,
+                runlist: 2,
+            })
+            .is_some());
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
         let sched = || MOCK_PRAMIN.with(|m| m.borrow().as_ref().unwrap().plain_regs[&0x2630]);
         assert_eq!(sched(), 0);
@@ -17407,7 +17418,10 @@ mod tests {
         assert_eq!(eng.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
         assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), 0x1234_5000_0000_0005);
-        assert_eq!(eng.evict_ctx(0x100, 6, 0x10, instance), status::OK);
+        assert_eq!(
+                eng.evict_ctx(0x100, 6, 0x10, instance),
+                Eviction::disabled(status::OK)
+            );
         eng.clear_and_free();
         // A failed preempt write is not taken for a completed preempt (the poll would see the
         // pending bit clear), and an unreadable CCSR word fails the disable.

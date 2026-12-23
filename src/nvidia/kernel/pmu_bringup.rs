@@ -4087,7 +4087,7 @@ fn run_runtime_engines(
                                                                     Ok((before, after)) if before > after => {
                                                                         tick_aux.saved_idle_pcie_gen =
                                                                             Some(before);
-                                                                        regs.retain_gv100_idle_pcie_gen(before);
+                                                                        regs.retain_idle_pcie_gen(before);
                                                                     }
                                                                     Err(Some(prior))
                                                                         if prior
@@ -4098,7 +4098,7 @@ fn run_runtime_engines(
                                                                         // speed so wake/teardown restores it.
                                                                         tick_aux.saved_idle_pcie_gen =
                                                                             Some(prior);
-                                                                        regs.retain_gv100_idle_pcie_gen(prior);
+                                                                        regs.retain_idle_pcie_gen(prior);
                                                                     }
                                                                     _ => {}
                                                                 }
@@ -4123,7 +4123,7 @@ fn run_runtime_engines(
                                                             {
                                                                 if after >= orig_speed {
                                                                     tick_aux.saved_idle_pcie_gen = None;
-                                                                    regs.clear_retained_gv100_idle_pcie_gen();
+                                                                    regs.clear_retained_idle_pcie_gen();
                                                                 }
                                                             }
                                                         }
@@ -4336,7 +4336,7 @@ fn run_runtime_engines(
                                             {
                                                 if after >= orig_speed {
                                                     tick_aux.saved_idle_pcie_gen = None;
-                                                    regs.clear_retained_gv100_idle_pcie_gen();
+                                                    regs.clear_retained_idle_pcie_gen();
                                                 }
                                             }
                                         }
@@ -4871,7 +4871,7 @@ fn runtime_init_tick_aux(
         crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id, [0x140, 0, 0], xve_id);
     let live_mclk_khz = hbm_session.current_khz;
     let last_req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token(), vbios_vf);
-    let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
+    let saved_idle_pcie_gen = io.registers.retained_idle_pcie_gen();
     field!(io, tick_aux).write(TickAux {
         slow_tick_div: 0,
         wake_pending: false,
@@ -5457,13 +5457,13 @@ fn teardown_idle_pcie_gen(
             Ok((_, after)) if after >= orig_speed
         ) {
             *saved = None;
-            regs.clear_retained_gv100_idle_pcie_gen();
+            regs.clear_retained_idle_pcie_gen();
             return;
         }
     }
     // Preserve the retained target on `KernelGpu` for the next open or PCI removal retry,
     // and emit an explicit diagnostic note so the unconfirmed restore is never silent.
-    regs.retain_gv100_idle_pcie_gen(orig_speed);
+    regs.retain_idle_pcie_gen(orig_speed);
     notes.note(0x5043_0001, orig_speed as u32);
 }
 
