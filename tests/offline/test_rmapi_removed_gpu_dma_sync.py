@@ -34,12 +34,12 @@ typedef u64 dma_addr_t;
 #define DMA_ATTR_SKIP_CPU_SYNC 1ul
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
 struct device;
-struct scatterlist { int unused; };
+struct scatterlist { dma_addr_t addr; unsigned int len; };
 struct sg_table { struct scatterlist *sgl; unsigned int nents; };
 #define for_each_sgtable_dma_sg(sgt, sg, i) for ((i) = 0, (sg) = NULL; 0;)
-#define sg_dma_len(sg) 0
-#define sg_dma_address(sg) 0
-#define sg_next(sg) (sg)
+#define sg_dma_len(sg) ((sg)->len)
+#define sg_dma_address(sg) ((sg)->addr)
+#define sg_next(sg) ((sg) + 1)
 struct nv_rs_rmapi_dma_map {
     struct device *dev; u32 gpu_id; bool contiguous; u64 count; struct sg_table sgt; bool sg_mapped;
     u64 map_bytes; bool coherent; bool abandoned; bool gpu_removed; bool needs_sync; u64 *encoded; void *sg_pad_page;
@@ -94,6 +94,16 @@ int main(void)
     struct nv_rs_rmapi_dma_map bound = { .dev = &other, .gpu_id = 8, .count = 1, .encoded = encoded, .needs_sync = true };
     struct nv_rs_rmapi_dma_map abandoned = removed, direct = removed, to_device = removed, popped = removed;
     struct nv_rs_dma_sync_ctx ctx = { .offset = 0, .length = 4096 };
+
+    struct scatterlist segs[2] = { { 0x9000, 4096 }, { 0x1000, 4096 } };    /* a guard page, then the data */
+    struct nv_rs_rmapi_dma_map padded = { .dev = &gpu, .gpu_id = 7, .count = 1, .sg_mapped = true, .needs_sync = true,
+        .sgt = { segs, 2 }, .sg_pad_page = &page };
+
+    maps[0] = &padded;
+    bounce = 'p';
+    nv_rs_rmapi_stop_dev_dma_syncs(&gpu);
+    assert(page == 'p' && syncs == 1 && padded.gpu_removed);    /* the data page, not the guard page */
+    syncs = 0;
 
     abandoned.abandoned = true; direct.needs_sync = false; to_device.dir = DMA_TO_DEVICE;
     abandoned.encoded = direct.encoded = to_device.encoded = popped.encoded = poison;

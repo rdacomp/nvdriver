@@ -6519,7 +6519,8 @@ void nv_rs_rmapi_stop_dev_dma_syncs(struct device *dev)
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     for (idx = 0; idx < nv_rs_dma_reg_slot_len(); idx++) {
-        const struct nv_rs_dma_sync_ctx whole = { .length = U64_MAX, .dir = DMA_BIDIRECTIONAL };
+        /* room for the guard page a scatterlist walk adds to the length */
+        const struct nv_rs_dma_sync_ctx whole = { .length = U64_MAX - PAGE_SIZE, .dir = DMA_BIDIRECTIONAL };
         struct nv_rs_rmapi_dma_map *dm;
         void *map_dev, *entry;
 

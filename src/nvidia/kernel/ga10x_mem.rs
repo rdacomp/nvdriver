@@ -1097,7 +1097,7 @@ impl Ga10xMem {
                 self.int_used += 0x1000;
                 self.int_peak = self.int_peak.max(self.int_used);
                 let pa = self.int_floor + ((i as u64) << 12);
-                if self.fill(pa, 0, 0x1000).is_err() {
+                if self.fill(pa, 0, 0x1000).is_err() || self.flush_vram_writes().is_err() {
                     self.free(pa, 0x1000);
                     return None;
                 }
@@ -3496,6 +3496,17 @@ mod zero_fb_tests {
         }
         assert_eq!(mem.alloc_pt(), None);
         mem.free(top - 0x5000, 0x1000);
+        // a zeroing that cannot be flushed hands out no page and keeps none
+        let used = mem.int_used;
+        mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
+        let pci = core::mem::replace(&mut mem.regs.0, core::ptr::null_mut());
+        super::test_regs::with_regs(|| {
+            super::test_regs::set_stuck(fw::UFLUSH_FB_FLUSH);
+            assert_eq!(mem.alloc_pt(), None);
+        });
+        mem.regs.0 = pci;
+        mem.flush_mode = fw::SysmembarFlush::GspControl;
+        assert_eq!(mem.int_used, used);
         assert_eq!(mem.alloc_pt(), Some(top - 0x5000));
         mem.free(top - (70 << 12), 70 << 12);
         assert_eq!(mem.int_used, free);
