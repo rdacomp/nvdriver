@@ -5852,7 +5852,7 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
         };
         if close {
             let slot = &mut table.as_mut_slice()[idx];
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, false, false);
         }
     }
     status::OK

@@ -6442,7 +6442,9 @@ impl LiveEngine {
     /// code and not to a latched `VALID` fault [O]. Pascal and Volta keep the word as read.
     fn hub_mmu_fault_status(&self) -> Option<u32> {
         let status = self.rd32(0x10_0e60);
-        (!(self.arch_mode.is_maxwell() && is_pri_fault_word(status))).then_some(status)
+        let pri_absent = (self.arch_mode.is_maxwell() || self.arch_mode.is_pascal())
+            && is_pri_fault_word(status);
+        (!pri_absent).then_some(status)
     }
 
     /// [`Self::clear_pfifo_pbdma_intrs`] that drops pending MMU faults unreported: for teardown,
@@ -9916,10 +9918,7 @@ impl LiveEngine {
                     }
                 }
             }
-            if self
-                .hub_mmu_fault_status()
-                .is_some_and(|fstat| fstat != 0 && fstat != u32::MAX)
-            {
+            if self.read_pri_register(0x10_0e60).is_some_and(|f| f != 0) {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
         }
@@ -10024,7 +10023,7 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         if cancel_mmu_faults {
-            if self.hub_mmu_fault_status().is_some_and(|fstat| fstat != 0) {
+            if self.read_pri_register(0x10_0e60).is_some_and(|f| f != 0) {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
             // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
@@ -28724,6 +28723,7 @@ mod tests {
         let mut eng = LiveEngine::new();
         eng.pci = mock.pci();
         mock.with(|m| {
+            m.plain_regs.insert(nv_rs_core::fifo::init::PBDMA_COUNT_REG as u64, 14);
             for p in 4..14u64 {
                 m.pri_error_reads.insert(0x4_0108 + p * 0x2000, 0xbadf_1100);
                 m.pri_error_reads.insert(0x4_0148 + p * 0x2000, 0xbadf_1100);
@@ -29090,6 +29090,7 @@ mod tests {
         assert_eq!(status_words[..2], [0x4_8108, 0x4_8148]);
         assert_eq!(status_words[18..], [0x5_a108, 0x5_a148]);
         mock.with(|m| {
+            m.plain_regs.insert(nv_rs_core::fifo::init::PBDMA_COUNT_REG as u64, 14);
             for &register in &status_words {
                 m.pri_error_reads.insert(register, P40_WORD);
             }

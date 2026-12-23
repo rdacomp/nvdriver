@@ -24,7 +24,19 @@ FIXTURE = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+#define GFP_KERNEL 0
+static void *kzalloc(size_t size, int flags)
+{
+    (void)flags;
+    return calloc(1, size);
+}
+static void kfree(void *ptr)
+{
+    free(ptr);
+}
 
 struct mutex {
     bool locked;
@@ -80,6 +92,15 @@ struct nv_rs_pci {
     void (*on_power_get)(struct nv_rs_pci *pci);
     void (*on_power_put)(struct nv_rs_pci *pci);
     struct task_struct *pm_resuming_rt_task;
+};
+
+struct nv_rs_pci_pm_hold {
+    struct nv_rs_pci *pci;
+    bool active;
+};
+
+struct nv_rs_gpu_open_file {
+    struct nv_rs_pci_pm_hold pm_hold;
 };
 
 struct nv_rs_gpu_owner {
@@ -293,6 +314,25 @@ static void nv_rs_pci_power_put(struct nv_rs_pci *pci)
     pci->power_refs--;
 }
 
+static int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *pci, struct nv_rs_pci_pm_hold *hold)
+{
+    int err = nv_rs_pci_power_get(pci);
+    if (err)
+        return err;
+    hold->pci = pci;
+    hold->active = true;
+    return 0;
+}
+
+static void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold)
+{
+    if (hold && hold->active && hold->pci) {
+        nv_rs_pci_power_put(hold->pci);
+        hold->active = false;
+        hold->pci = NULL;
+    }
+}
+
 static void nv_rs_open_trace(const char *where) { (void)where; }
 
 /* Models nv_rs_gpu_first_open() -> lease.with_open_power() -> nv_rs_pci_power_get(). */
@@ -364,7 +404,10 @@ static int call_open_gpu(struct nv_rs_gpu_owner *owner)
 {
     struct inode inode = { 0 };
     struct file file = { .private_data = owner ? &owner->open_device : NULL };
-    return open_gpu(&inode, &file);
+    int error = open_gpu(&inode, &file);
+    if (!error)
+        release_gpu(&inode, &file);
+    return error;
 }
 
 static int hook_verify_startup_excluded(struct nv_rs_gpu_owner *owner)
@@ -390,7 +433,7 @@ static void hook_verify_diag_unlocked_before_outer_power_put(struct nv_rs_pci *p
 static int hook_verify_non_gp107_first_open(struct nv_rs_gpu_owner *owner)
 {
     assert(owner->diagnostic_open.locked);
-    assert(owner->pci->power_refs == 1); /* only from with_open_power */
+    assert(owner->pci->power_refs == 2); /* open_gpu's pm_hold and with_open_power */
     return 0;
 }
 
@@ -597,13 +640,13 @@ int main(void)
     assert(!owner.diagnostic_open.locked && !owner.runtime_lock.locked);
     assert(pci.power_refs == 0 && pci.refs == 1);
 
-    /* 7. Non-GP107 behaviour is unchanged: open_gpu() does not acquire a power
-     * reference ahead of diagnostic_open. */
+    /* 7. Non-GP107 boards use the shared pm_hold path: one power reference
+     * across diagnostic_open, plus with_open_power when first-open runs. */
     reset_state(&owner, &pci);
     owner.gp107 = false;
     owner.runtime_started = true;
     assert(call_open_gpu(&owner) == 0);
-    assert(pci.power_get_calls == 0);
+    assert(pci.power_get_calls == 1);
     assert(g_first_open_calls == 0);
     assert(!owner.diagnostic_open.locked);
     assert(pci.power_refs == 0 && pci.refs == 1);
@@ -612,7 +655,7 @@ int main(void)
     owner.gp107 = false;
     owner.diagnostic_open.locked = true;
     assert(call_open_gpu(&owner) == -EBUSY);
-    assert(pci.power_get_calls == 0);
+    assert(pci.power_get_calls == 1);
     assert(pci.power_refs == 0 && pci.refs == 1);
     owner.diagnostic_open.locked = false;
 
@@ -621,7 +664,7 @@ int main(void)
     g_first_open_hook = hook_verify_non_gp107_first_open;
     assert(call_open_gpu(&owner) == 0);
     assert(g_first_open_calls == 1);
-    assert(pci.power_get_calls == 1);
+    assert(pci.power_get_calls == 2);
     assert(!owner.diagnostic_open.locked);
     assert(pci.power_refs == 0 && pci.refs == 1);
 
@@ -641,6 +684,7 @@ class Gp107DiagnosticOpenPmTest(unittest.TestCase):
             extract_function(source, "bool", "nv_rs_gpu_owner_runtime_stop_pending"),
             extract_function(source, "int", "open_gpu_locked"),
             extract_function(source, "int", "open_gpu"),
+            extract_function(source, "int", "release_gpu"),
         ))
         out = ROOT / "target/pci-bridge"
         out.mkdir(parents=True, exist_ok=True)

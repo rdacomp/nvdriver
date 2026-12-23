@@ -277,7 +277,10 @@ fn prepare(
     .map_err(StartError::Init)?;
     // NVIDIA's _nv052304rm programs an inclusive 0x23ff_ffff limit on GP107
     // for the PMU instance. The shared image builder uses the GR VA limit.
-    tables.bytes_mut()[0x208..0x210].copy_from_slice(&pmu_bar2::VA_LIMIT.to_le_bytes());
+    nv_rs_core::le::idx::copy(
+        &mut tables.bytes_mut()[0x208..0x210],
+        &pmu_bar2::VA_LIMIT.to_le_bytes(),
+    );
 
     // Remove any previous framebuffer contents, including the INIT slot, before
     // a Falcon can use this instance. The caller already saved these pages.
@@ -417,6 +420,10 @@ struct ClockHardware {
     /// `deep_idle_fallback` or `deep_idle_divider`); `baseline` still holds the
     /// boot point.
     deep_idle: bool,
+    /// The verified deep park left the logic rail below the boot baseline and
+    /// still owns that rail; cleared when a wake raises the rail to the boosted
+    /// point or the baseline restore completes.
+    deep_rail_lowered: bool,
     /// A descending FLL request may have left the clocks below the boot
     /// baseline: the next baseline restore uses the ascending order until a
     /// verified baseline request clears this upward-recovery obligation.
@@ -1252,13 +1259,14 @@ impl BoardGroups {
     }
 
     fn board_rom_size(header: &[u8], device: u16) -> Result<usize, i32> {
-        if header.get(..2) != Some(&[0x55, 0xaa]) {
+        let magic = header.get(..2).ok_or(-22)?;
+        if !nv_rs_core::le::idx::eq(magic, &[0x55, 0xaa]) {
             return Err(-22);
         }
         let offset = header.get(0x18..0x1a).ok_or(-22)?;
         let offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
         let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
-        if pcir[..6] != *b"PCIR\xde\x10"
+        if !nv_rs_core::le::idx::eq(&pcir[..6], b"PCIR\xde\x10")
             || u16::from_le_bytes([pcir[6], pcir[7]]) != device
             || pcir[0x14] != 0
         {
@@ -3382,6 +3390,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).deep_idle_divider).write(deep_idle_divider);
             core::ptr::addr_of_mut!((*hardware).host_divider_parked).write(false);
             core::ptr::addr_of_mut!((*hardware).deep_idle).write(false);
+            core::ptr::addr_of_mut!((*hardware).deep_rail_lowered).write(false);
             core::ptr::addr_of_mut!((*hardware).upward_restore_pending).write(false);
             core::ptr::addr_of_mut!((*hardware).park_resume).write(None);
             core::ptr::addr_of_mut!((*hardware).deep_idle_notes_logged).write(false);
@@ -3565,16 +3574,20 @@ impl FailedParkState {
 }
 
 /// Whether `restore_gp102` raises the baseline rail before the delegated MCLK
-/// and clock restore. The early voltage-before-frequency raise applies only to
-/// an unlatched restore from a parked host divider: a latched MCLK failure makes
-/// the delegated restore reject with INVALID_STATE before touching hardware, so
-/// the latch's prohibition on rail transitions wins.
+/// and clock restore. The early voltage-before-frequency raise applies to an
+/// unlatched restore from a park that left the rail below the baseline: either
+/// a parked host divider or a verified lower-rail FLL-only park. A latched MCLK
+/// failure makes the delegated restore reject with INVALID_STATE before touching
+/// hardware, so the latch's prohibition on rail transitions wins.
 const fn early_baseline_rail_restore(
     restoring_from_deep: bool,
     host_divider_parked: bool,
+    deep_rail_lowered: bool,
     mclk_restore_failed: bool,
 ) -> bool {
-    restoring_from_deep && host_divider_parked && !mclk_restore_failed
+    restoring_from_deep
+        && (host_divider_parked || deep_rail_lowered)
+        && !mclk_restore_failed
 }
 
 /// Whether the baseline FLL restore must use the ascending order: the FLLs are
@@ -4440,6 +4453,8 @@ impl ClockHardware {
                 };
                 let active = record.finish_divider(target, self.baseline.rail, outcome);
                 record.apply(self);
+                self.deep_rail_lowered =
+                    self.current.rail.target_uv < self.baseline.rail.target_uv;
                 Ok(Some(active?))
             }
             Err(status) => {
@@ -4520,6 +4535,8 @@ impl ClockHardware {
                         let outcome = self.try_park_host_divider(io, transport);
                         let active = record.finish_divider(fallback, self.baseline.rail, outcome);
                         record.apply(self);
+                        self.deep_rail_lowered =
+                            self.current.rail.target_uv < self.baseline.rail.target_uv;
                         return Ok(Some(active?));
                     }
                 }
@@ -4937,6 +4954,9 @@ impl ClockHardware {
             )?;
             io.note(0x4c47_01a7, raised);
             io.note(0x4c47_01aa, 1);
+            // The boosted rail is applied: a partially completed boosted wake
+            // must not let restore_gp102 lower it back to the baseline.
+            self.deep_rail_lowered = false;
             if self.host_divider_parked {
                 // The rail is above the park's value: the faster non-FLL clock
                 // can come back before the FLLs rise.
@@ -4967,6 +4987,7 @@ impl ClockHardware {
             &mut self.deep_idle,
             &mut self.upward_restore_pending,
         );
+        self.deep_rail_lowered = false;
         if mclk_p0 {
             // An untouched failure leaves `mclk_restore_failed` clear, so this restore
             // lowers the core clocks and the rail again; a touched one refuses to, and the
@@ -5217,6 +5238,7 @@ impl ClockHardware {
         if early_baseline_rail_restore(
             restoring_from_deep,
             self.host_divider_parked,
+            self.deep_rail_lowered,
             self.mclk_restore_failed,
         ) {
             BoardGroups::raise_baseline_rail(
@@ -5277,6 +5299,7 @@ impl ClockHardware {
             // below leaves a pending video rollback for the worker to retry.
             self.current = self.baseline;
             self.deep_idle = false;
+            self.deep_rail_lowered = false;
             self.upward_restore_pending = false;
             self.restore_video_client(io_ref, transport_ref)?;
             if self.host_divider_parked {
@@ -8306,17 +8329,49 @@ mod tests {
     }
 
     #[test]
-    fn latched_mclk_failure_skips_the_early_divider_rail_raise() {
+    fn early_baseline_rail_restore_covers_lower_rail_parks_and_the_mclk_latch() {
         assert!(
-            early_baseline_rail_restore(true, true, false),
+            early_baseline_rail_restore(true, true, false, false),
             "an unlatched divider park still raises the baseline rail before the FLLs"
         );
         assert!(
-            !early_baseline_rail_restore(true, true, true),
+            early_baseline_rail_restore(true, false, true, false),
+            "a verified lower-rail FLL-only park raises the baseline rail before the FLLs"
+        );
+        assert!(
+            !early_baseline_rail_restore(true, true, false, true),
             "a latched MCLK failure leaves the delegated restore to reject without a rail transition"
         );
-        assert!(!early_baseline_rail_restore(false, true, false));
-        assert!(!early_baseline_rail_restore(true, false, false));
+        assert!(
+            !early_baseline_rail_restore(true, false, true, true),
+            "a latched MCLK failure also skips the lower-rail FLL-only raise"
+        );
+        assert!(!early_baseline_rail_restore(false, true, false, false));
+        assert!(!early_baseline_rail_restore(false, false, true, false));
+        assert!(!early_baseline_rail_restore(true, false, false, false));
+        let source = include_str!("gp107_pmu.rs");
+        let restore = source
+            .split_once("fn restore_gp102(")
+            .and_then(|(_, rest)| rest.split_once("\n    fn "))
+            .map(|(rest, _)| rest)
+            .expect("restore_gp102 body");
+        assert!(
+            restore.contains("self.deep_rail_lowered,"),
+            "restore_gp102 passes the verified lower-rail park to the early raise"
+        );
+        assert!(
+            restore.contains("self.deep_rail_lowered = false;"),
+            "a completed baseline restore clears the lower-rail park marker"
+        );
+        let raised = source
+            .split_once("fn raise_to(")
+            .and_then(|(_, rest)| rest.split_once("\n    fn "))
+            .map(|(rest, _)| rest)
+            .expect("raise_to body");
+        assert!(
+            raised.contains("self.deep_rail_lowered = false;"),
+            "raising the boosted rail clears the lower-rail park protection"
+        );
     }
 
     #[test]

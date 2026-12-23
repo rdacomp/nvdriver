@@ -242,7 +242,7 @@ impl<'a> AcrFirmware<'a> {
         let output = self.copy_signed_image(debug_device, output)?;
         let descriptor = &mut output[offset..descriptor_end];
         for (offset, value) in fields {
-            descriptor[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::copy(&mut descriptor[offset..offset + 4], &value.to_le_bytes());
         }
         Ok(())
     }
@@ -309,7 +309,7 @@ impl<'a> AcrFirmware<'a> {
             return Err(Error::Firmware);
         }
         for word in output.as_chunks_mut::<4>().0 {
-            word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
+            crate::le::idx::copy(word, &core::hint::black_box(0u32).to_le_bytes());
         }
         for (offset, value) in [
             (32, 1),
@@ -323,7 +323,7 @@ impl<'a> AcrFirmware<'a> {
             (68, (data_address >> 32) as u32),
             (72, self.dmem.end - self.dmem.start),
         ] {
-            output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::copy(&mut output[offset..offset + 4], &value.to_le_bytes());
         }
         Ok(())
     }
@@ -356,8 +356,8 @@ pub enum BootstrapReplyError {
 /// Nouveau Linux v6.8 include/nvfw/sec2.h and nvkm/falcon/cmdq.c.
 pub fn bootstrap_command(falcon: GraphicsFalcon, sequence: u8) -> [u8; 16] {
     let mut command = [0; 16];
-    command[..4].copy_from_slice(&[8, 16, 3, sequence]);
-    command[12..].copy_from_slice(&falcon.id().to_le_bytes());
+    crate::le::idx::copy(&mut command[..4], &[8, 16, 3, sequence]);
+    crate::le::idx::copy(&mut command[12..], &falcon.id().to_le_bytes());
     command
 }
 

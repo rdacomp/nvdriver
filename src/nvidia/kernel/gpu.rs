@@ -1005,6 +1005,12 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
+    #[cfg(test)]
+    pub(crate) fn retained_gv100_idle_pcie_gen(
+        &self,
+    ) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+        self.retained_idle_pcie_gen()
+    }
     pub(crate) fn retained_idle_pcie_gen(
         &self,
     ) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
@@ -2917,10 +2923,15 @@ mod pm_tests {
             );
             assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), PCIE_RESTORE_INCOMPLETE);
 
-            // Once the link reads back at the saved target, the retry clears it.
+            // Once the link reads back at the saved target and the PEX command
+            // has completed, the retry clears it.
             fixture_mmio_set(
                 u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
                 (16 << 20) | (3 << 16),
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_PEX_LINK_CONTROL),
+                0,
             );
             assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), 0);
             assert_eq!((*raw).retained_idle_pcie_gen.get(), None);

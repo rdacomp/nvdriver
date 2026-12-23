@@ -19,43 +19,39 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      616
+      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
+      712
     ],
     [
-      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      600
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
+      504
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
       456
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
-      408
-    ],
-    [
       "nv_rs_codegen_audit::native_program::constants",
       408
-    ],
-    [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
-      392
     ],
     [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       376
     ],
     [
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      360
+    ],
+    [
       "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       344
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
       344
     ],
     [
@@ -67,19 +63,15 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
-      312
-    ],
-    [
       "nv_rs_codegen_audit::ga10x_kchan::channel",
       312
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
-      296
+      "nv_rs_codegen_audit::native_program::qmd",
+      312
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push_with",
       296
     ],
     [
@@ -87,11 +79,19 @@
       296
     ],
     [
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
+      280
+    ],
+    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
+      280
+    ],
+    [
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
       280
     ]
   ],
-  "object_sha256": "07a9cfeced2d2bf56dd0f306905f00c27de5970b88ce7836bc1e8770cccc1fdf",
+  "object_sha256": "66e706455eef1487092c187a336117edf5cb27d4abe85a9f39ad2a9d05ce45b0",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
