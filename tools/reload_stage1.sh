@@ -212,7 +212,7 @@ if [ -n "${STUCK_NV}" ]; then
 fi
 
 # The chip's cold-boot ucodes (nv_rs_boot_ucode_ok), before GDM stops and stock nvidia is unbound.
-nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${DRIVER_VER}" "${REPO_ROOT}" "cutting over the live desktop" || exit 1
+nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${DRIVER_VER}" "${REPO_ROOT}" "cutting over the live desktop" "${RS_KO}" || exit 1
 MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${DRIVER_VER}" "${PCI_BDF}")"
 if [ -n "${MISSING_RELEASE_FW}" ]; then
     echo "error: GSP-RM ${DRIVER_VER} firmware not usable under /lib/firmware:${MISSING_RELEASE_FW} (installed by the ${DRIVER_VER} driver itself)" >&2

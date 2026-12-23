@@ -3,4 +3,6 @@
 #define NV_RS_PROFILES_H
 /* The releases of the driver profiles compiled into src/nvidia/src/profile.rs, oldest first. */
 #define NV_RS_PROFILES "615.71.09 620.73.04 620.85.02 621.73.03"
+/* The chip families each of them boots (DriverProfile::boots). */
+#define NV_RS_PROFILE_CHIPS "615.71.09:ad10x,tu10x 620.73.04:ad10x,tu10x,gb20x 620.85.02:ad10x,tu10x 621.73.03:ad10x,tu10x"
 #endif

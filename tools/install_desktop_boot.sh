@@ -154,7 +154,8 @@ fi
 # desktop entry stays offered while the operator fixes it: the chip's cold-boot ucodes, the release's GSP-RM firmware,
 # and the target kernel's image and initramfs, which the entries name (Debian/Ubuntu: initrd.img-KVER; the generic
 # path also takes initramfs-KVER.img).
-nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${NV_RS_RELEASE}" "${REPO_ROOT}" "withdrawing the desktop entries" || exit 1
+nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${NV_RS_RELEASE}" "${REPO_ROOT}" "withdrawing the desktop entries" \
+    "${STAGE}/nvidia_rs.ko" || exit 1
 # After the check above: installing a driver profile's GSP-RM firmware does not help a chip that profile does not boot.
 MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${PCI_BDF}")"
 if [ -n "${MISSING_RELEASE_FW}" ]; then

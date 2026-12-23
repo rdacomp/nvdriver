@@ -27,6 +27,7 @@ grub-set-default() { :; }
 modinfo() {
     case "$*" in
         *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
+        *"-F nv_rs_profile_chips"*) echo "615.71.09:ad10x,tu10x" ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo "${STOCK_DEPENDS:-}" ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -132,10 +133,6 @@ class DesktopInstallRetryTests(unittest.TestCase):
                     (work / "firmware" / "nvidia" / "ad102" / "gsp" / name).touch()
             for script in ("install_desktop_boot.sh", "desktop_release.sh"):
                 shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
-            # nv_rs_gmcapi_admits reads the release's profile facts
-            profile = Path("analysis/driver-profiles") / RELEASE
-            (work / profile).mkdir(parents=True)
-            shutil.copyfile(ROOT / profile / "facts.json", work / profile / "facts.json")
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
             (work / "etc/default/grub").write_text(f'GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX="{grub_cmdline}"\n')
@@ -251,11 +248,11 @@ class DesktopInstallRetryTests(unittest.TestCase):
 
     def test_a_chip_the_profile_does_not_boot_is_refused_before_its_firmware_is_asked_for(self):
         # Under 615.71.09 neither GA100 nor a pre-Turing GPU boots: installing the missing firmware would not help.
-        for device in ("0x20b0", "0x1b80"):
+        for device, family in (("0x20b0", "ga100"), ("0x1b80", "other")):
             with self.subTest(device=device):
                 result, ops, menu = self.retry(device=device, firmware=False)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("cannot boot under driver release 615.71.09", result.stderr)
+                self.assertIn(f"cannot boot a GPU of family {family} under driver release 615.71.09", result.stderr)
                 self.assertNotIn("firmware not usable", result.stderr)
                 self.assertEqual(ops, [], ops)
                 self.assertIn("nv_rs_desktop=stage2", menu)

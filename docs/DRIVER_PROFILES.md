@@ -216,8 +216,9 @@ profile release until `generate` runs again. `make modeset-bridge` and
 them and not for the desktop scripts (rustc does not compile it). The registry says what a build of the checkout
 has; the module that is installed or loaded may come from another build. `generate` therefore also writes
 `kernel-open/nvidia/nv-rs-profiles.h`, which `nvidia_rs.ko` states as `modinfo -F nv_rs_profiles` (the compiled-in
-releases, oldest first), and install and reload refuse a staged `nvidia_rs.ko` that does not list the release before
-they change anything. Build the bridge for the release first
+releases, oldest first) and `modinfo -F nv_rs_profile_chips` (the chip families each of them boots), and install and
+reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, before they
+change anything. Build the bridge for the release first
 (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
 (`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
 

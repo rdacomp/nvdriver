@@ -370,6 +370,26 @@ const TU104: BootId = BootId::decode(0, 0x164 << 20);
 const GB202: BootId = BootId::decode(0, 0x1b2 << 20);
 const GR100: BootId = BootId::decode(0, 0x1c0 << 20);
 
+/// `modinfo -F nv_rs_profile_chips`, by which the desktop scripts refuse a GPU before they stop the desktop, says of
+/// each profile what [`DriverProfile::boots`] does at first open.
+#[test]
+fn the_stated_chips_are_the_ones_each_profile_boots() {
+    let header = include_str!("../../../kernel-open/nvidia/nv-rs-profiles.h");
+    let (_, line) = header.split_once("NV_RS_PROFILE_CHIPS \"").unwrap();
+    let stated = line.split('"').next().unwrap();
+    let ad102 = BootId::decode(0, 0x192 << 20);
+    let profiles = crate::profile::PROFILES;
+    assert_eq!(stated.split(' ').count(), profiles.len());
+    for (entry, p) in stated.split(' ').zip(profiles) {
+        let (version, chips) = entry.split_once(':').unwrap();
+        assert_eq!(version, p.version);
+        for (name, boot) in [("ad10x", ad102), ("tu10x", TU104), ("gb20x", GB202)] {
+            let says = chips.split(',').any(|c| c == name);
+            assert_eq!(says, p.boots(&boot), "{version} {name}");
+        }
+    }
+}
+
 /// GB20x boots only under a profile with GB20x FMC names and a usable FMC layout (ga10x_gsp.rs `init`): starting
 /// from the admitted 620.73.04 firmware and layout, clearing any one of the three refuses it.
 #[test]
