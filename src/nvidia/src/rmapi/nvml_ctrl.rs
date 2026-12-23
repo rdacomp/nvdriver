@@ -2842,17 +2842,11 @@ pub fn read_prom_vbios_thermal_channel_into(
     const THERMAL_CHANNEL_TOKEN_SLOT: u32 = 0x48;
     const THERMAL_CHANNEL_ADJ_TOKEN_SLOT: u32 = 0x4c;
 
-    let Some((perf_token_ptr, perf_token_size, image0_end, expansion_delta)) =
-        prom_bit_perf_v2_token(&mut rd32)
+    let Some((perf_token_ptr, image0_end, expansion_delta)) =
+        prom_bit_perf_v2_token(&mut rd32, THERMAL_CHANNEL_TOKEN_SLOT + 4)
     else {
         return false;
     };
-    if perf_token_ptr == 0
-        || perf_token_size < THERMAL_CHANNEL_TOKEN_SLOT + 4
-        || PROM_BYTES - perf_token_ptr < THERMAL_CHANNEL_TOKEN_SLOT + 4
-    {
-        return false;
-    }
 
     let raw = prom_u32(&mut rd32, perf_token_ptr + THERMAL_CHANNEL_TOKEN_SLOT);
     if raw == 0 {
@@ -2930,12 +2924,13 @@ pub fn read_prom_vbios_thermal_channel_into(
 
     // Apply Thermal Channel Adjustment Table v1.0 (`BIT 'P'` v2 slot `0x4c` -> `_nv000261rm`)
     // when present; absent/zero slot returns `NV_ERR_NOT_SUPPORTED` which `_nv059427rm` accepts.
-    if perf_token_size >= THERMAL_CHANNEL_ADJ_TOKEN_SLOT + 4
-        && PROM_BYTES - perf_token_ptr >= THERMAL_CHANNEL_ADJ_TOKEN_SLOT + 4
+    if let Some((adj_tok_ptr, adj_image0_end, adj_expansion_delta)) =
+        prom_bit_perf_v2_token(&mut rd32, THERMAL_CHANNEL_ADJ_TOKEN_SLOT + 4)
     {
-        let raw_adj = prom_u32(&mut rd32, perf_token_ptr + THERMAL_CHANNEL_ADJ_TOKEN_SLOT);
+        let raw_adj = prom_u32(&mut rd32, adj_tok_ptr + THERMAL_CHANNEL_ADJ_TOKEN_SLOT);
         if raw_adj != 0 {
-            let Some(adj_ptr) = adjust_prom_ptr(raw_adj, image0_end, expansion_delta) else {
+            let Some(adj_ptr) = adjust_prom_ptr(raw_adj, adj_image0_end, adj_expansion_delta)
+            else {
                 reset_vbios_thermal_channel(out);
                 return false;
             };
@@ -10444,7 +10439,7 @@ mod tests {
                 }
             })
         };
-        let _ = prom_perf_tables(&mut |addr| rd_c_fail(&mut acpi_cache, addr));
+        let _ = prom_perf_tables(&mut |addr| rd_c_fail(&mut acpi_cache, addr), 0x4c);
         assert!(acpi_cache.take_read_failure());
         let mut ch_c_fail = VbiosThermalChannel::EMPTY;
         assert!(read_prom_vbios_thermal_channel_into(
