@@ -42,8 +42,8 @@ class LibOS2Split(unittest.TestCase):
 class Capture(unittest.TestCase):
     """The driver copies into a wrapped mirror between the chunks of one read."""
 
-    def capture(self, change, put=None):
-        cap, qwords = 64, [v for ts in range(1, 41) for v in (SITE, ts)]
+    def capture(self, change, put=None, qwords=None):
+        cap, qwords = 64, qwords or [v for ts in range(1, 41) for v in (SITE, ts)]
 
         def stream(qwords, put=None):
             body = ring(cap, qwords)
@@ -53,15 +53,16 @@ class Capture(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as f:
             f.write(stream(qwords))
             f.flush()
-            real = os.pread
+            real, reads = g._read_all, []
 
-            def pread(*args):  # the first re-read of `put` comes after the slots
-                if change:
+            def read_all(stream_file):
+                if change and reads:  # between the two reads
                     with open(f.name, "r+b") as w:
                         w.write(stream(change(qwords), put))
-                return real(*args)
+                reads.append(real(stream_file))
+                return reads[-1]
 
-            with unittest.mock.patch.object(g.os, "pread", pread):
+            with unittest.mock.patch.object(g, "_read_all", read_all):
                 data = g.capture(f.name)
             return data == stream(qwords), [r[0] for _, body, lost in g.rings(data) for r in g.records(body, lost)]
 
@@ -89,6 +90,14 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.capture(lambda q: q, put=0), (False, []))
         for n in (0, 5, 40, 45):  # `put` below the old one, the same, and past it
             self.assertEqual(self.capture(lambda q: [v for ts in range(n) for v in (SITE, 900 + ts)]), (False, []))
+
+
+    def test_a_boot_between_two_chunks_of_the_first_read_is_found(self):
+        # `put` and the newest timestamp are the new boot's in both reads; the oldest chunk holds the old boot's slots
+        new = [v for ts in range(1, 21) for v in (700 + ts, SITE, ts)]
+        mixed = [666] + new[1:]
+        same, got = self.capture(lambda _: new, qwords=mixed)
+        self.assertEqual((same, got), (False, list(range(2, 21))))
 
 
 class LibOS3Walk(unittest.TestCase):

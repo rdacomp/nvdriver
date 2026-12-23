@@ -58,30 +58,35 @@ def rings(data):
         raise TruncatedRing(f"trailing {len(data) - off} bytes are not a complete ring")
 
 
+def _read_all(f):
+    return b"".join(iter(lambda: f.read(1 << 20), b""))
+
+
 def capture(path):
-    """The stream in `path`. debugfs serves it in chunks and the driver goes on copying between them, so each ring's
-    `put` is read again at the end: slots refilled since are marked lost, all of them if GSP-RM booted again. A saved
-    capture does not change and comes back as it is, and so does a pipe, which cannot be read twice."""
+    """The stream in `path`. debugfs serves it in chunks and the driver goes on copying between them, so it is read
+    twice: a slot that differs the second time is marked lost, which also finds a GSP-RM boot between two chunks of the
+    first read, and so are the slots refilled since each ring's `put` was read. A saved capture does not change and
+    comes back as it is, and so does a pipe, which cannot be read twice."""
     with open(path, "rb", buffering=0) as f:
-        data = bytearray()
-        while chunk := f.read(1 << 20):
-            data += chunk
-        off = 0 if f.seekable() else len(data)
-        while off + 32 <= len(data):
-            size, _, put = struct.unpack_from("<QQQ", data, off + 8)
-            ring, cap = off + 24, (size >> 3) - 1
-            off = ring + size
-            if cap <= 0 or not put or off > len(data):
-                continue
-            at = lambda i: ring + 8 * (1 + i % cap)
-            now, newest = os.pread(f.fileno(), 8, ring), os.pread(f.fileno(), 8, at(put - 1))
-            now = struct.unpack("<Q", now)[0] if len(now) == 8 else 0
-            again = now < put or newest != data[at(put - 1):at(put - 1) + 8]
-            if now == put and not again:
-                continue
-            # one more record may be half written before `put` moves
-            for i in range(max(0, put - cap), put if again else min(put, now + MAX_ARGS + 2 - cap)):
-                struct.pack_into("<Q", data, at(i), LOG_LOST_POISON)
+        data = bytearray(_read_all(f))
+        if not f.seekable():
+            return bytes(data)
+        f.seek(0)
+        after = _read_all(f)
+    off = 0
+    while after != data and off + 32 <= len(data):
+        size, _, put = struct.unpack_from("<QQQ", data, off + 8)
+        ring, cap = off + 24, (size >> 3) - 1
+        off = ring + size
+        if cap <= 0 or not put or off > len(data) or data[ring:off] == after[ring:off]:
+            continue
+        now = struct.unpack_from("<Q", after, ring)[0] if len(after) >= ring + 8 else 0
+        # below this the slots were refilled; one more record may be half written before `put` moves
+        refilled = put if now < put else now + MAX_ARGS + 2 - cap if now > put else 0
+        for i in range(max(0, put - cap), put):
+            at = ring + 8 * (1 + i % cap)
+            if i < refilled or data[at:at + 8] != after[at:at + 8]:
+                struct.pack_into("<Q", data, at, LOG_LOST_POISON)
     return bytes(data)
 
 
