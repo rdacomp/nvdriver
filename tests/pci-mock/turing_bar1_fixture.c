@@ -114,11 +114,14 @@ struct nv_rs_gpu_owner;
 struct nv_rs_pci;
 typedef enum { PCI_ERS_RESULT_DISCONNECT, PCI_ERS_RESULT_RECOVERED } pci_ers_result_t;
 enum { NV_RS_PM_QUARANTINE_NONE, NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS, NV_RS_PM_QUARANTINE_PERMANENT };
-#define wait_event_timeout(queue, condition, left) (condition)
+static bool straps_untouched(void) { return !(mmio[0x10100c / 4] & BIT(31)); }
+/* An open or a boot that is still running uses BAR0: the strap restore, which stops decode, must not have started. */
+#define wait_event_timeout(queue, condition, left) (assert(straps_untouched()), booting = false, (condition))
+static bool booting;
 static void *pci_get_drvdata(struct pci_dev *p) { return p; }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
-static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, int ms) { (void)o; (void)ms; return true; }
-static u32 nv_rs_gpu_pm_quarantine_state(u32 id) { (void)id; return NV_RS_PM_QUARANTINE_NONE; }
+static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, int ms) { (void)o; (void)ms; assert(straps_untouched()); return true; }
+static u32 nv_rs_gpu_pm_quarantine_state(u32 id) { (void)id; return booting ? NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS : NV_RS_PM_QUARANTINE_NONE; }
 static void nv_rs_gpu_pm_retry_retained_cleanup(u32 id) { (void)id; }
 static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return 0; }
@@ -212,7 +215,9 @@ int main(void)
     for (int suspended = 0; suspended < 2; suspended++) {
         after_reset();
         gpu.enables = !suspended;
+        booting = true;
         CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_RECOVERED && gpu.enables == 1);
+        CHECK(!booting && !straps_untouched());
         after_reset();
         write_error_at = CTRL;
         nv_rs_reset_done(&gpu);

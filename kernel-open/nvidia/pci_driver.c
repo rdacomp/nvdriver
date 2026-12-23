@@ -1164,12 +1164,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
-    if (nv_rs_turing_bar1_straps(pdev)) {
-        pci_clear_master(pdev);
-        if (pci_is_enabled(pdev))
-            pci_disable_device(pdev);
-        return PCI_ERS_RESULT_DISCONNECT;
-    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
@@ -1188,6 +1182,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     gpu_id);
             return PCI_ERS_RESULT_DISCONNECT;
         }
+    }
+
+    /* Turns memory decode off for a moment, so only after the open and the boot that may still use BAR0. */
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pci_clear_master(pdev);
+        if (pci_is_enabled(pdev))
+            pci_disable_device(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
     }
 
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
