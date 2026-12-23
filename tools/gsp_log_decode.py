@@ -66,27 +66,50 @@ def capture(path):
     """The stream in `path`. debugfs serves it in chunks and the driver goes on copying between them, so it is read
     twice: a slot that differs the second time is marked lost, which also finds a GSP-RM boot between two chunks of the
     first read, and so are the slots refilled since each ring's `put` was read. A saved capture does not change and
-    comes back as it is, and so does a pipe, which cannot be read twice."""
+    comes back as it is, and so does a pipe, which cannot be read twice.
+
+    When GSP-RM is torn down between the two reads, a ring can be gone, have another size (the kept mirror instead of
+    the live ring) or not be readable any more. Such a ring is kept as first read, with a warning."""
     with open(path, "rb", buffering=0) as f:
         data = bytearray(_read_all(f))
         if not f.seekable():
             return bytes(data)
         f.seek(0)
-        after = _read_all(f)
-    off = 0
-    while after != data and off + 32 <= len(data):
+        try:
+            after = _read_all(f)
+        except OSError:
+            after = b""
+    if after == data:
+        return after
+    later = {}
+    try:
+        later.update(((name, len(ring)), ring) for name, ring, _ in rings(after))
+    except TruncatedRing:
+        pass  # the rings before the cut are still compared
+    off, unchecked = 0, []
+    while off + 32 <= len(data):
+        name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
         size, _, put = struct.unpack_from("<QQQ", data, off + 8)
         ring, cap = off + 24, (size >> 3) - 1
         off = ring + size
-        if cap <= 0 or not put or off > len(data) or data[ring:off] == after[ring:off]:
+        if cap <= 0 or not put or off > len(data):
             continue
-        now = struct.unpack_from("<Q", after, ring)[0] if len(after) >= ring + 8 else 0
+        again = later.get((name, size))
+        if again is None:
+            unchecked.append(name)
+            continue
+        if data[ring:off] == again:
+            continue
+        now = struct.unpack_from("<Q", again)[0]
         # below this the slots were refilled; one more record may be half written before `put` moves
         refilled = put if now < put else now + MAX_ARGS + 2 - cap if now > put else 0
         for i in range(max(0, put - cap), put):
-            at = ring + 8 * (1 + i % cap)
-            if i < refilled or data[at:at + 8] != after[at:at + 8]:
-                struct.pack_into("<Q", data, at, LOG_LOST_POISON)
+            slot = 8 * (1 + i % cap)
+            if i < refilled or data[ring + slot:ring + slot + 8] != again[slot:slot + 8]:
+                struct.pack_into("<Q", data, ring + slot, LOG_LOST_POISON)
+    if unchecked:
+        print(f"gsp_log_decode: {', '.join(unchecked)}: gone or replaced before the second read (GSP-RM torn down?); "
+              "a record may hold newer arguments", file=sys.stderr)
     return bytes(data)
 
 

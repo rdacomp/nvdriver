@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for tools/gsp_log_decode.py's LibOS2 record split."""
+import contextlib
+import io
 import os
 import struct
 import sys
@@ -98,6 +100,48 @@ class Capture(unittest.TestCase):
         mixed = [666] + new[1:]
         same, got = self.capture(lambda _: new, qwords=mixed)
         self.assertEqual((same, got), (False, list(range(2, 21))))
+
+
+class CaptureAcrossTeardown(unittest.TestCase):
+    """GSP-RM is torn down between the two reads: rings disappear, or a mirror of another size takes their place."""
+
+    @staticmethod
+    def stream(*named):
+        return b"".join(name.ljust(8, b"\0") + struct.pack("<QQ", len(body), 0) + body for name, body in named)
+
+    def capture(self, first, second):
+        with tempfile.NamedTemporaryFile() as f:
+            reads = iter((first, second))
+
+            def read_all(_):
+                got = next(reads)
+                if isinstance(got, OSError):
+                    raise got
+                return got
+
+            err = io.StringIO()
+            with unittest.mock.patch.object(g, "_read_all", read_all), contextlib.redirect_stderr(err):
+                return g.capture(f.name), err.getvalue()
+
+    def test_a_ring_is_compared_with_the_ring_of_its_name(self):
+        init, rm = ring(8, [SITE, 1, SITE, 2]), ring(64, [SITE, 10, SITE, 20, SITE, 30])
+        first = self.stream((b"LOGINIT", init), (b"LOGRM", rm))
+        for second in (self.stream((b"LOGRM", rm)), self.stream((b"LOGINIT", ring(32, [SITE, 1, SITE, 2])), (b"LOGRM", rm))):
+            got, err = self.capture(first, second)
+            self.assertEqual(got, first)
+            self.assertIn("LOGINIT: gone or replaced", err)
+        # what did change in a ring that is still there is found at its new offset
+        got, _ = self.capture(first, self.stream((b"LOGRM", ring(64, [SITE, 11, SITE, 20, SITE, 30]))))
+        body = {name: b for name, b, _ in g.rings(got)}
+        self.assertEqual(body["LOGINIT"], init)
+        self.assertEqual([r[0] for r in g.records(body["LOGRM"])], [30])  # 20 lacks its predecessor
+
+    def test_the_first_read_is_kept_when_there_is_no_second(self):
+        first = self.stream((b"LOGRM", ring(64, [SITE, 10, SITE, 20])))
+        for second in (OSError(19, "No such device"), b"", first[:40]):
+            got, err = self.capture(first, second)
+            self.assertEqual(got, first)
+            self.assertIn("LOGRM: gone or replaced", err)
 
 
 class LibOS3Walk(unittest.TestCase):
