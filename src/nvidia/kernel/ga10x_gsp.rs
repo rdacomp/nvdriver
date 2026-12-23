@@ -503,6 +503,19 @@ fn emit_log_ring(
     copy_log_seg(&ring[8..], pos, off, done, dst);
 }
 
+/// Marks the slots `[from, to)` (absolute indices) of a ring of `cap` qwords as lost in `dst`, which holds the stream
+/// from file offset `off` on; the ring's first slot is at stream offset `slots_at`.
+fn poison_log_slots(dst: &mut [u8], off: u64, slots_at: u64, cap: u64, from: u64, to: u64) {
+    for j in from..to {
+        let at = slots_at + (j % cap) * 8;
+        for k in 0..8 {
+            if let Some(d) = (at + k).checked_sub(off).and_then(|i| dst.get_mut(i as usize)) {
+                *d = (LOG_LOST_POISON >> (k * 8)) as u8;
+            }
+        }
+    }
+}
+
 /// Host mirrors kept after GSP-RM teardown so debugfs can still read the capture. Caller holds the RM API
 /// node lock. Freed when the GPU is removed or a later boot starts a new capture.
 #[derive(Clone, Copy)]
@@ -1627,6 +1640,7 @@ impl Ga10xGsp {
                 continue;
             };
             let log = &self.logs[i];
+            let mut live = None;
             let (ring, put): (&[u8], u64) = if !self.log_mirror[i].is_null() {
                 // SAFETY: the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
                 let mirror = unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) };
@@ -1641,12 +1655,25 @@ impl Ga10xGsp {
                 if self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err() {
                     continue;
                 }
-                // SAFETY: `cpu` maps `bytes` bytes; GSP-RM may still write them (a live ring is a best-effort view).
+                live = Some(cpu.cast_const());
+                // SAFETY: `cpu` maps `bytes` bytes; GSP-RM may still write them, which is checked after the copy.
                 (unsafe { core::slice::from_raw_parts(cpu.cast_const(), bytes) }, put)
             } else {
                 continue;
             };
+            let slots_at = pos + 24 + 8; // after the header and `put`
             emit_log_ring(name, ring, put, self.log_lost[i], &mut pos, off, &mut done, dst);
+            if let Some(cpu) = live {
+                // `put` again, ordered after the copy, as in `drain_logs`
+                let synced = self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_ok();
+                // SAFETY: as for the first read of `put`.
+                let put_after = unsafe { live_log_put(cpu) };
+                let cap = (ring.len() / 8 - 1) as u64;
+                let from = put.saturating_sub(cap);
+                // unknown, or GSP-RM booted again during the copy: nothing of it can be trusted
+                let intact = if synced && put_after >= put { log_intact_from(from, put, put_after, cap) } else { put };
+                poison_log_slots(&mut dst[..done], off, slots_at, cap, from, intact);
+            }
         }
         done
     }
@@ -8110,10 +8137,41 @@ mod log_ring_tests {
         let (pci, mut state) = open_ring(false);
         let gsp = state.get();
         log(gsp, 1, 0x11);
-        let mut out = [0u8; 40];
-        publish_at_barrier(gsp, 0, second_record, |gsp| assert_eq!(gsp.log_read(0, &mut out), 40));
-        // `put` was read before the barrier, so it does not count the record published at it
-        assert_eq!(out[24..], [1u64.to_le_bytes(), 0x11u64.to_le_bytes()].concat());
+        let mut out = [0u8; 48];
+        publish_at_barrier(gsp, 0, second_record, |gsp| assert_eq!(gsp.log_read(0, &mut out), 48));
+        // `put` was read before the barrier, so it does not count the record published at it; the slots were read after
+        assert_eq!(out[24..], [1u64.to_le_bytes(), 0x11u64.to_le_bytes(), 0x22u64.to_le_bytes()].concat());
+        assert!(gsp.fini().dma_closed);
+        close_ring(pci, state);
+    }
+
+    #[test]
+    fn live_ring_read_marks_records_overwritten_during_the_copy() {
+        const CAP: u64 = fw::LIBOS_LOG_BYTES / 8 - 1;
+        /// At the second barrier, after the copy: GSP-RM has written 10 more qwords than the ring holds.
+        extern "C" fn lap() {
+            if SKIP.fetch_sub(1, Ordering::Relaxed) == 0 {
+                unsafe { RING.load(Ordering::Relaxed).write_volatile(CAP + 10) };
+            }
+        }
+        extern "C" fn restart() {
+            if SKIP.fetch_sub(1, Ordering::Relaxed) == 0 {
+                unsafe { RING.load(Ordering::Relaxed).write_volatile(1) };
+            }
+        }
+        let (pci, mut state) = open_ring(false);
+        let gsp = state.get();
+        gsp.logs[0].write(&mut gsp.dma, 8, &std::vec![0x11u8; (CAP * 8) as usize]).unwrap();
+        let mut out = std::vec![0u8; 24 + fw::LIBOS_LOG_BYTES as usize];
+        // the 10 overwritten ones and the record that may be in flight behind them
+        let lost = 10 + nv_rs_core::gpu::gsp_boot::LIBOS_LOG_MAX_ARGS as u64 + 2;
+        for (hook, lost) in [(lap as extern "C" fn(), lost), (restart, CAP)] {
+            log(gsp, CAP, 0x1111_1111_1111_1111);
+            publish_at_barrier(gsp, 1, hook, |gsp| assert_eq!(gsp.log_read(0, &mut out), out.len()));
+            let slot = |i: u64| u64::from_le_bytes(*out[(32 + i * 8) as usize..].first_chunk().unwrap());
+            assert!((0..lost).all(|i| slot(i) == LOG_LOST_POISON));
+            assert!((lost..CAP).all(|i| slot(i) == 0x1111_1111_1111_1111));
+        }
         assert!(gsp.fini().dma_closed);
         close_ring(pci, state);
     }
@@ -8522,6 +8580,22 @@ mod log_mirror_tests {
         let p = super::LOG_LOST_POISON;
         let untouched = u64::from_le_bytes([0xfe; 8]);
         assert_eq!(marked, [p, p, untouched, p, p]);
+    }
+
+    #[test]
+    fn poison_in_a_read_marks_the_slots_that_are_in_it() {
+        // slots at stream offset 32, ring of 5 qwords; lost: 3, 4, 5, i.e. slots 3, 4, 0
+        let lost = super::LOG_LOST_POISON;
+        let mut all = [0u8; 32 + 5 * 8];
+        super::poison_log_slots(&mut all, 0, 32, 5, 3, 6);
+        assert!(all[..32].iter().all(|b| *b == 0));
+        let got: std::vec::Vec<u64> = (0..5).map(|i| word(&all[24..], i)).collect();
+        assert_eq!(got, [lost, 0, 0, lost, lost]);
+        // the same in two reads that split slot 3
+        let (mut a, mut b) = ([0u8; 60], [0u8; 12]);
+        super::poison_log_slots(&mut a, 0, 32, 5, 3, 6);
+        super::poison_log_slots(&mut b, 60, 32, 5, 3, 6);
+        assert!(a[..] == all[..60] && b[..] == all[60..]);
     }
 
     #[test]
