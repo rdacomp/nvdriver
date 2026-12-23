@@ -22,6 +22,8 @@ struct Gpu {
     /// Fail this step with its error.
     refuse: Option<(Step, i32)>,
     refuse_withdraw: bool,
+    /// GSP-RM answers OK to the withdrawal and keeps the entry.
+    ignore_withdraw: bool,
     /// GSP-RM answers OK without storing the entry.
     ignore_entry: bool,
     /// The PTEs point this far beside their page.
@@ -81,7 +83,7 @@ impl Io for Gpu {
         } else {
             self.step(Step::UpdateRoot)?;
         }
-        if !self.ignore_entry {
+        if !self.ignore_entry && !(entry == 0 && self.ignore_withdraw) {
             self.root = entry;
         }
         Ok(())
@@ -231,6 +233,16 @@ fn a_refused_withdrawal_keeps_the_tables() {
     let mut gpu = Gpu {
         refuse: Some((Step::Map, -6)),
         refuse_withdraw: true,
+        ..Gpu::default()
+    };
+    assert!(!install(&mut gpu, WINDOW, BLOCK).unwrap_err().withdrawn);
+}
+
+#[test]
+fn a_withdrawal_that_leaves_the_entry_keeps_the_tables() {
+    let mut gpu = Gpu {
+        refuse: Some((Step::Map, -6)),
+        ignore_withdraw: true,
         ..Gpu::default()
     };
     assert!(!install(&mut gpu, WINDOW, BLOCK).unwrap_err().withdrawn);

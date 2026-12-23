@@ -128,7 +128,12 @@ pub fn install<I: Io>(io: &mut I, window: u64, block: u64) -> Result<u64, Failur
 #[inline(never)]
 pub fn withdraw<I: Io>(io: &mut I) -> Result<(), i32> {
     io.update_root(0)?;
-    io.invalidate()
+    io.invalidate()?;
+    // as in `link_and_check`: GSP-RM's OK alone does not show that its root changed
+    if io.read_root() != 0 {
+        return Err(EIO);
+    }
+    Ok(())
 }
 
 fn build<I: Io>(io: &mut I, window: u64, block: u64) -> Result<(), i32> {
