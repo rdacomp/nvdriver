@@ -131,19 +131,6 @@ static int nv_rs_turing_bar1_decode_off(struct pci_dev *pdev)
     return 0;
 }
 
-/* Probe may continue when the stock aperture still matches the assigned
- * resource. Recovery after reset must not: an 8 GiB assignment can sit on a
- * 256 MiB hardware aperture if the strap restore was skipped. */
-static int nv_rs_turing_bar1_skip_unless_size_matches(struct pci_dev *pdev, int bar1)
-{
-    if (nv_rs_turing_bar1_assigned_size_matches(pdev, bar1))
-        return 0;
-    nv_rs_turing_bar1_decode_off(pdev);
-    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 hardware aperture is unreadable or does not match the assigned %llu MiB; turned memory decode off\n",
-            (unsigned long long)(pci_resource_len(pdev, bar1) >> 20));
-    return -EIO;
-}
-
 static int nv_rs_turing_bar1_addr_matches(struct pci_dev *pdev, int bar1)
 {
     int bar_reg = PCI_BASE_ADDRESS_0 + 4 * bar1;
@@ -158,6 +145,19 @@ static int nv_rs_turing_bar1_addr_matches(struct pci_dev *pdev, int bar1)
         return 0;
     return (rd_lo & PCI_BASE_ADDRESS_MEM_MASK) == (want_lo & PCI_BASE_ADDRESS_MEM_MASK) &&
            (!is64 || rd_hi == want_hi);
+}
+
+/* Probe may continue when the stock aperture and BAR1's address still match
+ * the assigned resource. Recovery after reset must not: an 8 GiB assignment can sit on a
+ * 256 MiB hardware aperture if the strap restore was skipped. */
+static int nv_rs_turing_bar1_skip_unless_bar1_matches(struct pci_dev *pdev, int bar1)
+{
+    if (nv_rs_turing_bar1_assigned_size_matches(pdev, bar1) && nv_rs_turing_bar1_addr_matches(pdev, bar1))
+        return 0;
+    nv_rs_turing_bar1_decode_off(pdev);
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 size or address is unreadable or does not match the assigned %llu MiB; turned memory decode off\n",
+            (unsigned long long)(pci_resource_len(pdev, bar1) >> 20));
+    return -EIO;
 }
 
 /* A ReBAR size write leaves BAR1 undefined. Put the assigned address back from the kernel resource
@@ -327,10 +327,10 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
     }
     ctrl_pos = nv_rs_turing_bar1_rebar_ctrl(pdev, bar1);
     if (pci_resource_len(pdev, 0) < NV_TURING_BAR1_STRAPS1 + 4 || ctrl_pos <= 0)
-        return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
+        return nv_rs_turing_bar1_skip_unless_bar1_matches(pdev, bar1);
     if (pci_read_config_word(pdev, PCI_COMMAND, &cmd)) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot read the command register\n");
-        return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
+        return nv_rs_turing_bar1_skip_unless_bar1_matches(pdev, bar1);
     }
     /* Decode of every memory BAR, including an undefined BAR1, starts below if it was off. Repair the
      * assigned address first so a retry after a failed restore cannot enable decode on garbage. */
@@ -345,19 +345,19 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
     }
     if (!(now & PCI_COMMAND_MEMORY) && pci_write_config_word(pdev, PCI_COMMAND, now | PCI_COMMAND_MEMORY)) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot turn on memory decode to read the straps\n");
-        return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
+        return nv_rs_turing_bar1_skip_unless_bar1_matches(pdev, bar1);
     }
     bar0 = ioremap(pci_resource_start(pdev, 0), NV_TURING_BAR1_STRAPS1 + 4);
     if (!bar0) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot map BAR0\n");
-        ret = nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
+        ret = nv_rs_turing_bar1_skip_unless_bar1_matches(pdev, bar1);
         goto out;
     }
     boot0 = readl(bar0 + NV_PMC_BOOT_0);
     vram_mib = nv_rs_turing_vram_mib(boot0, readl(bar0 + NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE));
     if (vram_mib < 64) {
         /* not Turing, or the FB size is not readable (unposted) */
-        ret = nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
+        ret = nv_rs_turing_bar1_skip_unless_bar1_matches(pdev, bar1);
         goto unmap;
     }
 
@@ -378,7 +378,7 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
         writel(s1, bar0 + NV_TURING_BAR1_STRAPS1);
         dev_warn(&pdev->dev, "turing_bar1_straps: GPU did not take the %u MiB BAR1 strap override; restored\n",
                  64u << sel);
-        ret = nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
+        ret = nv_rs_turing_bar1_skip_unless_bar1_matches(pdev, bar1);
         goto unmap;
     }
     if (!(s1 & NV_TURING_BAR1_STRAPS_OVERRIDE))

@@ -1219,11 +1219,17 @@ a new entry starts at SD-26.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
 ### SD-92: opt-in override of Turing's BAR1 size straps
-- **Stock:** 580 and 620 never write the straps, so a Turing board offers a BAR1 of 64 to 256 MiB.
-- **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the board offers a BAR1 that covers its video memory. Off by default. The encoding comes from NvStrapsReBar, not from the stock driver; the driver checks that the board then advertises the size. More in [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
-- **Why:** the whole video memory becomes visible to the CPU and to other PCIe devices.
+- **Stock:** neither register is in the open 580.178.04 and 620.73.04 sources, so stock probably never writes the
+  straps (the closed binaries were not searched), and a Turing board offers a BAR1 of 64 to 256 MiB.
+- **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the
+  board offers BAR1 sizes up to one that covers its video memory. BAR1 gets that size only if a resize succeeds:
+  `nv_rs_pci_open` skips the primary display, and the bridges need the room. Off by default. The encoding comes from
+  NvStrapsReBar, not from the stock driver; the driver checks that the board then advertises the size. More in
+  [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
+- **Why:** after such a resize the whole video memory is visible to the CPU and to other PCIe devices.
 - **Stock's likely reason:** guess: a product decision, boards of that time were not validated with a large BAR1.
-- **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a resume or a reset.
+- **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a
+  resume or a reset.
 - **Code:** `kernel-open/nvidia/turing_bar1.c`.
 - **Status:** open.
 

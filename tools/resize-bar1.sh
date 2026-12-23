@@ -74,8 +74,8 @@ if [ -n "$foreign" ] && [ "${RESIZE_BAR1_FORCE:-0}" != "1" ]; then
 fi
 
 echo "== programming Resizable BAR control (BAR1 -> max supported) =="
-# From here to the rescan a GPU has memory decode off: Ctrl+C or a closed terminal must not stop in between.
-trap '' INT TERM HUP
+# From here to the rescan a GPU has memory decode off: Ctrl+C, a closed terminal or pipe must not stop in between.
+trap '' INT TERM HUP PIPE
 # $gpus: only the GPUs whose root ports were checked above and are removed below
 python3 - $gpus <<'PY'
 import os, struct, sys
@@ -109,6 +109,8 @@ def restore(dev, ident, cmd, bar1, undo):
         if (rd32(f, 0x14), rd32(f, 0x18)) != bar1 or any((rd32(f, off) ^ ctrl) & 0x3F00 for off, ctrl in undo):
             raise OSError('the old BAR1 size or address does not read back')
         f.seek(4); f.write(struct.pack('<H', cmd))
+        if (rd32(f, 4) ^ cmd) & 0x2:
+            raise OSError('memory decode does not read back as before')
 
 # A size write leaves BAR1's address undefined, and Linux has no window of the new size yet: memory decode stays off
 # until the rescan assigns one. If any GPU fails there is no rescan, and all get their old size and address back.
@@ -116,6 +118,8 @@ ok, touched = True, []
 def program(dev):
     name = dev.split('/')[-1]
     with open_config(dev) as f:
+        if rd32(f, 0) & 0xFFFF != 0x10DE or rd32(f, 8) >> 24 != 0x03:
+            say(name, 'NO NVIDIA DISPLAY DEVICE ANY MORE'); return False
         off, rebar, seen = 0x100, None, set()
         while off and off not in seen:
             seen.add(off)
@@ -177,7 +181,7 @@ if [ $rc -ne 0 ] && [ $rc -ne 3 ]; then
   exit 1
 elif [ $rc -eq 3 ]; then
   echo "ABORT: ReBAR programming failed, nothing removed. Reloading ${DRIVER_MOD} at the old BAR size."
-  trap - INT TERM HUP
+  trap - INT TERM HUP PIPE
   reload_driver
   exit 1
 fi
@@ -192,7 +196,7 @@ sleep 2
 
 echo "== rescanning PCI bus =="
 echo 1 > /sys/bus/pci/rescan || { echo "  RESCAN FAILED"; bad=1 stuck=1; }
-trap - INT TERM HUP
+trap - INT TERM HUP PIPE
 sleep 3
 
 echo "== verifying BAR1 assignment =="

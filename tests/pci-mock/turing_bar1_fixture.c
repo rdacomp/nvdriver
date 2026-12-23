@@ -52,7 +52,7 @@ struct device { int unused; };
 struct pci_dev { struct device dev; int enables, cfg_size; };
 static u32 config[0x400], mmio[0x101010 / 4];
 static int read_error_at, read_error_skip, write_error_at, errors;
-static bool gone;
+static bool gone, read_error_once;
 static unsigned int checks;
 #define CHECK(v) do { assert(v); checks++; } while (0)
 #define dev_err(d, ...) ((void)(d), errors++, (void)snprintf(NULL, 0, __VA_ARGS__))
@@ -64,8 +64,11 @@ static int pci_read_config_dword(struct pci_dev *p, int at, u32 *v)
 {
     (void)p;
     *v = U32_MAX;
-    if (at == read_error_at && read_error_skip-- <= 0)
+    if (at == read_error_at && read_error_skip-- <= 0) {
+        if (read_error_once)
+            read_error_at = -1;
         return -EIO;
+    }
     if (!gone)
         *v = config[at / 4];
     return 0;
@@ -167,7 +170,7 @@ static void after_reset(void)
     mmio[0x100ce0 / 4] = 1;
     read_error_at = write_error_at = -1;
     read_error_skip = 0;
-    gone = false;
+    gone = read_error_once = false;
     unset_bar = -1;
     errors = 0;
 }
@@ -224,6 +227,14 @@ int main(void)
     read_error_at = CTRL;
     read_error_skip = 3; /* the straps are written before the control stops reading */
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes());
+    /* The capability is not found once and then is: a matching size alone does not let decode go on. */
+    after_reset();
+    config[PCI_COMMAND / 4] = 0;
+    config[CTRL / 4] = 1 << 5 | BAR1_SIZE << 8 | 1;
+    config[BAR1_REG / 4 + 1] = 0;
+    read_error_at = FIRST_CAP;
+    read_error_once = true;
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes() && straps_untouched());
     after_reset();
     gone = true;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO);
