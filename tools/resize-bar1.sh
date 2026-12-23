@@ -9,6 +9,9 @@
 # `turing_bar1_straps=1` (modprobe.d) before this runs. The override survives the unload below; the driver
 # re-applies it after a reset or resume.
 #
+# To go back, reboot. Loading a driver without the option is not enough: Linux keeps the large BAR1 assigned, and the
+# next GPU reset leaves only 256 MiB of it working, which nothing then notices or repairs.
+#
 # What it kills and what it refuses:
 #   - `fuser -k /dev/nvidia*` terminates EVERY process holding a GPU,
 #     including a display server. For headless servers; on a desktop run from
@@ -32,73 +35,7 @@ for m in "${DRIVER_MOD}" nvidia nvidia_rs nouveau; do
   lsmod | grep -q "^${m} " && { echo "FATAL: ${m} module still loaded"; exit 1; }
 done
 
-echo "== programming Resizable BAR control (BAR1 -> max supported) =="
-python3 - <<'PY'
-import glob, struct, sys
-
-def rd32(f, off):
-    f.seek(off); return struct.unpack('<I', f.read(4))[0]
-
-def wr32(f, off, val):
-    f.seek(off); f.write(struct.pack('<I', val))
-
-gpus = []
-for dev in sorted(glob.glob('/sys/bus/pci/devices/*')):
-    try:
-        vendor = open(dev + '/vendor').read().strip()
-        cls = open(dev + '/class').read().strip()
-    except OSError:
-        continue
-    if vendor == '0x10de' and (cls.startswith('0x0300') or cls.startswith('0x0302')):
-        gpus.append(dev)
-if not gpus:
-    print('no NVIDIA GPU devices found'); sys.exit(1)
-
-ok = True
-for dev in gpus:
-    name = dev.split('/')[-1]
-    with open(dev + '/config', 'r+b') as f:
-        off, rebar, seen = 0x100, None, set()
-        while off and off not in seen:
-            seen.add(off)
-            hdr = rd32(f, off)
-            if hdr in (0, 0xFFFFFFFF):
-                break
-            if hdr & 0xFFFF == 0x0015:
-                rebar = off
-                break
-            off = (hdr >> 20) & 0xFFC
-        if rebar is None:
-            print(name, 'NO REBAR CAPABILITY'); ok = False; continue
-        cmd = rd32(f, 4) & 0xFFFF
-        f.seek(4); f.write(struct.pack('<H', cmd & ~0x2))  # memory decode off
-        done = False
-        try:
-            nbars = (rd32(f, rebar + 8) >> 5) & 0x7
-            for i in range(nbars):
-                cap_off = rebar + 4 + 8 * i
-                ctl_off = rebar + 8 + 8 * i
-                ctrl = rd32(f, ctl_off)
-                if ctrl & 0x7 != 1:          # only the BAR1 entry
-                    continue
-                sizes = rd32(f, cap_off) >> 4  # bit n = 2^n MiB supported
-                if sizes == 0:
-                    print(name, 'EMPTY REBAR SIZE MASK')
-                    continue
-                want = min(sizes.bit_length() - 1, 0x3F)  # largest supported size (6-bit field)
-                wr32(f, ctl_off, (ctrl & ~0x3F00) | (want << 8))
-                back = rd32(f, ctl_off)
-                done = (back >> 8) & 0x3F == want
-                print(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
-        finally:
-            f.seek(4); f.write(struct.pack('<H', cmd))  # always restore decode
-        if not done:
-            ok = False
-sys.exit(0 if ok else 1)
-PY
-[ $? -ne 0 ] && { echo "ABORT: ReBAR programming failed, nothing removed"; exit 1; }
-
-echo "== removing GPU root-port subtrees =="
+echo "== checking GPU root ports =="
 ports=""
 gpus=$(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}')
 for dev in $gpus; do
@@ -132,6 +69,94 @@ if [ -n "$foreign" ] && [ "${RESIZE_BAR1_FORCE:-0}" != "1" ]; then
   exit 1
 fi
 
+echo "== programming Resizable BAR control (BAR1 -> max supported) =="
+python3 - <<'PY'
+import glob, struct, sys
+
+def rd32(f, off):
+    f.seek(off); return struct.unpack('<I', f.read(4))[0]
+
+def wr32(f, off, val):
+    f.seek(off); f.write(struct.pack('<I', val))
+
+gpus = []
+for dev in sorted(glob.glob('/sys/bus/pci/devices/*')):
+    try:
+        vendor = open(dev + '/vendor').read().strip()
+        cls = open(dev + '/class').read().strip()
+    except OSError:
+        continue
+    if vendor == '0x10de' and (cls.startswith('0x0300') or cls.startswith('0x0302')):
+        gpus.append(dev)
+if not gpus:
+    print('no NVIDIA GPU devices found'); sys.exit(1)
+
+def restore(dev, cmd, bar1, undo):
+    with open(dev + '/config', 'r+b') as f:
+        for off, ctrl in undo:
+            wr32(f, off, ctrl)
+        wr32(f, 0x14, bar1[0]); wr32(f, 0x18, bar1[1])
+        f.seek(4); f.write(struct.pack('<H', cmd))
+
+# A size write leaves BAR1's address undefined, and Linux has no window of the new size yet: memory decode stays off
+# until the rescan assigns one. If any GPU fails there is no rescan, and all get their old size and address back.
+ok, touched = True, []
+def program(dev):
+    name = dev.split('/')[-1]
+    with open(dev + '/config', 'r+b') as f:
+        off, rebar, seen = 0x100, None, set()
+        while off and off not in seen:
+            seen.add(off)
+            hdr = rd32(f, off)
+            if hdr in (0, 0xFFFFFFFF):
+                break
+            if hdr & 0xFFFF == 0x0015:
+                rebar = off
+                break
+            off = (hdr >> 20) & 0xFFC
+        if rebar is None:
+            print(name, 'NO REBAR CAPABILITY'); return False
+        cmd = rd32(f, 4) & 0xFFFF
+        bar1 = rd32(f, 0x14), rd32(f, 0x18)
+        undo = []
+        touched.append((dev, cmd, bar1, undo))
+        f.seek(4); f.write(struct.pack('<H', cmd & ~0x2))  # memory decode off
+        done = False
+        nbars = (rd32(f, rebar + 8) >> 5) & 0x7
+        for i in range(nbars):
+            cap_off = rebar + 4 + 8 * i
+            ctl_off = rebar + 8 + 8 * i
+            ctrl = rd32(f, ctl_off)
+            if ctrl & 0x7 != 1:          # only the BAR1 entry
+                continue
+            sizes = rd32(f, cap_off) >> 4  # bit n = 2^n MiB supported
+            if sizes == 0:
+                print(name, 'EMPTY REBAR SIZE MASK')
+                continue
+            want = min(sizes.bit_length() - 1, 0x3F)  # largest supported size (6-bit field)
+            undo.append((ctl_off, ctrl))
+            wr32(f, ctl_off, (ctrl & ~0x3F00) | (want << 8))
+            back = rd32(f, ctl_off)
+            done = (back >> 8) & 0x3F == want
+            print(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
+    return done  # the file is closed by now, so a failed write has been raised
+
+for dev in gpus:
+    try:
+        ok = program(dev) and ok
+    except (OSError, struct.error) as e:
+        print(dev, 'FAILED:', e); ok = False
+if not ok:
+    for gpu in touched:
+        try:
+            restore(*gpu)
+        except (OSError, struct.error) as e:
+            print(gpu[0], 'NOT RESTORED, memory decode may be off:', e)
+sys.exit(0 if ok else 1)
+PY
+[ $? -ne 0 ] && { echo "ABORT: ReBAR programming failed, nothing removed"; exit 1; }
+
+echo "== removing GPU root-port subtrees =="
 for port in $ports; do
   echo "  removing $port"
   echo 1 > "/sys/bus/pci/devices/$port/remove"

@@ -42,7 +42,7 @@ MODULE_PARM_DESC(turing_bar1_straps,
 /* VRAM in MiB when boot0 is a Turing chip, else 0 (rmapi_node.rs). */
 extern u32 nv_rs_turing_vram_mib(u32 boot0, u32 local_memory_range);
 
-/* Config offset of the ReBAR capability, 0 when the list has none, -EIO when a node cannot be read.
+/* Config offset of the ReBAR capability, 0 when the list has none, -EIO when a node cannot be read or the list loops.
  * pci_find_ext_capability() returns 0 for a failed read too. */
 static int nv_rs_turing_bar1_rebar_cap(struct pci_dev *pdev)
 {
@@ -52,8 +52,8 @@ static int nv_rs_turing_bar1_rebar_cap(struct pci_dev *pdev)
 
     if (pdev->cfg_size <= PCI_CFG_SPACE_SIZE)
         return 0;
-    while (ttl-- > 0 && pos >= PCI_CFG_SPACE_SIZE) {
-        if (pci_read_config_dword(pdev, pos, &header) || header == U32_MAX)
+    while (pos >= PCI_CFG_SPACE_SIZE) {
+        if (ttl-- <= 0 || pci_read_config_dword(pdev, pos, &header) || header == U32_MAX)
             return -EIO;
         if (PCI_EXT_CAP_ID(header) == PCI_EXT_CAP_ID_REBAR)
             return pos;

@@ -98,7 +98,11 @@ static int pci_rebar_bytes_to_size(u64 bytes) { return __builtin_ctzll(bytes) - 
 static u64 pci_rebar_get_possible_sizes(struct pci_dev *p, int bar)
 {
     (void)p; (void)bar;
-    return mmio[0x10100c / 4] & BIT(31) ? 0x3fc0 : 0x1c0;
+    /* 64 MiB << selector (NvStrapsReBar's encoding), 256 MiB unless both registers override. */
+    u32 s0 = mmio[0x101000 / 4], s1 = mmio[0x10100c / 4], part1 = s0 >> 14 & 3, part2 = s1 >> 20 & 7;
+    u32 sel = !(s0 & s1 & BIT(31)) ? 2 : part1 < 2 ? part1 : part1 == 2 ? 2 + part2 : 10;
+
+    return BIT_ULL(sel + 7) - BIT_ULL(6);
 }
 static void *ioremap(u64 at, size_t bytes) { (void)at; assert(bytes <= sizeof mmio); return mmio; }
 static void iounmap(void *at) { assert(at == mmio); }
@@ -173,6 +177,12 @@ int main(void)
     CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && decodes() && !errors);
     CHECK(FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, config[CTRL / 4]) == BAR1_SIZE);
     CHECK(config[BAR1_REG / 4 + 1] == BAR1_START >> 32);
+    /* 8 GiB is selector 7; the other strap bits keep their value */
+    after_reset();
+    mmio[0x101000 / 4] = 0x12345678;
+    mmio[0x10100c / 4] = 0x01734567;
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == 0);
+    CHECK(mmio[0x101000 / 4] == 0x92349678 && mmio[0x10100c / 4] == 0x81534567);
 
     /* No ReBAR capability: nothing to compare. An unreadable one is a failure, not "no capability". */
     after_reset();
@@ -182,8 +192,8 @@ int main(void)
     config[FIRST_CAP / 4] = 0; /* an empty list */
     CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && decodes());
     after_reset();
-    config[FIRST_CAP / 4] = FIRST_CAP << 20 | 1 << 16 | 1; /* a list that loops */
-    CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && decodes());
+    config[FIRST_CAP / 4] = FIRST_CAP << 20 | 1 << 16 | 1; /* a list that loops: ReBAR may be behind it */
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes() && straps_untouched());
     after_reset();
     read_error_at = CTRL;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes());
