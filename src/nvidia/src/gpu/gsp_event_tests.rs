@@ -644,21 +644,20 @@ fn sent_messages_have_every_releases_layout() {
     for profile in core::iter::once(None).chain(crate::profile::PROFILES.into_iter().map(Some)) {
         crate::profile::set_thread_override(Some(profile));
         let abi = active();
-        // `fields`: the value the encoder is given for each member; an array is compared by its first element
-        let check = |name: &str, payload: &[u8], fields: &[(&str, u64)]| {
+        // `fields`: each member's bytes (0: flexible) and the value the encoder is given for it; an array is compared by
+        // its first element. The bytes catch a member that changes its width inside padding.
+        let check = |name: &str, payload: &[u8], fields: &[(&str, u32, u64)]| {
             let s = abi.request(name).unwrap();
             assert_eq!(payload.len(), s.bytes as usize, "{} {name}", abi.release);
-            for f in s.fields.iter().filter(|f| f.count != 0) {
+            for f in s.fields {
                 let want = fields.iter().find(|v| v.0 == f.name);
                 let want =
                     want.unwrap_or_else(|| panic!("{} {name}: new member {}", abi.release, f.name));
-                assert_eq!(
-                    read(payload, f),
-                    want.1,
-                    "{} {name}.{}",
-                    abi.release,
-                    f.name
-                );
+                let what = (abi.release, name, f.name);
+                assert_eq!(f.size * f.count, want.1, "{what:?} bytes");
+                if f.count != 0 {
+                    assert_eq!(read(payload, f), want.2, "{what:?}");
+                }
             }
         };
         let mut b = [0xffu8; 256];
@@ -670,9 +669,9 @@ fn sent_messages_have_every_releases_layout() {
             "rpc_alloc_root",
             &b[..n],
             &[
-                ("hClient", 1),
-                ("processID", 2),
-                ("processName", u64::from(b'n')),
+                ("hClient", 4, 1),
+                ("processID", 4, 2),
+                ("processName", 100, u64::from(b'n')),
             ],
         );
 
@@ -694,18 +693,18 @@ fn sent_messages_have_every_releases_layout() {
             "rpc_alloc_memory",
             &b[..n - 8],
             &[
-                ("hClient", 1),
-                ("hDevice", 2),
-                ("hMemory", 3),
-                ("hClass", 4),
-                ("flags", 5),
-                ("pteAdjust", 6),
-                ("format", 7),
-                ("length", 8),
-                ("pageCount", 1),
-                ("pageArrayGranularity", 0x1000),
-                ("numaNode", u64::from(u32::MAX)),
-                ("pteDesc", 1 << 16),
+                ("hClient", 4, 1),
+                ("hDevice", 4, 2),
+                ("hMemory", 4, 3),
+                ("hClass", 4, 4),
+                ("flags", 4, 5),
+                ("pteAdjust", 4, 6),
+                ("format", 4, 7),
+                ("length", 8, 8),
+                ("pageCount", 4, 1),
+                ("pageArrayGranularity", 4, 0x1000),
+                ("numaNode", 4, u64::from(u32::MAX)),
+                ("pteDesc", 8, 1 << 16),
             ],
         );
         assert_eq!(crate::le::idx::u64(&b, n - 8), 9);
@@ -726,16 +725,16 @@ fn sent_messages_have_every_releases_layout() {
             "NVOS46_PARAMETERS",
             &b[..n],
             &[
-                ("hClient", 1),
-                ("hDevice", 2),
-                ("hDma", 3),
-                ("hMemory", 4),
-                ("offset", 5),
-                ("length", 6),
-                ("flags", 7),
-                ("kindOverride", 0),
-                ("dmaOffset", 8),
-                ("status", 0),
+                ("hClient", 4, 1),
+                ("hDevice", 4, 2),
+                ("hDma", 4, 3),
+                ("hMemory", 4, 4),
+                ("offset", 8, 5),
+                ("length", 8, 6),
+                ("flags", 4, 7),
+                ("kindOverride", 4, 0),
+                ("dmaOffset", 8, 8),
+                ("status", 4, 0),
             ],
         );
 
@@ -751,10 +750,10 @@ fn sent_messages_have_every_releases_layout() {
             "NVOS00_PARAMETERS",
             &b[..n],
             &[
-                ("hRoot", 1),
-                ("hObjectParent", 2),
-                ("hObjectOld", 3),
-                ("status", 4),
+                ("hRoot", 4, 1),
+                ("hObjectParent", 4, 2),
+                ("hObjectOld", 4, 3),
+                ("status", 4, 4),
             ],
         );
 
@@ -773,13 +772,13 @@ fn sent_messages_have_every_releases_layout() {
             "NVOS55_PARAMETERS",
             &b[..n],
             &[
-                ("hClient", 1),
-                ("hParent", 2),
-                ("hObject", 3),
-                ("hClientSrc", 4),
-                ("hObjectSrc", 5),
-                ("flags", 6),
-                ("status", 7),
+                ("hClient", 4, 1),
+                ("hParent", 4, 2),
+                ("hObject", 4, 3),
+                ("hClientSrc", 4, 4),
+                ("hObjectSrc", 4, 5),
+                ("flags", 4, 6),
+                ("status", 4, 7),
             ],
         );
 
@@ -808,7 +807,11 @@ fn sent_messages_have_every_releases_layout() {
         check(
             "rpc_unloading_guest_driver",
             &b[..n],
-            &[("bInPMTransition", 1), ("bGc6Entering", 0), ("newLevel", 3)],
+            &[
+                ("bInPMTransition", 1, 1),
+                ("bGc6Entering", 1, 0),
+                ("newLevel", 4, 3),
+            ],
         );
 
         let n = gsp_rpc::RmControlHeader {
@@ -824,15 +827,16 @@ fn sent_messages_have_every_releases_layout() {
             "rpc_gsp_rm_control",
             &b[..n],
             &[
-                ("hClient", 1),
-                ("hObject", 2),
-                ("cmd", 3),
-                ("status", 4),
-                ("paramsSize", 0),
-                ("rmapiRpcFlags", 0),
-                ("rmctrlFlags", 0),
-                ("rmctrlAccessRight", 0),
-                ("reserved0", 0),
+                ("hClient", 4, 1),
+                ("hObject", 4, 2),
+                ("cmd", 4, 3),
+                ("status", 4, 4),
+                ("paramsSize", 4, 0),
+                ("rmapiRpcFlags", 4, 0),
+                ("rmctrlFlags", 4, 0),
+                ("rmctrlAccessRight", 4, 0),
+                ("reserved0", 8, 0),
+                ("params", 0, 0),
             ],
         );
 
@@ -850,14 +854,15 @@ fn sent_messages_have_every_releases_layout() {
             "rpc_gsp_rm_alloc",
             &b[..n],
             &[
-                ("hClient", 1),
-                ("hParent", 2),
-                ("hObject", 3),
-                ("hClass", 4),
-                ("status", 5),
-                ("paramsSize", 0),
-                ("flags", 0),
-                ("reserved", 0),
+                ("hClient", 4, 1),
+                ("hParent", 4, 2),
+                ("hObject", 4, 3),
+                ("hClass", 4, 4),
+                ("status", 4, 5),
+                ("paramsSize", 4, 0),
+                ("flags", 4, 0),
+                ("reserved", 4, 0),
+                ("params", 0, 0),
             ],
         );
     }
