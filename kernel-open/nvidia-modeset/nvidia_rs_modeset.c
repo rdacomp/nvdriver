@@ -11487,6 +11487,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			struct nv_rs_kms_head_commit c;
 			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
 			u32 head_stride = nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U;
+			bool confirmed;
 
 			if (!kms_dev->core_pb.cpu_va ||
 			    !nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
@@ -11502,13 +11503,19 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+			/* As in the DRM cursor commit: "off" is cached only once Core confirmed it. Otherwise a commit
+			 * without a cursor would skip its own wait and DRM could free the image still being scanned. */
+			confirmed = nvdisp_pb_wait_idle(core_ctrl, kms_dev->core_put) &&
+				    kms_wait_core_idle_gsp(kms_dev);
 			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
-			kms_dev->heads[req[2]].hw_cursor_handle_id = 0;
-			kms_dev->heads[req[2]].hw_cursor_w = 0;
+			kms_dev->heads[req[2]].hw_cursor_handle_id = confirmed ? 0ULL : ~0ULL;
+			kms_dev->heads[req[2]].hw_cursor_w = confirmed ? 0U : ~0U;
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
+			if (!confirmed)
+				return -EBUSY;
 			if (copy_to_user((u8 __user *)(uintptr_t)p->address + 48u, &zero,
 					 sizeof(zero)))
 				return -EFAULT;
