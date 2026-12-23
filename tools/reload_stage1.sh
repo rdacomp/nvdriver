@@ -6,7 +6,7 @@
 #   Stage 2 (580 and form 620, when that stack is the one running): nvidia_rs.ko + nvidia_rs_modeset.ko +
 #     nvidia_rs_drm.ko, no stock module. A 580 reload stays on Stage 1 even when Stage 2 is running, as before.
 # The teardown runs with udev's exec queue stopped, so nothing loads a stock module while the GPU is unbound, and
-# every rmmod is timed (NV_RS_RMMOD_TIMEOUT, default 30 s): one that hangs stops the reload without a rollback.
+# every rmmod is timed (NV_RS_RMMOD_TIMEOUT, default 30 s): one that hangs stops the reload without a rollback, status 2.
 # NV_RS_RELEASE_RETAINED=1 lets a pinned nvidia_rs (GSP teardown kept its DMA memory) be freed by an FLR of the unbound
 # GPU (the driver's release_retained attribute) instead of rolling back. Never set it on geodd03 (AGENTS.md section 2).
 # Run from an SSH session (stopping the display manager ends any active graphical session): the unit
@@ -528,7 +528,7 @@ timed_rmmod() { # timed_rmmod MODULE: rmmod's status; exits when it does not com
     if kill -0 "${pid}" 2>/dev/null; then
         echo "error: rmmod $1 did not complete within ${limit} s; not retrying or restoring anything. Keep this shell" \
             "open and check dmesg; a reboot is likely needed." >&2
-        exit 1
+        exit 2
     fi
     wait "${pid}" || rc=$?
     cat -- "${STAGE}/rmmod.log" >&2 || true
@@ -547,6 +547,21 @@ release_retained() {
     wait_nvidia_rs_unloadable
 }
 
+# Unbinds the GPU and removes nvidia_rs. A failure sets UNLOAD_ERROR; the GPU may be unbound then (UNBOUND_NVIDIA_RS).
+unload_core() {
+    if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
+        UNLOAD_ERROR="unbind ${PCI_BDF}"
+        echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind || return 1
+        UNBOUND_NVIDIA_RS=1
+        UNLOAD_ERROR="nvidia_rs still pinned after 60 seconds"
+        wait_nvidia_rs_unloadable || release_retained || return 1
+    fi
+    if [ -e /sys/module/nvidia_rs ]; then
+        UNLOAD_ERROR="rmmod nvidia_rs"
+        timed_rmmod nvidia_rs || return 1
+    fi
+}
+
 # finish_recovery FAILED: restarts the display manager only on a complete stack, and says what was restored. The reload
 # failed either way; the exit status tells the operator what is left: 1 the stack and the display manager are back
 # (or the display manager was not running), 2 the stack is incomplete, 3 the stack is back but the display manager
@@ -557,6 +572,9 @@ finish_recovery() {
         exit 2
     fi
     echo "  the removed modules are restored" >&2
+    # the display manager needs the owners, links and seat tags udev gives the restored devices
+    start_udev_queue || true
+    udevadm settle --timeout=10 || true
     if [ "${GDM_WAS_ACTIVE}" -eq 1 ]; then
         echo "  restarting ${DM_SERVICE}" >&2
         if ! nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"; then
@@ -616,12 +634,22 @@ load_core() { # load_core KO
         "${SAVED_DEVFILE_ARGS[@]}"
 }
 
-# After the old core is removed, the removed modules are restored on the core this reload loads, or, when that one does
-# not load, on the copy of the core that was installed (Stage 2 from the copies of the files that were installed, as for
-# a failed teardown): the modules loaded so far are unloaded first.
+# After the old core is removed, the removed modules are restored on the copy of the core that was installed (Stage 2
+# from the copies of the files that were installed, as for a failed teardown), because they may not work with the new
+# one: the modules loaded so far and the new core are unloaded first. A new core that cannot be unloaded, or that has no
+# installed predecessor, stays.
 LOADED_MODS=()
 post_load_failed() { # post_load_failed REASON: exits 1
     local reason="$1" i
+    for (( i=${#LOADED_MODS[@]}-1; i>=0; i-- )); do
+        if ! timed_rmmod "${LOADED_MODS[$i]}"; then
+            echo "error: ${reason}; could not unload ${LOADED_MODS[$i]} to restore the removed modules" >&2
+            finish_recovery 1
+        fi
+    done
+    if [ -f "${STAGE}/installed-nvidia_rs.ko" ] && ! unload_core; then
+        echo "warning: the new nvidia_rs stays loaded (${UNLOAD_ERROR})" >&2
+    fi
     if [ ! -e /sys/module/nvidia_rs ]; then
         echo "error: ${reason}; loading the nvidia_rs that was installed before" >&2
         if [ ! -f "${STAGE}/installed-nvidia_rs.ko" ] || ! load_core "${STAGE}/installed-nvidia_rs.ko"; then
@@ -633,12 +661,6 @@ post_load_failed() { # post_load_failed REASON: exits 1
             BRIDGE_KO="${STAGE}/installed-nvidia_rs_modeset_bridge.ko"
         fi
     fi
-    for (( i=${#LOADED_MODS[@]}-1; i>=0; i-- )); do
-        if ! timed_rmmod "${LOADED_MODS[$i]}"; then
-            echo "error: ${reason}; could not unload ${LOADED_MODS[$i]} to restore the removed modules" >&2
-            finish_recovery 1
-        fi
-    done
     UNBOUND_NVIDIA_RS=1
     rollback_teardown "${reason}"
 }
@@ -692,21 +714,7 @@ for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_m
     fi
 done
 
-if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-    if ! echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind; then
-        rollback_teardown "teardown failed (unbind ${PCI_BDF})"
-    fi
-    UNBOUND_NVIDIA_RS=1
-    if ! wait_nvidia_rs_unloadable && ! release_retained; then
-        rollback_teardown "teardown failed (nvidia_rs still pinned after 60 seconds)"
-    fi
-fi
-
-if [ -e /sys/module/nvidia_rs ]; then
-    if ! timed_rmmod nvidia_rs; then
-        rollback_teardown "teardown failed (rmmod nvidia_rs)"
-    fi
-fi
+unload_core || rollback_teardown "teardown failed (${UNLOAD_ERROR})"
 
 echo "=== 3. Loading Stage ${RELOAD_STAGE} modules ==="
 # Put in place after the teardown, so a reload refused before it leaves no mask behind (the staged copy goes with
