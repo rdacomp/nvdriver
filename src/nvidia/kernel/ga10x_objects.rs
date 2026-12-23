@@ -1510,7 +1510,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
 }
 /// Clears the PTEs of the `(va, len)` ranges under `root` (0 entries: not mapped) and retires them with
 /// [`Ga10xGpu::flush_for_release`] of `invalidate_pdb`. `false` when the flush or the invalidate failed: the GPU may
-/// still reach the buffers, the caller keeps them. `root` is live or quarantined (its tables exist), or 0: the space
+/// still reach the buffers, the caller keeps them (logged; stock divergence SD-61). `root` is live or quarantined (its tables exist), or 0: the space
 /// went first and was retired ([`retire_vas`]), or RM mapped nothing (UVM did: the flush is still issued).
 /// Known limit: `true` does not cover PTEs that UVM wrote for these buffers. They stay valid until
 /// UVM unregisters the channel, so the GPU may still reach the memory when RM frees the channel first.
@@ -1529,7 +1529,18 @@ fn unmap_ctx_bufs(
             off += 0x1000;
         }
     }
-    g.flush_for_release(invalidate_pdb).is_ok()
+    let retired = g.flush_for_release(invalidate_pdb);
+    if let Err(err) = retired {
+        ga10x_gsp::error_ratelimited(
+            g.pci,
+            b"context buffers not retired, their memory is kept (first va, bytes, root, errno)\0",
+            vas.first().copied().unwrap_or(0),
+            lens.iter().sum(),
+            root,
+            u64::from(err.unsigned_abs()),
+        );
+    }
+    retired.is_ok()
 }
 
 // Only unpublished backing can bypass eviction. Failed invalidations leave

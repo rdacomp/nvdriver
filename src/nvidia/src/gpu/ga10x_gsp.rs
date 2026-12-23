@@ -1041,7 +1041,7 @@ pub fn rc_journal(p: &[u8], gmc: bool) -> (u32, &[u8]) {
 }
 
 /// Whether `v`, read back from a flush register, says it is idle. A bus-loss or PRI-fault word never does, as callers
-/// free memory on it; stock only tests the busy bits.
+/// free memory on it; stock only tests the busy bits (stock divergence SD-60).
 const fn maintenance_idle(v: u32, busy: u32) -> bool {
     v & busy == 0 && !is_pri_fault_word(v)
 }
@@ -1052,7 +1052,8 @@ pub const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to `limit_us` ([`FB_FLUSH_TIMEOUT_US`]) with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy, at once if the
+/// register reads all ones: the GPU is off the bus and waiting for it cannot help (stock divergence SD-60).
 pub fn fb_flush_wait(
     limit_us: u64,
     mut read: impl FnMut() -> u32,
@@ -1061,14 +1062,16 @@ pub fn fb_flush_wait(
 ) -> bool {
     let idle = |v| maintenance_idle(v, FB_FLUSH_BUSY);
     for _ in 0..FB_FLUSH_FAST_READS {
-        if idle(read()) {
-            return true;
+        let v = read();
+        if idle(v) || v == u32::MAX {
+            return v != u32::MAX;
         }
     }
     let end = now_ns() + limit_us * 1000;
     loop {
-        if idle(read()) {
-            return true;
+        let v = read();
+        if idle(v) || v == u32::MAX {
+            return v != u32::MAX;
         }
         if now_ns() > end {
             return idle(read());
@@ -1442,7 +1445,9 @@ pub const fn mmu_invalidate_reg_val(all_pdb: bool, membar: bool) -> u32 {
 ///
 /// `expired` is checked after each busy read and acted on after one more, as `_nv041587rm` does: an
 /// operation that completed while the thread was off the CPU is not a timeout. The caller builds it from one deadline of
-/// [`L2_CACHE_OP_TIMEOUT_US`] for the whole operation, as stock does with one `GPU_TIMEOUT_DEFAULT`.
+/// [`L2_CACHE_OP_TIMEOUT_US`] for the whole operation, as stock does with one `GPU_TIMEOUT_DEFAULT`. All ones end the
+/// wait at once, as an error: the GPU is off the bus. Stock's poll (`_nv041588rm`) also ends there, but with `NV_OK`
+/// (stock divergence SD-60).
 pub fn flush_l2_sysmem_tu102<E>(
     mut expired: impl FnMut() -> bool,
     etimedout: E,
@@ -1454,8 +1459,12 @@ pub fn flush_l2_sysmem_tu102<E>(
     for reg in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
         wr32(reg, 1);
         let mut late = false;
-        while !maintenance_idle(rd32(reg), 3) {
-            if late {
+        loop {
+            let v = rd32(reg);
+            if maintenance_idle(v, 3) {
+                break;
+            }
+            if late || v == u32::MAX {
                 return Err(etimedout);
             }
             late = expired();
@@ -1473,7 +1482,7 @@ pub const L2_CACHE_OP_TIMEOUT_US: u64 = 4_000_000;
 
 /// Time limit of an FB flush, TLB invalidate or L2 cache operation after one of its kind timed out:
 /// callers hold the node mutex and free many objects in a row, so a stuck GPU must not cost each of
-/// them the full limit. Not a stock limit.
+/// them the full limit. Not a stock limit (stock divergence SD-59).
 pub const STUCK_RETRY_US: u64 = 10_000;
 
 /// The time limit of the next such operation, normally `full_us`; `stuck`: the last one timed out.
@@ -1508,7 +1517,8 @@ fn gh100_wait_ticket(
     let mut late = false;
     loop {
         let st = rd32(status).ok_or(Gh100TicketError::Read)?;
-        // A fault word has bit 31 set, as a pending ticket with the same value: poll on.
+        // A fault word has bit 31 set, as a pending ticket with the same value: poll on. All ones too: they are the
+        // pending ticket 0x7fffffff.
         let passed = first.wrapping_sub(st & 0x7fff_ffff) & 0x7fff_ffff > 0x8c;
         if st & 0x8000_0000 == 0 || (passed && !is_pri_fault_word(st)) {
             return Ok(());
@@ -9923,7 +9933,41 @@ mod tests {
     fn fb_flush_wait_never_takes_a_fault_word_for_idle() {
         for word in FAULT_WORDS {
             assert!(!run_fb_flush_wait(u64::MAX, word).0, "{word:#x}");
-            assert!(run_fb_flush_wait(5, word).0, "{word:#x}");
+            // A PRI fault may pass; all ones (the GPU is off the bus) end the wait at the first read.
+            let lost = word == u32::MAX;
+            assert_eq!(
+                run_fb_flush_wait(5, word),
+                (!lost, if lost { 1 } else { 6 }, 0),
+                "{word:#x}"
+            );
+        }
+        // lost in the timed part of the wait
+        let mut reads = (0..=FB_FLUSH_FAST_READS).map(|_| 1).chain([u32::MAX]);
+        let read = || reads.next().expect("polled after bus loss");
+        assert!(!fb_flush_wait(FB_FLUSH_TIMEOUT_US, read, || 0, || {}));
+        assert_eq!(reads.next(), None);
+    }
+
+    #[test]
+    fn flush_l2_sysmem_tu102_stops_on_bus_loss() {
+        for bad in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
+            let mut words = [2, u32::MAX].into_iter();
+            let mut writes = std::vec::Vec::new();
+            let r = flush_l2_sysmem_tu102(
+                || false, // never times out
+                -110i32,
+                || Ok(()),
+                |reg, _| writes.push(reg),
+                |reg| {
+                    if reg == bad {
+                        words.next().expect("polled after bus loss")
+                    } else {
+                        0
+                    }
+                },
+            );
+            assert_eq!((r, words.len()), (Err(-110), 0), "{bad:#x}");
+            assert_eq!(writes.last(), Some(&bad), "no later step on a lost GPU");
         }
     }
 

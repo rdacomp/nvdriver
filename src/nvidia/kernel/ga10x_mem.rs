@@ -2752,6 +2752,7 @@ impl Ga10xGpu {
     /// `kmemsysNeedInvalidateGpuCacheOnMap_GV100`, Turing; a superset on later chips) and makes
     /// later downgrade invalidates evict it again, as `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`
     /// asks for from GA100 on. On an error the caller must not install the PTEs.
+    /// Stock divergence SD-58.
     pub(crate) fn prepare_cached_sysmem_map(&mut self) -> Result<(), i32> {
         self.flush_l2_sysmem()?;
         self.mem.l2_cached_sysmem.store(true, Ordering::Relaxed);
@@ -2861,7 +2862,7 @@ pub(crate) mod test_regs {
         f()
     }
 
-    /// Makes `reg` read all ones (0: none) and zeroes the evict count.
+    /// Makes `reg` stay busy (0: none) and zeroes the evict count.
     pub(crate) fn set_stuck(reg: u32) {
         unsafe { nv_rs_test_regs(true, reg) };
     }
@@ -2872,7 +2873,13 @@ pub(crate) mod test_regs {
         unsafe { nv_rs_test_regs_word(0xbadf_1100) };
     }
 
-    /// Makes the next `reads` reads of `reg` all ones, until the next [`set_stuck`]. At most two registers.
+    /// Makes `reg` read all ones: the GPU is off the bus.
+    pub(crate) fn set_lost(reg: u32) {
+        set_stuck(reg);
+        unsafe { nv_rs_test_regs_word(u32::MAX) };
+    }
+
+    /// Makes the next `reads` reads of `reg` busy, until the next [`set_stuck`]. At most two registers.
     pub(crate) fn set_busy(reg: u32, reads: u32) {
         unsafe { nv_rs_test_regs_busy(reg, reads) };
     }
@@ -3082,6 +3089,21 @@ mod tests {
             assert_eq!(g.flush_l2_sysmem(), Ok(()));
             set_stuck(fw::NV_UFLUSH_L2_FLUSH_DIRTY);
             assert!(elapsed_us(|| fail(g)) >= fw::L2_CACHE_OP_TIMEOUT_US);
+        });
+    }
+
+    /// No wait for a GPU off the bus, and its next flush gets the short limit.
+    #[test]
+    fn a_lost_gpu_fails_the_flushes_at_once() {
+        with_regs(|| {
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            for reg in [fw::NV_UFLUSH_L2_FLUSH_DIRTY, fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
+                set_lost(reg);
+                assert!(elapsed_us(|| assert_eq!(g.flush_l2_sysmem(), Err(ETIMEDOUT))) < fw::STUCK_RETRY_US);
+            }
+            set_lost(fw::UFLUSH_FB_FLUSH);
+            assert!(elapsed_us(|| assert_eq!(g.mem.fb_flush_within(false), Err(ETIMEDOUT))) < fw::STUCK_RETRY_US);
         });
     }
 

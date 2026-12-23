@@ -28,7 +28,10 @@ void nv_rs_gpu_registry_unlock(size_t flags)
 }
 
 // BAR0 of a test that calls nv_rs_test_regs(): every register reads 0 (idle) except `stuck`, which
-// reads all ones, and the clock only moves by 1 ms with each read of it. The tests run on one thread.
+// reads TEST_REGS_BUSY, and the clock only moves by 1 ms with each read of it. The tests run on one thread.
+// Busy in every register that a wait polls: bits 0 and 1 (FB flush, L2), bit 31 (TLB invalidate, tickets), and as a
+// ticket 4 behind 0. Not all ones: that is a GPU off the bus.
+#define TEST_REGS_BUSY 0xfffffffb
 static bool test_regs_on;
 static struct { u32 reg, reads; } test_regs_busy[2];
 static u32 test_regs_stuck, test_regs_word, test_fb_flushes, test_l2_evicts, test_tlb_invalidates, test_tlb_word;
@@ -40,7 +43,7 @@ void nv_rs_test_regs(bool on, u32 stuck)
 {
     test_regs_on = on;
     test_regs_stuck = stuck;
-    test_regs_word = 0xffffffff;
+    test_regs_word = TEST_REGS_BUSY;
     test_regs_busy[0].reads = test_regs_busy[1].reads = 0;
     test_fb_flushes = 0;
     test_l2_evicts = 0;

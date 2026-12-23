@@ -82,6 +82,66 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/mmu/vram.rs` (`GV100_INTERNAL_RESERVE_MB_BASE`, `GV100_INTERNAL_RESERVE_MB_DEFAULT`, `default_gv100_internal_reserve_mb`, `gv100_vram_window_with_reserve`, comment `stock divergence SD-31`).
 - **Status**: Open.
 
+### SD-57: `SYS_COH` where stock picks `SYS_NONCOH` for a system-memory mapping without the snoop flag
+- **Stock:** `_nv026096rm` (`dmaAllocMapping`, 580.178.04): without `CACHE_SNOOP` in the NVOS46 flags the PTE aperture of
+  system memory is `SYS_NONCOH`, whatever the CPU caching of the pages.
+- **nvdriver:** follows the flag only for an uncached or write-combined allocation whose kernel mapping is uncached. It
+  writes `SYS_COH` for CPU-cached allocations, for shared pages, and for every mapping made while a DMA map of the pages
+  goes through a bounce buffer.
+- **Why:** those pages have a write-back CPU mapping, so their newest data can be in the CPU cache only. A read that does
+  not snoop would miss it.
+- **Stock's likely reason:** guess: the client asked for no snooping and keeps the caches coherent itself; it is faster.
+- **Suspect it when:** GPU access to system memory is slower than with stock for a client that leaves the flag clear.
+- **Code:** `src/nvidia/src/rmapi/memory.rs` (`resolve_sysmem_coherent`), evidence `reports/ga10x-pr1010-review-rea/README.md` (F9).
+- **Status:** open.
+
+### SD-58: the L2 evict for GPU-cached system memory runs at map on every GSP GPU, and at unmap per GPU
+- **Stock:** `kmemsysNeedInvalidateGpuCacheOnMap` (`_nv041642rm`, `_nv041641rm`) evicts at map on GV100 and Turing only.
+  `kmemsysNeedInvalidateGpuCacheOnUnmap` (`_nv041644rm`) evicts at unmap on GA100 and later only, for each mapping.
+- **nvdriver:** on GSP GPUs, evicts before every such PTE is written, on every chip. Once one was mapped since boot,
+  every downgrade flush ends with an evict, on Turing too. The native GV100 path does not evict at map.
+- **Why:** one rule and one flag for each GPU instead of tracking the mappings; an extra evict costs time only.
+- **Stock's likely reason:** the extra evicts are not needed on those chips.
+- **Suspect it when:** unmaps are slower than with stock after a program mapped GPU-cached system memory.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`Ga10xGpu::prepare_cached_sysmem_map`, `downgrade_steps`).
+- **Status:** open.
+
+### SD-59: short waits for a flush after one timed out
+- **Stock:** each L2 operation, FB flush and TLB invalidate waits up to `GPU_TIMEOUT_DEFAULT` (4 s in graphics mode).
+- **nvdriver:** 4 s for an L2 operation, 100 ms for an FB flush, 200 ms for a TLB invalidate. After a timeout the next
+  one of that kind waits 10 ms, until one completes. For the FB flush and the invalidate only callers that keep the
+  memory on a failure do so; there the next invalidate may not be issued at all.
+- **Why:** releases run one after the other under the node lock, so a stuck GPU would block every program for minutes.
+- **Stock's likely reason:** guess: a timeout there leads to a GPU reset, so it is not repeated for each object.
+- **Suspect it when:** releases fail, or memory stays allocated, on a GPU that was only slow for a moment.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`STUCK_RETRY_US`, `retry_limit_us`).
+- **Status:** open.
+
+### SD-60: a PRI fault word or a lost GPU never counts as a completed flush
+- **Stock:** the L2 polls (`_nv041588rm`, `_nv041587rm`) only test the busy bits, so a fault word with these bits clear
+  ends the wait as done. When the GPU is marked lost they end at once and return `NV_OK`.
+- **nvdriver:** a fault word (`0xbad.....`) counts as busy. All ones end the FB flush wait and the Turing-to-Ada L2 wait at
+  once, as a failure. The TLB invalidate and the L2 tickets of GH100 and later wait to their limit: a single bad read must
+  not skip an invalidate, and all ones are a valid ticket.
+- **Why:** the callers free memory after a completed flush. A failed one keeps it (SD-61).
+- **Stock's likely reason:** guess: a lost GPU cannot write memory any more, so the caller may go on.
+- **Suspect it when:** memory stays allocated after a GPU fell off the bus, or after a register access fault.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`maintenance_idle`, `fb_flush_wait`, `flush_l2_sysmem_tu102`).
+- **Status:** open.
+
+### SD-61: memory is kept when the flush after its unmap fails
+- **Stock:** not derived for every caller; when the GPU is lost the L2 poll returns `NV_OK` and the free goes on.
+- **nvdriver:** a release whose FB flush, TLB invalidate or L2 evict failed keeps the memory: context buffers until the
+  GPU session ends, system memory of an RM allocation and pinned pages of a UVM external mapping until reboot. For
+  context buffers the kernel log says `context buffers not retired, their memory is kept`.
+- **Why:** the GPU may still reach the memory. A leak after a failure is safer than a write into reused pages.
+- **Stock's likely reason:** guess: stock resets the GPU after such a timeout.
+- **Suspect it when:** VRAM or system memory is missing after a flush timeout, or registering the same user pages again
+  fails with `NV_ERR_NOT_SUPPORTED`.
+- **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`unmap_ctx_bufs`), `src/nvidia/kernel/rmapi_node.rs`
+  (`flush_gpu_tlb_for_release`).
+- **Status:** open. Trying the flush again later is #1736.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed

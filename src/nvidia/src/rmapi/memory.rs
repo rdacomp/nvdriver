@@ -7628,6 +7628,7 @@ pub fn resolve_mapping_pte_attrs(
 /// `reports/ga10x-pr1010-review-rea/README.md` (F9). Divergence, safe direction: CPU-cached
 /// (`cpu_cache == 0`, or pages whose kernel mapping is not UC), bounced, shared and RUSD pages stay `SYS_COH`
 /// without the flag, where stock would pick `SYS_NONCOH` (snooping is never stale; no-snoop can be).
+/// Stock divergence SD-57.
 pub fn resolve_sysmem_coherent(dma_flags: u32, cpu_cache: u32, shared: bool, rusd: bool) -> bool {
     const NVOS46_FLAGS_CACHE_SNOOP_ENABLE: u32 = 1 << 4;
     (dma_flags & NVOS46_FLAGS_CACHE_SNOOP_ENABLE) != 0 || cpu_cache == 0 || shared || rusd

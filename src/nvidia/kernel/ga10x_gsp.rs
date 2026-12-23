@@ -297,6 +297,11 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
     unsafe { nv_rs_ga10x_error(pci, what.as_ptr(), a, b, c, d) };
 }
 
+/// [`error`] for a report that can come once per object: one rate limit for all of them.
+pub(crate) fn error_ratelimited(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
+    unsafe { nv_rs_ga10x_error_ratelimited(pci, what.as_ptr(), a, b, c, d) };
+}
+
 /// A GMCAPI driver profile boots AD10x only: any other family is refused with `EOPNOTSUPP` and logged with
 /// `PMC_BOOT_0`. `boot` checks it before the DMA context and bus mastering, `init` again on its own reading.
 fn gmc_family_check(pci: *mut c_void, gmc: bool, family: GspFirmwareChipFamily, boot0: u32) -> Result<(), i32> {
