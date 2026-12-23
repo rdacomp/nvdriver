@@ -1000,8 +1000,8 @@ class DrmSuspendStopsDeferredFlips(unittest.TestCase):
         self.assertRegex(setter, r"mutex_lock\(&nv_crtc->pending_lock\);\s*WRITE_ONCE\(nv_dev->hw_suspended, suspended\);")
         self.assertRegex(setter, r"if \(suspended\)\s*cancel_delayed_work_sync\(&nv_crtc->flip_retry_work\);")
         self.assertRegex(setter, r"else if \(pending\)\s*schedule_delayed_work\(&nv_crtc->flip_retry_work, 0\);")
-        self.assertIn("nv_rs_drm_set_suspended(nv_dev, true);", func(drm, "nv_rs_drm_cb_gpu_suspend"))
-        self.assertIn("nv_rs_drm_set_suspended(nv_dev, false);", func(drm, "nv_rs_drm_cb_gpu_resume"))
+        self.assertIn("nv_rs_drm_set_suspended(to_nv_drm_dev(dev), true);", func(drm, "nv_rs_drm_cb_gpu_suspend"))
+        self.assertIn("nv_rs_drm_set_suspended(to_nv_drm_dev(dev), false);", func(drm, "nv_rs_drm_cb_gpu_resume"))
 
 
 class KmsCommitScanoutContract(unittest.TestCase):
@@ -1498,10 +1498,10 @@ static struct { int (*commit_head)(void *, const struct nv_rs_kms_head_commit *)
                 int (*move_cursor)(void *, u32, s32, s32); }
     nv_kms = { commit_head, quiesce_scanout, validate_commit, move_cursor };
 static bool c_cursor_locked(void) { return c.cursor_lock == 1; }
-static bool modeset = true;
-static int nv_rs_drm_list_lock, hotplug_events;
-static struct list_head nv_rs_drm_devices;
-#define drm_kms_helper_hotplug_event(d) ((void)(d), hotplug_events++)
+static int hotplug_events;
+static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id);
+#define drm_dev_put(d) ((void)(d))
+#define nv_rs_drm_send_hotplug(d) ((void)(d), hotplug_events++)
 #define usleep_range(a, b) ((void)0)
 #define list_empty(h) ((h)->next == (h))
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -1519,6 +1519,7 @@ static void nv_rs_kms_exit(int idx) { assert(idx == 5 && kms_sections > 0); kms_
 %s
 static struct nv_rs_drm_device nd;
 static struct drm_device dev;
+static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id) { return gpu_id == nd.gpu_id ? nd.dev : NULL; }
 static struct nv_rs_drm_fb pfb, cfb, old_pfb, old_cfb;
 static struct drm_plane_state ps, cs;
 static struct drm_plane primary, cursor;
@@ -1651,8 +1652,6 @@ static void go_dark(void)
         pool[i].base.format = &formats[0];
     pin16();
     nd.gpu_id = 7; nd.dev = &dev; nd.num_heads = 1; nd.crtcs = &c; nd.hw_suspended = false;
-    nv_rs_drm_devices.next = nv_rs_drm_devices.prev = &nd.link;
-    nd.link.next = nd.link.prev = &nv_rs_drm_devices;
     nd.num_connectors = 2;
     memset(nd.connectors, 0, sizeof(nd.connectors));
     nd.connectors[0].base.state = &lit_by_c;
@@ -1986,7 +1985,7 @@ int main(int argc, char **argv)
                     else
                         flip(21);
                     assert(offs == before + lit && commits == lit && dark == !lit && nodes == (lit ? 0 : 16));
-                    assert(warned == (lit && !ok) && c.pending_lock == 0 && nv_rs_drm_list_lock == 0 && depth == 0);
+                    assert(warned == (lit && !ok) && c.pending_lock == 0 && depth == 0);
                 }
         break;
     }
