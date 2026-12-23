@@ -411,7 +411,7 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn register_vas_pages(&mut self, root: u64, initial: &[u64]) -> Result<(), i32> {
+    pub(crate) fn register_vas_pages(&mut self, root: u64, initial: &[u64]) -> Result<(), i32> {
         // Root 0 marks a free slot.
         if root == 0 || self.vas_pages.iter().any(|entry| entry.root == root) {
             return Err(EINVAL);

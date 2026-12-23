@@ -253,6 +253,11 @@ fn time_map(g: &mut Ga10xGpu, phys: u64) -> Result<(u64, u64), i32> {
     let mut best = (u64::MAX, u64::MAX);
     for _ in 0..TIMED_ROUNDS {
         let root = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        // mapping and `free_space` need the root's table list
+        if let Err(e) = g.mem.register_vas_pages(root, &[root]) {
+            g.mem.free(root, 0x1000);
+            return Err(e);
+        }
         let start = now_ns();
         let mapped = g
             .mem
@@ -332,7 +337,7 @@ mod tests {
     use super::*;
     use crate::ga10x::{get, with_test_control_gpu};
     use crate::ga10x_gsp::{with_test_rm_replies, with_test_running_no_send_transport};
-    use nv_rs_core::gpu::ga10x_gsp::StaticInfo;
+    use nv_rs_core::gpu::ga10x_gsp::{StaticInfo, SysmembarFlush};
     use nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE;
 
     unsafe extern "C" {
@@ -378,6 +383,31 @@ mod tests {
                 });
             });
         }
+    }
+
+    /// The timed root is not one of `vas_server_pdes`: without its own table list nothing can be mapped into it.
+    #[test]
+    fn timing_maps_into_its_own_root_and_frees_every_table() {
+        with_test_running_no_send_transport(|gsp| {
+            with_test_control_gpu(0x7777_0046, gsp, || {
+                let g = get(0x7777_0046).expect("test gpu");
+                // SAFETY: the fixture's handle is owned here until the close below.
+                let pci = unsafe { fixture_pci_create() };
+                g.sys.open(pci, 0x1000).unwrap();
+                g.mem
+                    .init_zero_fb(pci, StaticInfo::default(), false, false, &mut g.sys)
+                    .unwrap();
+                // this flush needs no register: it refuses, after the mapping is made
+                g.mem.flush_mode = SysmembarFlush::GspControl;
+                assert_eq!(time_map(g, 0x1000), Err(-95));
+                assert_eq!((g.mem.int_used, g.mem.test_vas_pages_len()), (0, 0));
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+                // SAFETY: the pool is gone and the handle is still owned here.
+                assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            });
+        });
     }
 
     #[test]
