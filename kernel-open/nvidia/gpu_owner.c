@@ -2978,6 +2978,9 @@ void nv_rs_gpu_registry_unlock(unsigned long flags)
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
+static atomic_t cleanup_retry_works = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(cleanup_retry_lock);
+static bool cleanup_retry_stopping;
 static DECLARE_WAIT_QUEUE_HEAD(owner_wait);
 static bool module_init_committed;
 bool nv_rs_gpu_module_get(void) { return try_module_get(THIS_MODULE); }
@@ -3026,9 +3029,15 @@ static void destroy_owner(void *opaque)
 static void schedule_retry(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
-    atomic_inc(&cleanup_retries);
-    pr_warn_ratelimited("nvidia_rs: retaining removed GPU for cleanup retry\n");
-    queue_delayed_work(cleanup_queue, &owner->retry, msecs_to_jiffies(100));
+    unsigned long flags;
+    spin_lock_irqsave(&cleanup_retry_lock, flags);
+    if (!cleanup_retry_stopping &&
+        queue_delayed_work(cleanup_queue, &owner->retry, msecs_to_jiffies(100))) {
+        atomic_inc(&cleanup_retry_works);
+        atomic_inc(&cleanup_retries);
+        pr_warn_ratelimited("nvidia_rs: retaining removed GPU for cleanup retry\n");
+    }
+    spin_unlock_irqrestore(&cleanup_retry_lock, flags);
 }
 static void retry_worker(struct work_struct *work)
 {
@@ -3036,25 +3045,37 @@ static void retry_worker(struct work_struct *work)
     if (owner->retiring_dma) {
         if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
             schedule_retry(owner);
-            return;
+            goto done;
         }
         owner->retiring_dma = false;
         nv_rs_gpu_release_driver(owner->gpu);
     } else {
         nv_rs_gpu_retry_cleanup(owner->gpu);
     }
+done:
+    /* A delayed work still on its timer is not drained by destroy_workqueue;
+     * count every queued retry until its worker has finished. */
+    if (atomic_dec_and_test(&cleanup_retry_works))
+        wake_up_all(&owner_wait);
 }
 int nv_rs_gpu_owner_queue_init(void)
 {
+    cleanup_retry_stopping = false;
     cleanup_queue = alloc_ordered_workqueue("nvidia_rs_cleanup", WQ_MEM_RECLAIM);
     return cleanup_queue ? 0 : -ENOMEM;
 }
 void nv_rs_gpu_owner_queue_destroy(void)
 {
     /* DMA ownership pins the module until the PCI lease retires. Join owners
-     * finishing after their final put, including delayed Rust cleanup. */
+     * finishing after their final put, including delayed Rust cleanup and a
+     * timer-queued DMA retirement retry that has not run yet. */
     if (cleanup_queue) {
-        wait_event(owner_wait, atomic_read(&pending_owners) == 0);
+        unsigned long flags;
+        spin_lock_irqsave(&cleanup_retry_lock, flags);
+        cleanup_retry_stopping = true;
+        spin_unlock_irqrestore(&cleanup_retry_lock, flags);
+        wait_event(owner_wait, atomic_read(&pending_owners) == 0 &&
+                               atomic_read(&cleanup_retry_works) == 0);
         destroy_workqueue(cleanup_queue);
         cleanup_queue = NULL;
     }

@@ -525,6 +525,9 @@ struct RegisteredGpu {
     /// End of the PMA frame window (`set_gpu_pma_window`): `pma_alloc_pages` hands out no frame
     /// at or past it. `u64::MAX`: the frame buffer bounds it; 0: no window, every frame refused.
     pma_limit: u64,
+    /// Device-wide DMA retirement was recorded for this GPU; cleared when a live
+    /// runtime registers the GPU again.
+    device_retired: bool,
 }
 
 impl RegisteredGpu {
@@ -1120,6 +1123,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
+                slot.device_retired = false;
                 return Ok(idx);
             }
         }
@@ -1131,6 +1135,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
                     pma_limit: u64::MAX,
+                    device_retired: false,
                 });
                 return Ok(idx);
             }
@@ -2782,6 +2787,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// Record device-wide DMA retirement before recycling the GPU or its engine slot.
     pub fn retire_gpu_channels(&mut self, gpu_id: u32) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.desc.gpu_id == gpu_id {
+                gpu.device_retired = true;
+            }
+        }
         for channel in self.channels.iter_mut().flatten() {
             if channel.hw_gpu_id == gpu_id && channel.has_hw_resources() {
                 channel.hw_retiring = true;
@@ -2980,6 +2990,12 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         self.active_address_space_slot(va_space)?;
         let gpu_id = self.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu);
         let engine_lifetime = self.vas_hw_lifetime(va_space);
+        let device_retired = gpu_id.is_some_and(|id| {
+            self.gpus
+                .iter()
+                .flatten()
+                .any(|gpu| gpu.desc.gpu_id == id && gpu.device_retired)
+        });
         let handle = self.alloc_handle();
         for slot in self.retained_channels.iter_mut() {
             if slot.is_none() {
@@ -2992,7 +3008,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     stopped: false,
                     gpu_id,
                     engine_lifetime,
-                    device_retired: false,
+                    device_retired,
                     bound_resources: 0,
                 });
                 return Ok(handle);
@@ -5699,10 +5715,10 @@ mod tests {
                 0x10000,
                 0x1000,
             );
-            (retained, ch, tsg)
+            (vas, retained, ch, tsg)
         };
-        let (retained_a, ch_a, _) = make(gpu_a, 1);
-        let (retained_b, ch_b, tsg_b) = make(gpu_b, 2);
+        let (vas_a, retained_a, ch_a, _) = make(gpu_a, 1);
+        let (vas_b, retained_b, ch_b, tsg_b) = make(gpu_b, 2);
         reg.channel_clear_hw_bind(ch_b);
         assert_eq!(reg.tsg_destroy(tsg_b), NvStatus::OK);
         assert!(reg.channel_gpfifo_mapping(ch_b).is_some());
@@ -5720,6 +5736,22 @@ mod tests {
         );
         assert_eq!(reg.stop_channel(retained_a, false), NvStatus::OK);
         assert_eq!(reg.channel_destroy(ch_a), NvStatus::OK);
+
+        // A channel retained after device retirement inherits the retirement at
+        // GPU level, even on a VA space whose engine lifetime is zero.
+        let late_a = reg
+            .retain_channel(vas_a, 1, 2, BridgeOwner::default())
+            .unwrap();
+        assert!(reg.retained_channel_device_retired(late_a));
+        assert_eq!(
+            reg.bind_channel_resources(late_a, 1),
+            crate::uvm::status::INVALID_STATE
+        );
+        let late_b = reg
+            .retain_channel(vas_b, 1, 2, BridgeOwner::default())
+            .unwrap();
+        assert!(!reg.retained_channel_device_retired(late_b));
+        assert_eq!(reg.bind_channel_resources(late_b, 1), NvStatus::OK);
     }
 
     #[test]

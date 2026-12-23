@@ -98,14 +98,14 @@ a new entry starts at SD-26.
 
 ---
 
-### SD-74 — At most four asynchronous PMU requests are outstanding at once
+### SD-91 — At most four asynchronous PMU requests are outstanding at once
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv052461rm`, `_nv028648rm`, `_nv028644rm`) keeps a request-table entry per sequence id (64 slots): an asynchronous post reserves its request memory until the matching reply retires it, and another request can use any free sequence id.
 - **nvdriver**: `Transport` (`pmu_fbq`) tracks outstanding asynchronous requests (`request[0] & 3` 2 or 3) in a compact four-entry `async_slots` table. When all four slots are in use, a fifth asynchronous request returns `NO_MEMORY` (`0x1a`) before allocating a sequence or publishing a doorbell, so no command memory or sequence is held. Synchronous requests and the retired-reply record (`async_status`/`async_status_valid`) still cover all 64 sequence ids.
 - **Why**: a fixed four-entry table avoids a second 64-entry per-sequence slot array (and its in-place initializer) in the kernel transport while covering every current caller; the LPWR load and the video-client clock updates keep at most a few requests in flight before the next synchronous handshake.
 - **Stock's likely reason**: guess: stock's single per-sequence request table is shared by the synchronous and asynchronous command paths, so it needs no separate outstanding-request limit.
 - **Suspect it when**: a fifth asynchronous PMU request is attempted before an earlier async reply retires and `Transport::execute*` returns `NO_MEMORY` (`0x1a`) with no command published (`last_execute_published` false). Retire earlier async replies or keep at most four asynchronous requests in flight.
-- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`ASYNC_SLOTS`, comment `stock divergence SD-74`).
+- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`ASYNC_SLOTS`, comment `stock divergence SD-91`).
 - **Status**: Open.
 
 ### SD-67: the GV100 memory idle counter also counts PCIe activity

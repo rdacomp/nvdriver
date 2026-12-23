@@ -70,7 +70,7 @@ const REQUEST_COEFFICIENT_MASK: u32 = 0x1ff << 4;
 /// out-of-field bits are status/encoding bits that differ between the boot P8
 /// bypass encoding (`0x3020_00bd`) and the P0/P5 FLL encoding (`0x1020_0xxx`)
 /// observed on stock 580.95.05 for the same controller. Both modes 1 and 3 are
-/// accepted by [`read_fll_requests`](crate::gpu::gp107_pmu), so requiring the
+/// accepted by `BoardGroups::read_fll_requests` (`src/nvidia/kernel/gp107_pmu.rs`), so requiring the
 /// raw mode/high bits to equal the pre-PMU snapshot failed teardown on a
 /// firmware-normalized but frequency-identical restore.
 pub fn clock_snapshot_word_matches(index: usize, observed: u32, baseline: u32) -> bool {

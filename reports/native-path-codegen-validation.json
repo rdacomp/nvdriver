@@ -19,11 +19,11 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      712
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
+      504
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
+      "<nv_rs_codegen_audit::pci::LinuxPci>::service_pmu_irq",
       504
     ],
     [
@@ -59,15 +59,19 @@
       328
     ],
     [
+      "<nv_rs_core::gpu::pmu_init::Receiver>::receive::<nv_rs_core::gpu::pmu_dmem::BootstrapPort<nv_rs_codegen_audit::pci::IrqRegisters>>",
+      328
+    ],
+    [
       "nv_rs_codegen_audit::ga10x_kchan::build_inner",
       328
     ],
     [
-      "nv_rs_codegen_audit::ga10x_kchan::channel",
+      "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "nv_rs_codegen_audit::ga10x_kchan::channel",
       312
     ],
     [
@@ -83,15 +87,11 @@
       280
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv",
-      280
-    ],
-    [
       "<nv_rs_codegen_audit::device_software::Stored>::construct",
       280
     ]
   ],
-  "object_sha256": "66e706455eef1487092c187a336117edf5cb27d4abe85a9f39ad2a9d05ce45b0",
+  "object_sha256": "a1e7453de9599a04da0e01cc2ed12007160f066263e6211ce0b7cd2838e9dd1f",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

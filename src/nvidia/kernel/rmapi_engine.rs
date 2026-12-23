@@ -6372,26 +6372,28 @@ impl LiveEngine {
     }
 
     /// [`Engine::evict_ctx`] that reports whether the channel is known to be off the GPU: the
-    /// status of the checked disable, else of the checked TSG preempt. TIMEOUT (0x65) only
-    /// when the `TSG_PREEMPT` poll ran out (the TSG did not leave the engine, e.g. a kernel
-    /// that does not end); INVALID_STATE for every failed access, including a scheduling cycle
-    /// or bus flush that timed out. The WFI pointer is cleared only once the channel is disabled and
-    /// the preempt completed: a context that may still be loaded, or loaded again by a channel the
-    /// disable did not reach, keeps it, so FECS can still save it and the preempt-timeout recovery
-    /// finds the channel as the hardware has it.
+    /// status of the checked disable, else of the checked TSG preempt, and whether the disable
+    /// itself was written. TIMEOUT (0x65) only when the `TSG_PREEMPT` poll ran out (the TSG did
+    /// not leave the engine, e.g. a kernel that does not end); INVALID_STATE for every failed
+    /// access, including a scheduling cycle or bus flush that timed out. The WFI pointer is
+    /// cleared only once the channel is disabled and the preempt completed: a context that may
+    /// still be loaded, or loaded again by a channel the disable did not reach, keeps it, so
+    /// FECS can still save it and the preempt-timeout recovery finds the channel as the
+    /// hardware has it.
     pub(crate) fn evict_ctx_checked(
         &mut self,
         gpu: u32,
         group: u32,
         channel: u32,
         instance: Instance,
-    ) -> NvStatus {
+    ) -> Eviction {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
         let disabled = self.disable_checked(channel);
+        let disable_issued = disabled == status::OK;
         let mut preempted = self.preempt_group_checked(gpu, group);
-        if disabled == status::OK && preempted == status::OK {
+        if disable_issued && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
             let cleared = self.pramin_write32_checked(instance.address + 0x210, 0x4).is_ok()
                 && self.pramin_write32_checked(instance.address + 0x214, 0).is_ok()
@@ -6400,7 +6402,10 @@ impl LiveEngine {
                 preempted = status::INVALID_STATE;
             }
         }
-        if disabled != status::OK { disabled } else { preempted }
+        Eviction {
+            status: if disabled != status::OK { disabled } else { preempted },
+            disabled: disable_issued,
+        }
     }
 
     /// `NV_PFIFO_INTR_0_SCHED_ERROR` (`0x2100` bit 8); the code is in `0x254c` bits 7:0.
@@ -12271,9 +12276,14 @@ impl Engine for LiveEngine {
             }
             return Eviction::disabled(status::OK);
         }
-        // The RM control keeps answering OK, as before; UVM's channel stop uses the status.
-        let _ = self.evict_ctx_checked(gpu, group, channel, instance);
-        Eviction::disabled(status::OK)
+        // The RM control keeps answering OK, as before; UVM's channel stop uses the status,
+        // and the disable progress is reported separately so a failed CCSR read before the
+        // disable write leaves the channel's enabled record intact.
+        let evicted = self.evict_ctx_checked(gpu, group, channel, instance);
+        Eviction {
+            status: status::OK,
+            disabled: evicted.disabled,
+        }
     }
 
     fn scrub_video_memory(
@@ -17340,7 +17350,13 @@ mod tests {
         ] {
             let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, preempt), (0x2100, 0), (0x259c, 0)]);
             mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
-            assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), expected);
+            assert_eq!(
+                eng.evict_ctx_checked(0x100, 6, 0x10, instance),
+                Eviction {
+                    status: expected,
+                    disabled: true,
+                }
+            );
             assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), wfi);
             assert_eq!(
                 eng.evict_ctx(0x100, 6, 0x10, instance),
@@ -17426,7 +17442,13 @@ mod tests {
         );
         mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
         assert_eq!(eng.preempt_group_checked(0x100, 6), status::INVALID_STATE);
-        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        assert_eq!(
+            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
+            Eviction {
+                status: status::INVALID_STATE,
+                disabled: true,
+            }
+        );
         assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), 0x1234_5000_0000_0005);
         assert_eq!(
                 eng.evict_ctx(0x100, 6, 0x10, instance),
@@ -17437,13 +17459,33 @@ mod tests {
         // pending bit clear), and an unreadable CCSR word fails the disable.
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0), (0x2100, 0), (0x259c, 0)]);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2634));
-        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        assert_eq!(
+            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
+            Eviction {
+                status: status::INVALID_STATE,
+                disabled: true,
+            }
+        );
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
         let ccsr = CCSR_BASE + 4 + 8 * 0x10;
         MOCK_PRAMIN.with(|m| {
             m.borrow_mut().as_mut().unwrap().plain_regs.insert(ccsr, 0xbadf_5040);
         });
-        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        assert_eq!(
+            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
+            Eviction {
+                status: status::INVALID_STATE,
+                disabled: false,
+            }
+        );
+        assert_eq!(
+            eng.evict_ctx(0x100, 6, 0x10, instance),
+            Eviction {
+                status: status::OK,
+                disabled: false,
+            },
+            "a failed CCSR read leaves the channel's enabled record intact while the RM control answers OK"
+        );
         eng.clear_and_free();
         // A TSG preempt that completes while the disable failed: a channel the disable did not
         // reach may be scheduled again, so its WFI pointer stays.
@@ -17459,7 +17501,13 @@ mod tests {
         });
         assert_eq!(eng.preempt_group_checked(0x100, 6), status::OK);
         mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
-        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        assert_eq!(
+            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
+            Eviction {
+                status: status::INVALID_STATE,
+                disabled: false,
+            }
+        );
         assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), 0x1234_5000_0000_0005);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
         eng.clear_and_free();
