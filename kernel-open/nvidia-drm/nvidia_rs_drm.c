@@ -3570,7 +3570,7 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_gem_object *nv_gem;
 	u64 pitch, size;
-	int ret;
+	int idx, ret;
 
 	if (!args->width || !args->height || !args->bpp)
 		return -EINVAL;
@@ -3578,12 +3578,16 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	pitch = ALIGN((u64)args->width * DIV_ROUND_UP(args->bpp, 8), 256);
 	size = PAGE_ALIGN(pitch * args->height);
 
+	/* Unplug waits for this section, so the allocation cannot land on a replacement GPU. */
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
 	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
 	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
 	nv_gem = nv_rs_gem_create_nvkms(
 		nv_dev, size, 0, 0,
 		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	drm_dev_exit(idx);
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 
@@ -5157,6 +5161,23 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
 
+/* The display function at the GPU's bus and slot (the gpu_id has no function number), with a reference. */
+static struct pci_dev *nv_rs_drm_gpu_pci_dev(u32 gpu_id)
+{
+	struct pci_dev *pdev;
+	u32 fn;
+
+	for (fn = 0; fn < 8U; fn++) {
+		pdev = pci_get_domain_bus_and_slot(gpu_id >> 16, (gpu_id >> 8) & 0xffU,
+						   PCI_DEVFN(gpu_id & 0xffU, fn));
+		if (pdev && pdev->vendor == PCI_VENDOR_ID_NVIDIA &&
+		    (pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
+			return pdev;
+		pci_dev_put(pdev);
+	}
+	return NULL;
+}
+
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
 	struct nv_rs_drm_device *nv_dev, *placeholder = NULL;
@@ -5218,15 +5239,29 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	atomic64_set(&nv_dev->master_start_time, 0);
 
 	nv_dev->gpu_id = gpu_id;
-	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
-	if (ret)
+	ret = (fallback_pdev ? nv_kms.open_unbound_device : nv_kms.open_device)(gpu_id,
+										&nv_dev->kms_dev);
+	if (ret && ret != -ENODEV && !modeset) {
+		/* The GPU, its display session or Core did not come up, or an old device of a
+		 * replaced GPU is still open.  As in stock, the render node of modeset=0 does not
+		 * need them: register it without a KMS device.  -ENODEV means that the GPU is gone. */
+		nv_dev->pdev = nv_rs_drm_gpu_pci_dev(gpu_id);
+		if (!nv_dev->pdev)
+			goto err_free;
+		/* no KMS device to detach: the release of an import must not wait for one */
+		complete_all(&nv_dev->kms_detached);
+	} else if (ret) {
 		goto err_free;
-	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
-	if (ret)
-		goto err_close_kms;
-	nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
+	} else {
+		ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
+		if (ret)
+			goto err_close_kms;
+		nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
+	}
 
-	if (nv_dev->caps.os_device_ptr) {
+	if (nv_dev->pdev) {
+		parent_dev = &nv_dev->pdev->dev;
+	} else if (nv_dev->caps.os_device_ptr) {
 		parent_dev = (struct device *)nv_dev->caps.os_device_ptr;
 		if (parent_dev->bus == &pci_bus_type)
 			nv_dev->pdev = pci_dev_get(to_pci_dev(parent_dev));

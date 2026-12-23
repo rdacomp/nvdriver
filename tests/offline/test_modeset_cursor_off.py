@@ -97,6 +97,8 @@ struct nv_rs_kms_gpu_caps {
     u32 cursor_channel_class;
 };
 
+#define READ_ONCE(x) (x)
+
 struct nv_rs_kms_head_state {
     bool hw_active;
     u32 cursor_surface_handle;
@@ -106,6 +108,8 @@ struct nv_rs_kms_head_state {
 
 struct nv_rs_kms_device {
     struct mutex commit_lock;
+    bool gpu_leaving;
+    bool gpu_left;
     u8 *disp_bar0;
     bool hw_channels_ready;
     bool cursor_ready[4];
@@ -259,6 +263,7 @@ class TestModesetCursorOff(unittest.TestCase):
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static int kms_commit_lock("),
                 extract_function(source, "static int kms_move_cursor("),
                 extract_function(source, "static long nv_rs_modeset_set_cursor_image("),
             ]

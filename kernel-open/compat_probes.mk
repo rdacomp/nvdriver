@@ -69,6 +69,12 @@ ifeq ($(shell grep -Fq '$(NV_RS_CLASS_DEVNODE_DECL)' $(NV_RS_CLASS_H) 2>/dev/nul
 ccflags-y += -DNV_RS_CLASS_DEVNODE_CONST_DEV
 endif
 
+# pm_runtime_get_if_active() lost its ign_usage_count argument in 6.9.
+NV_RS_PM_GET_IF_ACTIVE_OLD_DECL := pm_runtime_get_if_active(struct device *dev, bool
+ifeq ($(shell grep -Fqs '$(NV_RS_PM_GET_IF_ACTIVE_OLD_DECL)' $(srctree)/include/linux/pm_runtime.h && echo y),y)
+ccflags-y += -DNV_RS_PM_RUNTIME_GET_IF_ACTIVE_IGN_USAGE
+endif
+
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h
 ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR

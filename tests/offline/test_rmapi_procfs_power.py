@@ -33,6 +33,7 @@ FIXTURE = r"""
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
@@ -54,8 +55,10 @@ static struct { u32 flags; } acpi_gbl_FADT;
 
 #define NV_RS_RMAPI_MAX_GPUS 4
 %(defines)s
+struct nv_rs_gpu_owner { const char *dynamic, *vidmem; };
 struct nv_rs_rmapi_gpu_node {
     bool live;
+    struct nv_rs_gpu_owner *owner;
     u32 gpu_id;
     atomic_t gcx_support;
     atomic_t idle_pstate_mode;
@@ -72,6 +75,18 @@ struct nv_rs_rmapi_gpu_node {
 };
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static int nv_rs_rmapi_gpu_dev_lock;
+static int nv_rs_rmapi_lock;
+static void nv_rs_rmapi_lock_acquire(void) { if (nv_rs_rmapi_lock++) abort(); }
+static void mutex_unlock(int *lock) { if (--*lock) abort(); }
+static struct nv_rs_gpu_owner *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner; }
+/* The owner and its power state are read under the lock only. */
+static void nv_rs_gpu_pm_rtd3_status(struct nv_rs_gpu_owner *state, const char **dynamic, const char **vidmem)
+{
+    if (nv_rs_rmapi_lock != 1)
+        abort();
+    *dynamic = state->dynamic;
+    *vidmem = state->vidmem;
+}
 static bool idle_pstate;
 static bool nv_rs_idle_pstate(void) { return idle_pstate; }
 static bool nvpcf_present;
@@ -189,19 +204,25 @@ int main(void)
     laptop_tgp_snap.target_mw = 0;
     nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x65, 2, 0, 0, true);
     show(node);
+    /* 17: runtime PM on and suspended */
+    node->owner = &(struct nv_rs_gpu_owner){ "Enabled (fine-grained)", "Off" };
+    show(node);
+    /* 18: the owner of a GPU that is not live is not read */
+    node->live = false;
+    show(node);
     return 0;
 }
 """
 
 
-def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False):
-    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 never enabled
-    ("Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear ("Disabled"), and Notebook Dynamic
-    Boost reflecting ACPI \\_SB.NPCF presence."""
+def stock(gc6, gcoff, s0ix_platform, rtd3="Not supported", vidmem="Active", dynamic_boost=False):
+    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 and video
+    memory state of the GPU's owner ("Not supported" and "Active" without one), s0ix_pm_enabled clear ("Disabled"),
+    and Notebook Dynamic Boost reflecting ACPI \\_SB.NPCF presence."""
     supported = lambda b: "Supported" if b else "Not Supported"
     return (
-        "Runtime D3 status:          %s\n" % "Not supported"
-        + "Video Memory:               %s\n\n" % "Active"
+        "Runtime D3 status:          %s\n" % rtd3
+        + "Video Memory:               %s\n\n" % vidmem
         + "GPU Hardware Support:\n"
         + " Video Memory Self Refresh: %s\n" % supported(gc6)
         + " Video Memory Off:          %s\n\n" % supported(gcoff)
@@ -291,8 +312,179 @@ class ProcfsPowerTest(unittest.TestCase):
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Inactive (On Battery / Fail-Closed)"),
                 stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
+                stock(True, False, False, "Enabled (fine-grained)", "Off", dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
             ],
         )
+
+    def test_battery_is_found_by_its_technology(self):
+        """nv_acpi_is_battery_present of 580.178.04: _BIX element 4 or _BIF element 3 is 1 (rechargeable)."""
+        pci = SOURCE.with_name("pci_driver.c").read_text()
+        code = pci[pci.index("static bool nv_rs_acpi_battery_rechargeable("):]
+        code = code[:code.index("\n}\n", code.index("static int nv_rs_rtd3_init(")) + 3]
+        code = "#ifdef CONFIG_ACPI\n" + code
+        fixture = """
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define CONFIG_ACPI 1
+typedef uint32_t u32;
+typedef int acpi_status;
+typedef const struct method *acpi_handle;
+union acpi_object { u32 type; struct { u32 type; uint64_t value; } integer;
+                    struct { u32 type, count; union acpi_object *elements; } package; };
+struct acpi_buffer { size_t length; void *pointer; };
+enum { ACPI_TYPE_INTEGER = 1, ACPI_TYPE_PACKAGE = 4, ACPI_TYPE_DEVICE = 6 };
+enum { AE_OK, AE_ERROR, AE_CTRL_TERMINATE = 0x4004 };
+#define ACPI_ALLOCATE_BUFFER 0
+#define ACPI_ROOT_OBJECT NULL
+#define ACPI_UINT32_MAX ~0U
+#define ACPI_FAILURE(s) ((s) != AE_OK)
+#define ACPI_SUCCESS(s) ((s) == AE_OK)
+static int live;
+static void kfree(void *p) { free(p); live--; }
+/* A device has the count of elements its _BIX and _BIF return (0: no such method) and the technology in them. */
+struct method { u32 count, at, value, type; };
+struct device { struct method bix, bif; };
+static struct device devices[2];
+static int visited;
+static acpi_status acpi_get_handle(acpi_handle h, const char *name, acpi_handle *out)
+{
+    const struct device *d = (const struct device *)h;
+
+    *out = strcmp(name, "_BIX") ? &d->bif : &d->bix;
+    return (*out)->count ? AE_OK : AE_ERROR;
+}
+static acpi_status acpi_evaluate_object(acpi_handle m, void *name, void *args, struct acpi_buffer *b)
+{
+    union acpi_object *o = calloc(m->count + 1, sizeof(*o));
+
+    o->package.type = m->type;
+    o->package.count = m->count;
+    o->package.elements = o + 1;
+    for (u32 i = 0; i < m->count; i++) {
+        o[1 + i].integer.type = ACPI_TYPE_INTEGER;
+        o[1 + i].integer.value = i == m->at ? m->value : 9;
+    }
+    b->pointer = o;
+    live++;
+    return AE_OK;
+}
+static void acpi_walk_namespace(int type, void *root, u32 depth,
+                                acpi_status (*pre)(acpi_handle, u32, void *, void **), void *post, void *ctx, void **ret)
+{
+    visited = 0;
+    for (int i = 0; i < 2; i++) {
+        visited++;
+        if (pre((acpi_handle)&devices[i], 1, ctx, ret) == AE_CTRL_TERMINATE)
+            return;
+    }
+}
+struct pci_bus;
+struct pci_dev { struct pci_bus *bus; int dev; };
+struct pci_bus { struct pci_dev *self; };
+struct nv_rs_gpu_owner { int unused; };
+static bool notebook;
+static u32 dynamic_power_management = 3, dynamic_power_management_vram_threshold, platform_seen;
+static bool nv_rs_chassis_notebook(void) { return notebook; }
+static bool nv_rs_acpi_pr3_present(struct pci_dev *p) { return p != NULL; }
+static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
+static int nv_rs_gpu_pm_rtd3_init(void *s, u32 option, u32 mb, u32 boot42, u32 platform)
+{ (void)s; (void)option; (void)mb; (void)boot42; platform_seen = platform; return 0; }
+#define IS_ENABLED(x) 0
+#define dev_info(...) ((void)0)
+""" + code + """
+/* The battery bit of the policy input, and whether the firmware was asked at all. */
+static bool probe_battery(u32 option, u32 chip, bool laptop, bool *asked)
+{
+    struct pci_dev gpu = { 0 };
+    struct nv_rs_gpu_owner owner;
+
+    dynamic_power_management = option;
+    notebook = laptop;
+    visited = 0;
+    assert(nv_rs_rtd3_init(&gpu, &owner, chip << 20) == 0);
+    assert(!(platform_seen & 1u) == !laptop);
+    *asked = visited != 0;
+    return platform_seen & 2u;
+}
+static bool with(struct method bix, struct method bif)
+{
+    devices[1] = (struct device){ bix, bif };
+    bool found = nv_rs_battery_present();
+    assert(!live);
+    return found;
+}
+int main(void)
+{
+    const struct method none = { 0 };
+    const u32 P = ACPI_TYPE_PACKAGE;
+
+    assert(!with(none, none));
+    assert(with((struct method){ 20, 4, 1, P }, none));
+    assert(with(none, (struct method){ 13, 3, 1, P }));
+    assert(!with((struct method){ 20, 4, 0, P }, (struct method){ 13, 3, 0, P }));   /* primary cells */
+    assert(with((struct method){ 20, 4, 0, P }, (struct method){ 13, 3, 1, P }));    /* _BIF decides then */
+    assert(!with((struct method){ 20, 3, 1, P }, (struct method){ 13, 4, 1, P }));   /* the other table's index */
+    assert(!with((struct method){ 4, 4, 1, P }, (struct method){ 3, 3, 1, P }));     /* too short */
+    assert(!with((struct method){ 20, 4, 1, ACPI_TYPE_INTEGER }, none));
+    devices[0].bix = (struct method){ 20, 4, 1, P };
+    assert(with(none, none) && visited == 1);
+    bool asked;
+    devices[1] = (struct device){ { 20, 4, 1, P }, none };
+    assert(probe_battery(3, 0x172, false, &asked) && asked);
+    assert(!probe_battery(3, 0x171, false, &asked) && !asked); /* Volta to GA100 */
+    assert(!probe_battery(3, 0x172, true, &asked) && !asked);  /* the chassis has decided */
+    for (u32 option = 0; option < 3; option++)
+        assert(!probe_battery(option, 0x172, false, &asked) && !asked);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "battery"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-fsanitize=address,undefined",
+                            "-x", "c", "-", "-o", str(exe)], input=fixture, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_params_show_the_loaded_rtd3_parameters(self):
+        pci = SOURCE.with_name("pci_driver.c").read_text()
+        accessor = re.search(r"(?ms)^void nv_rs_rtd3_params\(.*?^}\n", pci).group()
+        node = SOURCE.read_text()
+        show = re.search(r"(?ms)^static int nv_rs_proc_params_show\(.*?^}\n", node).group()
+        major = re.search(r"(?ms)^static unsigned int nv_rs_parse_major_version\([^;{]*\)\n{.*?^}\n", node).group()
+        fixture = """
+#define NV_RS_PROCFS_PARAMS_FIXTURE
+#include "procfs_params.h"
+#include <limits.h>
+#define seq_file _IO_FILE
+static const char *version;
+static void nv_rs_active_driver_version(char *ver, size_t len) { snprintf(ver, len, "%s", version); }
+static unsigned int dynamic_power_management = 1, dynamic_power_management_vram_threshold = 77;
+static bool nv_rs_unpriv_profiling(void) { return false; }
+static bool nv_rs_nvlink_enabled(void) { return true; }
+static bool nv_rs_pci_resizable_bar_enabled(void) { return true; }
+static u32 nv_rs_registry_msi_options(const char **a, const char **b) { (void)a; (void)b; return 1; }
+static unsigned int device_file_uid, device_file_gid, device_file_mode = 0666;
+static u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
+""" + accessor + major + show + "int main(int c, char **v) { return c != 2 || (version = v[1], nv_rs_proc_params_show(stdout, 0)); }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            src, binary = Path(tmp) / "params.c", Path(tmp) / "params"
+            src.write_text(fixture)
+            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{SOURCE.parent}", src,
+                            "-o", binary], check=True, timeout=60)
+            for version in ("580.178.04", "615.71.09", "620.85.02", "621.73.03"):
+                with self.subTest(version=version):
+                    lines = subprocess.run([binary, version], check=True, timeout=5, capture_output=True,
+                                           text=True).stdout.splitlines()
+                    self.assertIn("DynamicPowerManagement: 1", lines)
+                    self.assertIn("DynamicPowerManagementVideoMemoryThreshold: 77", lines)
+                    # the values around the two are still in order
+                    self.assertIn("EnableResizableBar: 1", lines)
+                    self.assertIn("RmProfilingAdminOnly: 1", lines)
 
 
 if __name__ == "__main__":
