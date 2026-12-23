@@ -275,6 +275,9 @@ int main(void) {
         assert(payload[12] == 0xdeadbeefU);
         assert(g_close_calls == closes + 1);
         assert(g_dev.commit_lock.held == 0 && nv_rs_kms_lock.held == 0);
+        /* DRM falls back to a full commit, which restores the image, only if the move is refused. */
+        g_dev.heads[1].hw_active = true;
+        assert(kms_move_cursor(&g_dev, 1, 1, 1) == -EINVAL && g_cursor_moves == 0);
     }
     return 0;
 }

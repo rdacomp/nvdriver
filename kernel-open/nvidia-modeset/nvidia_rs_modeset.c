@@ -9170,7 +9170,8 @@ static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 	hs = &dev->heads[head];
 	if (dev->gpu_removed || !dev->disp_bar0 || !dev->cursor_ready[head] ||
 	    dev->caps.cursor_channel_class == 0 ||
-	    !hs->hw_active || hs->hw_cursor_handle_id == 0) {
+	    !hs->hw_active || hs->hw_cursor_handle_id == 0 ||
+	    hs->hw_cursor_handle_id == ~0ULL /* unconfirmed: only a full commit restores the image */) {
 		mutex_unlock(&nv_rs_kms_lock);
 		return -EINVAL;
 	}
