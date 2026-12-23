@@ -25,7 +25,7 @@ set -u
 DRIVER_MOD=${NVDRIVER_MODULE:-nvidia_rs}
 
 reload_driver() {
-  modprobe "$DRIVER_MOD" 2>/dev/null || true
+  modprobe "$DRIVER_MOD" || echo "WARNING: modprobe ${DRIVER_MOD} failed" >&2
   systemctl start nvidia-persistenced 2>/dev/null || true
 }
 
@@ -77,7 +77,14 @@ echo "== programming Resizable BAR control (BAR1 -> max supported) =="
 trap '' INT TERM HUP
 # $gpus: only the GPUs whose root ports were checked above and are removed below
 python3 - $gpus <<'PY'
-import struct, sys
+import os, struct, sys
+
+def say(*words):
+    # the terminal may be gone (HUP is ignored): that must neither stop the work nor change the exit status
+    try:
+        os.write(1, (' '.join(map(str, words)) + '\n').encode())
+    except OSError:
+        pass
 
 def rd32(f, off):
     f.seek(off); return struct.unpack('<I', f.read(4))[0]
@@ -117,7 +124,7 @@ def program(dev):
                 break
             off = (hdr >> 20) & 0xFFC
         if rebar is None:
-            print(name, 'NO REBAR CAPABILITY'); return False
+            say(name, 'NO REBAR CAPABILITY'); return False
         cmd = rd32(f, 4) & 0xFFFF
         bar1 = rd32(f, 0x14), rd32(f, 0x18)
         undo = []
@@ -133,31 +140,39 @@ def program(dev):
                 continue
             sizes = rd32(f, cap_off) >> 4  # bit n = 2^n MiB supported
             if sizes == 0:
-                print(name, 'EMPTY REBAR SIZE MASK')
+                say(name, 'EMPTY REBAR SIZE MASK')
                 continue
             want = min(sizes.bit_length() - 1, 0x3F)  # largest supported size (6-bit field)
             undo.append((ctl_off, ctrl))
             wr32(f, ctl_off, (ctrl & ~0x3F00) | (want << 8))
             back = rd32(f, ctl_off)
             done = (back >> 8) & 0x3F == want
-            print(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
+            say(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
     return done
 
 for dev in gpus:
     try:
         ok = program(dev) and ok
     except (OSError, struct.error) as e:
-        print(dev, 'FAILED:', e); ok = False
+        say(dev, 'FAILED:', e); ok = False
+restored = True
 if not ok:
     for gpu in touched:
         try:
             restore(*gpu)
         except (OSError, struct.error) as e:
-            print(gpu[0], 'NOT RESTORED, memory decode stays off until a reboot:', e)
-sys.exit(0 if ok else 1)
+            say(gpu[0], 'NOT RESTORED, memory decode stays off until a reboot:', e); restored = False
+sys.exit(0 if ok else 3 if restored else 4)
 PY
-if [ $? -ne 0 ]; then
+rc=$?
+if [ $rc -ne 0 ] && [ $rc -ne 3 ]; then
+  # Only 3 says that every GPU has its old size. Otherwise enabling one could turn its memory decode back on with a
+  # BAR1 larger than the window Linux gave it.
+  echo "ABORT: not confirmed that every GPU has its old BAR1 size. ${DRIVER_MOD} is not loaded; reboot before using the GPUs."
+  exit 1
+elif [ $rc -eq 3 ]; then
   echo "ABORT: ReBAR programming failed, nothing removed. Reloading ${DRIVER_MOD} at the old BAR size."
+  trap - INT TERM HUP
   reload_driver
   exit 1
 fi
@@ -172,10 +187,11 @@ sleep 2
 
 echo "== rescanning PCI bus =="
 echo 1 > /sys/bus/pci/rescan || { echo "  RESCAN FAILED"; bad=1; }
+trap - INT TERM HUP
 sleep 3
 
 echo "== verifying BAR1 assignment =="
-for dev in $(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}'); do
+for dev in $gpus; do
   res="/sys/bus/pci/devices/$dev/resource"
   [ -r "$res" ] || { echo "  $dev: gone after rescan"; bad=1; continue; }
   read -r start end flags < <(sed -n 2p "$res")

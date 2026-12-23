@@ -82,6 +82,9 @@ static int pci_write_config_dword(struct pci_dev *p, int at, u32 v)
     (void)p;
     if (at == write_error_at)
         return -EIO;
+    /* decode never goes on while BAR1 is larger than its window */
+    if (at == PCI_COMMAND && (v & PCI_COMMAND_MEMORY))
+        assert(FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, config[CTRL / 4]) <= BAR1_SIZE);
     config[at / 4] = v;
     if (at == CTRL) /* a size write leaves the BAR contents undefined */
         config[BAR1_REG / 4] = config[BAR1_REG / 4 + 1] = 0;
@@ -213,11 +216,28 @@ int main(void)
     gpu.cfg_size = 0x1000;
     after_reset();
     read_error_at = CTRL;
-    read_error_skip = 2; /* the straps are written before the control stops reading */
+    read_error_skip = 3; /* the straps are written before the control stops reading */
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes());
     after_reset();
     gone = true;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO);
+
+    /* A resize that could not be undone: BAR1 is larger than its window and decode is off. It is put back before decode. */
+    for (int prepare = 0; prepare < 2; prepare++) {
+        int (*before_decode)(struct pci_dev *) = prepare ? nv_rs_turing_bar1_prepare_decode : nv_rs_turing_bar1_straps;
+
+        for (int fail = 0; fail < 4; fail++) {
+            after_reset();
+            config[PCI_COMMAND / 4] = 0;
+            config[CTRL / 4] = 1 << 5 | (BAR1_SIZE + 1) << 8 | 1;
+            mmio[0x101000 / 4] = 2 << 14 | BIT(31); /* straps that advertise 16 GiB, as they do after such a resize */
+            mmio[0x10100c / 4] = 7 << 20 | BIT(31);
+            if (fail)
+                write_error_at = fail_write[fail - 1];
+            CHECK(before_decode(&gpu) == (fail ? -EIO : 0) && (!fail || !decodes()));
+            CHECK(fail == 1 || FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, config[CTRL / 4]) == BAR1_SIZE);
+        }
+    }
 
     /* A BAR without an assigned address: decode is not turned on and the straps are not written. */
     for (int bar = 0; bar < 2; bar++) {

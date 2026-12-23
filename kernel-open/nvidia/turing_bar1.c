@@ -201,13 +201,6 @@ static int nv_rs_turing_bar1_repair_addr(struct pci_dev *pdev, int bar1)
     return nv_rs_turing_bar1_write_assigned_addr(pdev, bar1);
 }
 
-int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev)
-{
-    if (!turing_bar1_straps)
-        return 0;
-    return nv_rs_turing_bar1_repair_addr(pdev, nv_rs_pci_bar_index(pdev, 1));
-}
-
 /* After a reset the PCI core restored the ReBAR control clamped to what the card advertised then; bring it
  * back to the size BAR1 is assigned at, now that the card advertises it again. -EIO when BAR1's size or address
  * could not be put back: memory decode then stays off, as BAR1 would decode at an undefined address. */
@@ -288,12 +281,44 @@ static int nv_rs_turing_bar1_restore_ctrl(struct pci_dev *pdev, int bar1)
     return 0;
 }
 
+/* Before decode goes on: a BAR1 larger than its assigned window would answer addresses that Linux gave to other devices.
+ * tools/resize-bar1.sh leaves one behind, with decode off, when it cannot undo a resize. Such a control is put back; -EIO
+ * with decode off when that fails or the control cannot be read. A smaller one is safe and is grown after the straps.
+ * `ctrl_pos` comes from nv_rs_turing_bar1_rebar_ctrl(). */
+static int nv_rs_turing_bar1_fit_window(struct pci_dev *pdev, int bar1, int ctrl_pos)
+{
+    resource_size_t len = pci_resource_len(pdev, bar1);
+    u32 ctrl;
+
+    if (!ctrl_pos || !len)
+        return 0;
+    if (ctrl_pos > 0 && !pci_read_config_dword(pdev, ctrl_pos, &ctrl) &&
+        (int)FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, ctrl) <= pci_rebar_bytes_to_size(len))
+        return 0;
+    if (ctrl_pos > 0 && !nv_rs_turing_bar1_restore_ctrl(pdev, bar1))
+        return 0;
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 may be larger than its assigned window; memory decode stays off\n");
+    nv_rs_turing_bar1_decode_off(pdev);
+    return -EIO;
+}
+
+int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev)
+{
+    int bar1 = nv_rs_pci_bar_index(pdev, 1);
+
+    if (!turing_bar1_straps)
+        return 0;
+    if (nv_rs_turing_bar1_fit_window(pdev, bar1, nv_rs_turing_bar1_rebar_ctrl(pdev, bar1)))
+        return -EIO;
+    return nv_rs_turing_bar1_repair_addr(pdev, bar1);
+}
+
 int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
 {
     void __iomem *bar0;
     u32 boot0, vram_mib, s0, s1, sel, part1, part2;
     int bar1 = nv_rs_pci_bar_index(pdev, 1);
-    int ret = 0;
+    int ctrl_pos, ret = 0;
     u16 cmd, now;
 
     if (!turing_bar1_straps)
@@ -303,8 +328,8 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
         dev_warn(&pdev->dev, "turing_bar1_straps: BAR0 or BAR1 has no address assigned; straps left alone\n");
         return 0;
     }
-    if (pci_resource_len(pdev, 0) < NV_TURING_BAR1_STRAPS1 + 4 ||
-        nv_rs_turing_bar1_rebar_ctrl(pdev, bar1) <= 0)
+    ctrl_pos = nv_rs_turing_bar1_rebar_ctrl(pdev, bar1);
+    if (pci_resource_len(pdev, 0) < NV_TURING_BAR1_STRAPS1 + 4 || ctrl_pos <= 0)
         return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);
     if (pci_read_config_word(pdev, PCI_COMMAND, &cmd)) {
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot read the command register\n");
@@ -312,7 +337,7 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
     }
     /* Decode of every memory BAR, including an undefined BAR1, starts below if it was off. Repair the
      * assigned address first so a retry after a failed restore cannot enable decode on garbage. */
-    if (nv_rs_turing_bar1_repair_addr(pdev, bar1))
+    if (nv_rs_turing_bar1_fit_window(pdev, bar1, ctrl_pos) || nv_rs_turing_bar1_repair_addr(pdev, bar1))
         return -EIO;
     if (pci_read_config_word(pdev, PCI_COMMAND, &now)) {
         dev_err(&pdev->dev, "turing_bar1_straps: cannot read the command register\n");
