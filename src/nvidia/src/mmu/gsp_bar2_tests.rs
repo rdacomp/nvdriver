@@ -214,13 +214,16 @@ fn a_wrong_translation_fails_the_check() {
 
 #[test]
 fn a_root_update_without_an_answer_is_not_followed_by_another_rpc() {
-    let mut gpu = Gpu {
-        refuse: Some((Step::UpdateRoot, ETIMEDOUT)),
-        ..Gpu::default()
-    };
-    let failure = install(&mut gpu, WINDOW, BLOCK).unwrap_err();
-    assert_eq!((failure.step, failure.withdrawn), (Step::UpdateRoot, false));
-    assert_eq!(gpu.sent, [directory_pointer(BLOCK)]);
+    // timed out, or the wait ended early because a posted event had no room (ENOMEM)
+    for error in [-110, -12] {
+        let mut gpu = Gpu {
+            refuse: Some((Step::UpdateRoot, error)),
+            ..Gpu::default()
+        };
+        let failure = install(&mut gpu, WINDOW, BLOCK).unwrap_err();
+        assert_eq!((failure.step, failure.withdrawn), (Step::UpdateRoot, false));
+        assert_eq!(gpu.sent, [directory_pointer(BLOCK)]);
+    }
 }
 
 #[test]

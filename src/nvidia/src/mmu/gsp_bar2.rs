@@ -27,7 +27,6 @@ pub const UPDATE_BAR_PDE_BYTES: usize = 24;
 const TO_BAR0: u32 = 0xba20_0001;
 const TO_BAR2: u32 = 0xba20_0002;
 const EIO: i32 = -5;
-const ETIMEDOUT: i32 = -110;
 
 /// Device access. Errors are a negative errno, or the positive RM status GSP-RM answered.
 pub trait Io {
@@ -93,7 +92,7 @@ pub fn update_bar_pde(entry: u64) -> [u8; UPDATE_BAR_PDE_BYTES] {
 
 /// Maps `[window, window + WINDOW_BYTES)` at BAR2 offset 0 with tables in the zeroed `block` ([`BLOCK_BYTES`], inside
 /// the window), and checks one page of it in both directions. Returns GSP-RM's root entry. After a failure entry 0 is
-/// taken back ([`withdraw`]), unless GSP-RM did not answer: the RPC that takes it back would wait as long again.
+/// taken back ([`withdraw`]), unless no reply to it was read: the RPC that takes it back could wait as long again.
 #[inline(never)]
 pub fn install<I: Io>(io: &mut I, window: u64, block: u64) -> Result<u64, Failure> {
     let fail = |step, error| Failure {
@@ -112,7 +111,8 @@ pub fn install<I: Io>(io: &mut I, window: u64, block: u64) -> Result<u64, Failur
         Ok(()) => Ok(entry),
         Err((step, error)) => {
             let root_entry = io.read_root();
-            let unanswered = step == Step::UpdateRoot && error == ETIMEDOUT;
+            // GSP-RM's refusal is a positive RM status; an errno means that no reply was read
+            let unanswered = step == Step::UpdateRoot && error < 0;
             let withdrawn = !unanswered && withdraw(io).is_ok();
             Err(Failure {
                 words,
