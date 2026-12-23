@@ -66,6 +66,14 @@ class PteDesc(unittest.TestCase):
                          [("pageCount", 0, 4), ("pteDesc", 8, 8)])
         self.assertEqual(m["bytes"], 16)
 
+    def test_a_second_different_definition_is_refused(self):
+        other = self.KNOWN.replace("NvU32 length:16", "NvU32 length:15")
+        self.assertNotEqual(other, self.KNOWN)
+        for second in (other, other.replace("struct pte_desc", "struct  pte_desc"),
+                       "typedef struct pte_desc { NvU64 pte; } PTE;\n"):
+            with self.subTest(second=second), self.assertRaisesRegex(KeyError, "pte_desc"):
+                self.layout("#if 0\n" + self.KNOWN + "#else\n" + second + "#endif\n")
+
     def test_another_definition_is_refused(self):
         for header in (self.KNOWN.replace("length:16", "length:14"), ""):
             with self.assertRaises(KeyError):

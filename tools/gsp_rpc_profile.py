@@ -178,9 +178,10 @@ class Layouts:
             return self.cache[name]
         if name == "pte_desc":
             text = strip_comments((self.tree / "src/nvidia/inc/kernel/vgpu/sdk-structures.h").read_text(errors="replace"))
-            m = re.search(r"struct pte_desc\s*\{.*?\n\};", text, re.S)
-            if not m or " ".join(m.group(0).split()) != PTE_DESC:
-                raise KeyError("struct pte_desc: not the definition AllocMemoryHeader::encode writes")
+            # the only mention: the extractor does not evaluate #if, so it cannot tell which definition is compiled
+            found = {" ".join(d.split()) for d in re.findall(r"struct pte_desc\s*\{.*?\n\};", text, re.S)}
+            if found != {PTE_DESC} or len(re.findall(r"\bstruct\s+pte_desc\b", text)) != 1:
+                raise KeyError("struct pte_desc: not (only) the definition AllocMemoryHeader::encode writes")
             return {"bytes": 8, "align": 8, "fields": []}
         m = re.search(r"typedef (struct|union) " + re.escape(name) + r"\s*\{(.*?)\}\s*" + re.escape(name)
                       + r"\s*;", self.text, re.S)
