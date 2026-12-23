@@ -2090,8 +2090,9 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 /// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
 /// On Pascal (`pex_fallback`), a config-mirror retrain that leaves the link below `target` is
 /// followed by the PEX link-training command (`_nv017105`), which is what actually switches the
-/// GP102 PHY: the config-mirror retrain alone leaves this board at its boot Gen1. A failed PEX
-/// attempt (including a failed control restore) returns `None` instead of the pre-PEX speed.
+/// GP102 PHY: the config-mirror retrain alone leaves this board at its boot Gen1. The core helper
+/// owns rollback across both stages, so a failed PEX attempt (including a failed control restore)
+/// restores the original upstream target and returns `None` instead of the pre-PEX speed.
 #[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
@@ -2106,23 +2107,16 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 )> {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    let (before, target, after) =
-        nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
-            req_gen,
-            device_max,
-            upstream_raw,
-            || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
-            |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
-            io,
-            &mut delay_us,
-        )?;
-    if !pex_fallback || after >= target {
-        return Some((before, target, after));
-    }
-    let observed = nv_rs_core::gpu::pcie_bif::PcieBifState::new(device_max)
-        .force_link_speed_with_pex(io, target, &mut delay_us)
-        .ok()?;
-    Some((before, target, observed))
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+        req_gen,
+        device_max,
+        upstream_raw,
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        pex_fallback,
+        io,
+        &mut delay_us,
+    )
 }
 
 #[inline(never)]

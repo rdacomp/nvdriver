@@ -1253,7 +1253,9 @@ validate_retained_bindings() {
 }
 # A retained VF count belongs to the recovery layout: a serialized retry must
 # see the same enabled VFs as the snapshot instead of adopting a reduced count
-# left by a partially restored PF as its new baseline.
+# left by a partially restored PF as its new baseline. An operator who has
+# intentionally left the PF's VFs disabled can release the recorded count with
+# RECONCILE_VF_COUNTS=1 once the live count is 0.
 enforce_retained_vf_counts() {
   local bdf dev expected actual
   for bdf in "${!retained_vf_counts[@]}"; do
@@ -1263,11 +1265,46 @@ enforce_retained_vf_counts() {
       echo "ABORT: the enabled VF count for $bdf cannot be verified: its snapshotted binding is not restored." >&2
       return 1
     fi
-    if ! actual=$(cat "$dev/sriov_numvfs" 2>/dev/null) || [ "$actual" != "$expected" ]; then
-      echo "ABORT: the enabled VF count for $bdf changed since the rollback snapshot: expected $expected, found ${actual:-unreadable}. Restore the snapshotted VF configuration before retrying installation." >&2
+    if ! actual=$(cat "$dev/sriov_numvfs" 2>/dev/null) || ! [[ "$actual" =~ ^(0|[1-9][0-9]*)$ ]]; then
+      echo "ABORT: the enabled VF count for $bdf could not be read." >&2
+      return 1
+    fi
+    if [ "$actual" != "$expected" ]; then
+      if [ "${RECONCILE_VF_COUNTS:-0}" = 1 ] && [ "$actual" = 0 ]; then
+        echo "note: reconciling the retained VF count for $bdf from $expected to 0 (all VFs disabled)." >&2
+        retained_vf_counts[$bdf]=0
+        saved_vf_counts[$dev]=0
+        continue
+      fi
+      echo "ABORT: the enabled VF count for $bdf changed since the rollback snapshot: expected $expected, found $actual. The installer cannot unbind a PF with unassigned SR-IOV VFs because the driver disables them: restore the count and bind the VFs to a driver before retrying, or disable all VFs and rerun with RECONCILE_VF_COUNTS=1 to release the recorded count." >&2
       return 1
     fi
     saved_vf_counts[$dev]=$expected
+  done
+  return 0
+}
+# nv_rs_remove() disables a PF's unassigned SR-IOV VFs on a deferred workqueue
+# and the installer does not recreate them. Refuse teardown of a PF with enabled
+# unassigned VFs instead of destroying a layout rollback cannot restore; VFs
+# bound to a driver are left intact by the driver and may stay enabled.
+validate_vf_teardown_safety() {
+  local dev bdf count pci_dev i assigned
+  for dev in "${!saved_vf_counts[@]}"; do
+    count=${saved_vf_counts[$dev]}
+    [ "$count" -gt 0 ] || continue
+    bdf=${dev##*/}
+    pci_dev=/sys/bus/pci/devices/$bdf
+    assigned=0
+    for ((i=0; i<count; i++)); do
+      if [ -L "$pci_dev/virtfn$i/driver" ] || [ -e "$pci_dev/virtfn$i/driver" ]; then
+        assigned=1
+        break
+      fi
+    done
+    if [ "$assigned" != 1 ]; then
+      echo "ABORT: $bdf has $count enabled unassigned SR-IOV VFs; the driver disables unassigned VFs on unbind and the installer does not recreate them. Disable them with 'echo 0 | sudo tee $pci_dev/sriov_numvfs' and rerun, or bind them to a driver before installation." >&2
+      return 1
+    fi
   done
   return 0
 }
@@ -1331,6 +1368,7 @@ snapshot_node_policies() {
   validate_retained_bindings || return 1
   recover_retained_bindings || return 1
   enforce_retained_vf_counts || return 1
+  validate_vf_teardown_safety || return 1
   persist_node_policy_snapshot
 }
 node_policy_drm_matches() {
@@ -1901,7 +1939,7 @@ restore_prepared_devices() {
     [ -z "${layout_changed[$dev]:-}" ] || continue
     expected_vfs=${saved_vf_counts[$dev]}
     if ! actual_vfs=$(cat "$dev/sriov_numvfs" 2>/dev/null) || [ "$actual_vfs" != "$expected_vfs" ]; then
-      echo "Incomplete rollback for ${dev##*/}: expected $expected_vfs enabled VFs. Verify its binding and VF configuration." >&2
+      echo "Incomplete rollback for ${dev##*/}: expected $expected_vfs enabled VFs. Verify its binding and VF configuration; restore the count and bind the VFs to a driver, or if the VFs were intentionally disabled, disable any remaining VFs and rerun with RECONCILE_VF_COUNTS=1." >&2
       nodes_ok=0
     fi
   done
@@ -2296,8 +2334,11 @@ fi
 if [ "$persistence_state_ok" = 1 ] && [ "$persistence_state" = active ]; then
   persistenced_restart_owed=1
 fi
-snapshot_node_policies || exit 1
+# Record the restart obligation before snapshot_node_policies can replace a
+# retained legacy snapshot that carried the marker, so a failure or interrupt
+# before the snapshot is committed still preserves the restart intent.
 record_persistenced_restart_obligation || exit 1
+snapshot_node_policies || exit 1
 restore_persistence_before_teardown() {
   [ "$PERSISTENCED_WAS_ACTIVE" = 1 ] || return 0
   local state
