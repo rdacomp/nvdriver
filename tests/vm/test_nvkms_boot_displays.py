@@ -64,7 +64,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *data, u32 len) 
 
 def function(source, prefix):
     start = source.index(prefix)
-    return source[start:source.index("\n}", start) + 2]
+    return source[start:source.index("\n}\n", start) + 2]  # not the "\n} while (0)" of a macro in the body
 
 
 class BootDisplaysTests(unittest.TestCase):
@@ -72,6 +72,7 @@ class BootDisplaysTests(unittest.TestCase):
         source = SOURCE.read_text()
         selected = "\n".join(line for line in source.splitlines()
                              if "dev->boot_display_mask = kms_get_boot_displays(" in line)
+        self.assertIn("kms_get_boot_displays(", selected)
         prefix = "static u32 kms_get_boot_displays("
         helper = function(source, prefix) if prefix in source else ""
         define = "\n".join(line for line in source.splitlines() if line.startswith(
