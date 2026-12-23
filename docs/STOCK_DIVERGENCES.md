@@ -669,9 +669,59 @@ a new entry starts at SD-26.
   its window.
 - **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is
   turned off or changes its mode, or dmesg has `window not off before the detach`. The channels keep their interlock
-  words, and nvdriver does not write those of the window. A bit that the firmware left there makes the window wait for
+  words. nvdriver clears those of the core in updates that wait for the core notifier (up to class C77D), and does not
+  write those of the window. A bit that the firmware left there makes the window wait for
   another channel and is one possible reason for the warning.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
+- **Status:** open.
+
+### SD-42: a CRC stop that did not complete is retried before the next capture
+- **Stock:** `nvReadCRC32Evo` (580.178.04 `nvkms-evo.c:9399`) allocates a notifier per query, starts and stops the
+  capture with one synchronous update each, and always frees the notifier. When an update's completion is lost,
+  `EvoCheckNotifier` logs "Lost display notification" (`nvkms-dma.c:316`) and goes on as if it had completed. There
+  is no retry.
+- **nvdriver:** each head keeps one notifier buffer for all queries. A stop whose completion was not seen leaves the
+  head marked, and the next query repeats the stop first. Until one is confirmed, no capture starts, the buffer is
+  not cleared, and the query fails with `-ETIMEDOUT`. All waits of one query, retries included, share the 9 s that
+  stock's three waits can take; past that an update counts as not completed.
+- **Why:** an armed head writes an entry per frame without limit, so clearing or re-arming a buffer that may still
+  be written corrupts the next result.
+- **Stock's likely reason:** guess: a lost notification was treated as cosmetic, for a debug query.
+- **Suspect it when:** CRC reads keep failing on one head after a single timeout. dmesg:
+  `pending CRC stop still not FINISHED; not capturing`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_capture_crc32`).
+- **Status:** open.
+
+### SD-57: a head whose update did not complete in time counts as still on
+- **Stock:** the heads-off update waits for the core notifier (`nvEvoUpdateAndKickOff` with `sync`). When the
+  notification does not come within 3 s and the channel has read its methods, `EvoCheckNotifier` (620.85.02
+  `nvkms-dma.c:191`) logs "Lost display notification", marks the notifier done and goes on. Every update that waits uses
+  notifier 0.
+- **nvdriver:** `kms_hw_detach_head_core` returns `-ETIMEDOUT` after 3 s. The head stays marked as pending and
+  the disable or the new mode fails in nvidia-modeset. nvidia-drm only logs it: the program's commit still succeeds.
+  After a lost notification the next update uses another notifier slot.
+- **Why:** freeing the channels of a head that is still on stalls GSP-RM. A late completion in a shared slot would pass
+  for the next update's.
+- **Stock's likely reason:** guess: a desktop that goes on after a lost notification is better than one that stops.
+- **Suspect it when:** dmesg has `disable commit failed (-110)`, or `flip commit failed (-110)` for a new mode (a window
+  channel that does not drain gives the same number). The monitor may already be off while the head counts as on.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
+- **Status:** open.
+
+### SD-58: a head that is set again is turned off first on every output
+- **Stock:** a changed head is turned off in an update of its own only if it is incompatible with the new state
+  (`IsProposedModeSetStateOneApiHeadIncompatible` and its caller, 620.85.02 `nvkms-modeset.c`): always on DisplayPort,
+  and for HDMI FRL, two heads on one output, a changed head or output mapping, DDC partners or too few SORs. A plain
+  HDMI or DVI head that only changes its mode gets the shutdown and the new mode in the same update.
+- **nvdriver:** every head is turned off first, whatever its output, and the driver waits for it. For a mode change that
+  DRM knows about, its commit helper calls the disable path. For one that only nvidia-modeset sees (a framebuffer that
+  goes from 8 to 10 bit or back), `kms_hw_quiesce_heads_for_enable` does it.
+- **Why:** one path for all outputs, the same one that a disable uses.
+- **Stock's likely reason:** guess: one dark step less on outputs without link training.
+- **Suspect it when:** an HDMI or DVI monitor stays dark longer at a mode change than with stock, or goes dark when a
+  program switches between 8 and 10 bit.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_quiesce_heads_for_enable`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_atomic_commit_tail`).
 - **Status:** open.
 
 ## RM API objects
