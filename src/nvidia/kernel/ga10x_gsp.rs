@@ -4898,7 +4898,8 @@ impl Ga10xGsp {
             return Ok(());
         }
         let mut io = PciRegIo(self.pci, None);
-        if !ad102_scrubber_needed(&mut io).unwrap_or(false) {
+        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
+        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
             return Ok(());
         }
         let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
