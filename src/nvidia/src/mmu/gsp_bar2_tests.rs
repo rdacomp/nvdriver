@@ -22,6 +22,8 @@ struct Gpu {
     /// Fail this step with its error.
     refuse: Option<(Step, i32)>,
     refuse_withdraw: bool,
+    /// The invalidate after a withdrawal fails.
+    refuse_withdraw_invalidate: bool,
     /// GSP-RM answers OK to the withdrawal and keeps the entry.
     ignore_withdraw: bool,
     /// GSP-RM answers OK without storing the entry.
@@ -93,7 +95,11 @@ impl Io for Gpu {
     }
     fn invalidate(&mut self) -> Result<(), i32> {
         if self.root == 0 {
-            return Ok(());
+            return if self.refuse_withdraw_invalidate {
+                Err(-110)
+            } else {
+                Ok(())
+            };
         }
         self.step(Step::Invalidate)
     }
@@ -236,6 +242,17 @@ fn a_refused_withdrawal_keeps_the_tables() {
         ..Gpu::default()
     };
     assert!(!install(&mut gpu, WINDOW, BLOCK).unwrap_err().withdrawn);
+}
+
+#[test]
+fn a_failed_invalidate_after_the_withdrawal_keeps_the_tables() {
+    let mut gpu = Gpu {
+        refuse: Some((Step::Map, -6)),
+        refuse_withdraw_invalidate: true,
+        ..Gpu::default()
+    };
+    assert!(!install(&mut gpu, WINDOW, BLOCK).unwrap_err().withdrawn);
+    assert_eq!(gpu.root, 0);
 }
 
 #[test]

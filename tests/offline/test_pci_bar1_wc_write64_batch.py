@@ -244,6 +244,7 @@ int main(void)
             CHECK(backing[i] == INIT, "not in BAR1");
         CHECK(nv_rs_pci_bar1_wc_read64(&pci, 56, &got) == 0 && got == boundary_vals[1], "read from BAR2");
         CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 56, vals, 2) == -ERANGE, "past the end of BAR2");
+        CHECK(bar2[3] == boundary_vals[1] && bar2[4] == GUARD, "a refused batch writes nothing");
         CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 32, vals, 2) == 0, "a range from below the start");
         CHECK(backing[5] == vals[0] && backing[6] == vals[1] && bar2[1] == 1, "all of it in BAR1");
         pci.bar1_wc = NULL;
