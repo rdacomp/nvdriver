@@ -28,7 +28,8 @@ instead of logging the mirror again (after a module reload or FLR it starts over
 
 current.log rotates at --rotate-bytes to gsp-<UTC>.log.zst (zstd CLI) or .log.gz (gzip module). The
 compressed segments under --root are deleted oldest first while the root exceeds --budget-bytes; current
-files are never deleted. Output directories are 0700 and files 0600: the debugfs source is root-only.
+files are never deleted, and symlinks in it are ignored. One daemon at a time uses a --root. Output directories
+are 0700 and files 0600: the debugfs source is root-only.
 
 --trace supervises `trace-cmd record -C mono -e nvidia_rs -e dma_fence -e drm` into <root>/trace/. trace-cmd
 has no size-based split, so the daemon stops it with SIGINT once its files reach --trace-split-bytes, starts
@@ -39,6 +40,7 @@ Usage (root): nv_rs_logd.py [--root /var/log/nvidia_rs] [--trace] [--fw gsp_tu10
 """
 import argparse
 import errno
+import fcntl
 import gzip
 import json
 import os
@@ -136,6 +138,28 @@ def privatize_tree(root):
                 pass
 
 
+def lock_root(root):
+    """Take `root` for this daemon and the recorders that inherit the descriptor. A recorder that outlives a killed
+    daemon still writes files that startup would compress or delete, so the next daemon must not start before it ends."""
+    path = os.path.join(root, ".lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, FILE_MODE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"nv_rs_logd: {root} is in use by another nv_rs_logd or a trace-cmd one left behind (fuser {path})") from None
+    return fd
+
+
+def load_state(path):
+    """{ring: [put, timestamp before it]} as saved by an earlier run."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+        state = json.load(f)
+    if not isinstance(state, dict) or not all(
+            isinstance(v, list) and len(v) == 2 and all(type(n) is int and 0 <= n < 1 << 64 for n in v) for v in state.values()):
+        raise ValueError("not a saved state")
+    return state
+
+
 def compress_tmp(path, ext):
     return os.path.join(os.path.dirname(path) or ".", COMPRESS_TMP + os.path.basename(path) + ext)
 
@@ -172,9 +196,11 @@ def enforce_budget(root, budget):
         for f in files:
             p = os.path.join(d, f)
             try:
-                st = os.stat(p)
+                st = os.lstat(p)
             except FileNotFoundError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue  # a symlink's target is not in the archive
             total += st.st_size
             if f.endswith(COMPRESSED):
                 segs.append((st.st_mtime_ns, p, st.st_size))
@@ -195,6 +221,8 @@ def finish_leftovers(root):
         # stale temporaries first: compress() reuses the name for its segment and renames it away
         for f in sorted(files, key=lambda f: not f.startswith(COMPRESS_TMP)):
             p = os.path.join(d, f)
+            if os.path.islink(p):
+                continue  # not ours: its target must not end up in the archive
             if f.startswith("gsp-") and f.endswith(".log") or f.startswith("trace-") and f.endswith(".dat"):
                 log(f"compressing leftover {p}")
                 compress(p)
@@ -242,12 +270,12 @@ class Segments:
 class Gpu:
     """One gsp_logs file and its decode state."""
 
-    def __init__(self, bdf, path, out_dir, segs, show, guess):
+    def __init__(self, bdf, path, out_dir, segs, show, guess, ino=None):
+        self.ino = ino
         self.bdf, self.path, self.segs, self.show, self.guess = bdf, path, segs, show, guess
         self.state_path = os.path.join(out_dir, "state.json")
         try:
-            with open(self.state_path) as f:
-                self.saved = json.load(f)
+            self.saved = load_state(self.state_path)
         except FileNotFoundError:
             self.saved = {}
         except (OSError, ValueError) as e:
@@ -384,12 +412,12 @@ class TraceRecorder:
 
     EVENTS = ["-e", "nvidia_rs", "-e", "dma_fence", "-e", "drm"]
 
-    def __init__(self, directory, split, on_split):
+    def __init__(self, directory, split, on_split, keep_fds=()):
         self.exe = shutil.which("trace-cmd")
         if not self.exe:
             raise SystemExit("nv_rs_logd: --trace needs trace-cmd, which is not in PATH (apt install trace-cmd)")
         make_private_dir(directory)
-        self.dir, self.split, self.on_split = directory, split, on_split
+        self.dir, self.split, self.on_split, self.keep_fds = directory, split, on_split, keep_fds
         self.proc, self.out, self.retry_at = None, None, 0.0
 
     def start(self):
@@ -397,7 +425,7 @@ class TraceRecorder:
         # -i: start even while nvidia_rs (not loaded yet) has no events; -C mono: tools/nv_rs_timeline.py maps
         # it to wall time through the GSP log's monotonic column.
         self.proc = subprocess.Popen([self.exe, "record", "-q", "-i", "-C", "mono", *self.EVENTS, "-o", self.out],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True, pass_fds=self.keep_fds)
         log(f"trace-cmd recording to {self.out} (pid {self.proc.pid})")
 
     def size(self):
@@ -480,11 +508,12 @@ def main():
     os.umask(0o077)
     check_ancestors(a.root)
     make_private_dir(a.root)
+    lock = lock_root(a.root)
     privatize_tree(a.root)
     budget = lambda: enforce_budget(a.root, a.budget_bytes)
     finish_leftovers(a.root)
     budget()
-    trace = TraceRecorder(os.path.join(a.root, "trace"), a.trace_split_bytes, budget) if a.trace else None
+    trace = TraceRecorder(os.path.join(a.root, "trace"), a.trace_split_bytes, budget, (lock,)) if a.trace else None
     gpus = {}
     debugfs_ok = None
     try:
@@ -501,17 +530,19 @@ def main():
                 bdfs = []
             for bdf in bdfs:
                 path = os.path.join(a.debugfs, bdf, "gsp_logs")
-                if os.path.exists(path):
-                    present[bdf] = path
-            for bdf in [b for b in gpus if b not in present]:
+                try:  # a module loaded again between two scans makes a new file, with a new inode
+                    present[bdf] = path, os.stat(path).st_ino
+                except OSError:
+                    pass
+            for bdf in [b for b in gpus if present.get(b) != (gpus[b].path, gpus[b].ino)]:
                 log(f"{bdf}: {gpus[bdf].path} gone")
                 gpus.pop(bdf).close()
             appeared = False
-            for bdf, path in present.items():
+            for bdf, (path, ino) in present.items():
                 if bdf in gpus:
                     continue
                 out = os.path.join(a.root, "gsp", bdf)
-                gpus[bdf] = Gpu(bdf, path, out, Segments(out, "gsp", a.rotate_bytes, budget, budget), show, guess)
+                gpus[bdf] = Gpu(bdf, path, out, Segments(out, "gsp", a.rotate_bytes, budget, budget), show, guess, ino)
                 log(f"{bdf}: following {path}")
                 gpus[bdf].segs.write([f"{iso_ns(time.time_ns())} {time.monotonic_ns()} - - # following {path}"])
                 appeared = True

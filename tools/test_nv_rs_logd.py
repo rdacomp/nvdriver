@@ -546,6 +546,76 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual(e.exception.errno, errno.ELOOP)
             self.assertEqual(os.stat(target).st_mode & 0o777, 0o644)
 
+    def test_symlinks_in_the_archive_are_neither_counted_nor_compressed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "outside")
+            os.mkdir(root)
+            with open(outside, "w") as f:
+                f.write("x" * 5000)
+            kept = os.path.join(root, "gsp-1.log.gz")
+            with open(kept, "w") as f:
+                f.write("x" * 100)
+            for name in ("big", "gsp-2.log", "trace-2.dat"):
+                os.symlink(outside, os.path.join(root, name))
+            d.finish_leftovers(root)
+            d.enforce_budget(root, 500)
+            self.assertEqual(sorted(os.listdir(root)), ["big", "gsp-1.log.gz", "gsp-2.log", "trace-2.dat"])
+
+    def test_a_state_file_that_is_not_one_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, link = os.path.join(root, "state.json"), os.path.join(root, "link")
+            os.symlink(path, link)
+            for text, good in (('{"LOGRM": [7, 9]}', True), ("[1, 2]", False), ('{"LOGRM": 7}', False),
+                               ('{"LOGRM": [7]}', False), ('{"LOGRM": [7, -1]}', False), ('{"LOGRM": ["7", 9]}', False)):
+                with open(path, "w") as f:
+                    f.write(text)
+                if good:
+                    self.assertEqual(d.load_state(path), {"LOGRM": [7, 9]})
+                    self.assertRaises(OSError, d.load_state, link)
+                else:
+                    self.assertRaises(ValueError, d.load_state, path)
+
+    def test_an_archive_is_locked_until_the_last_recorder_ends(self):
+        with tempfile.TemporaryDirectory() as root:
+            lock = d.lock_root(root)
+            left = subprocess.Popen(["sleep", "60"], pass_fds=(lock,))
+            os.close(lock)  # the daemon was killed, its recorder lives on
+            try:
+                self.assertRaises(SystemExit, d.lock_root, root)
+            finally:
+                left.kill()
+                left.wait()
+            os.close(d.lock_root(root))
+
+    def test_a_file_replaced_between_scans_is_a_new_gpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir, root = os.path.join(tmp, "debugfs", "0000:01:00.0"), os.path.join(tmp, "root")
+            os.makedirs(gdir)
+            path, log = os.path.join(gdir, "gsp_logs"), os.path.join(root, "gsp", "0000:01:00.0", "current.log")
+
+            def followed(n):
+                end = time.monotonic() + 20
+                while time.monotonic() < end:
+                    if os.path.exists(log):
+                        with open(log) as f:
+                            if f.read().count("# following") == n:
+                                return True
+                    time.sleep(0.01)
+                return False
+
+            write_stream(path, [])
+            write_stream(os.path.join(tmp, "debugfs", "stray"), [])  # not a GPU's directory: skipped
+            daemon = subprocess.Popen([sys.executable, d.__file__, "--debugfs", os.path.dirname(gdir), "--root", root,
+                                       "--fw", "", "--interval", "0.01"], stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(followed(1))
+                write_stream(path + ".new", [])
+                os.replace(path + ".new", path)
+                self.assertTrue(followed(2))
+            finally:
+                daemon.terminate()
+                self.assertEqual(daemon.wait(timeout=20), 0)
+
     def test_budget_runs_between_rotations(self):
         with tempfile.TemporaryDirectory() as root:
             old = os.path.join(root, "gsp-old.log.zst")
@@ -600,10 +670,13 @@ class RotationBudget(unittest.TestCase):
                         'sleep 0.1\nexit 1\n')
             os.chmod(exe, 0o755)
             with unittest.mock.patch.object(d.shutil, "which", lambda name: exe):
-                rec = d.TraceRecorder(out, 1 << 20, lambda: None)
+                lock = d.lock_root(root)
+                rec = d.TraceRecorder(out, 1 << 20, lambda: None, (lock,))
             rec.start()
+            os.close(lock)  # as when the daemon is killed: what is left of the recording holds the archive
             try:
                 rec.proc.wait(timeout=10)
+                self.assertRaises(SystemExit, d.lock_root, root)
                 self.assertEqual(len(os.listdir(out)), 2)
                 rec.tick()
                 time.sleep(0.1)

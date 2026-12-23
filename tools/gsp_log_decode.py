@@ -99,8 +99,8 @@ def capture(path):
         pass  # the rings before the cut are still compared
     off, unchecked = 0, []
     while off + HDR + 8 <= len(data):
-        name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
-        size, lost, put = struct.unpack_from("<QQQ", data, off + 8)
+        name, size, lost = ring_header(data[off:off + HDR])
+        put = struct.unpack_from("<Q", data, off + HDR)[0]
         ring, cap = off + HDR, (size >> 3) - 1
         off = ring + size
         if cap <= 0 or not put or off > len(data):
