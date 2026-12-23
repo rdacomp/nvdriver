@@ -1097,8 +1097,8 @@ impl Ga10xMem {
                 self.int_used += 0x1000;
                 self.int_peak = self.int_peak.max(self.int_used);
                 let pa = self.int_floor + ((i as u64) << 12);
-                // Only the read back: the flush of the map that uses the table follows, and a sysmembar here would
-                // cost its full limit for each table of a map while it is stuck.
+                // The read back is enough for the zeroes, and a map flushes after its PTE writes. A sysmembar here
+                // would cost its full limit for each table of a map while it is stuck.
                 if self.fill(pa, 0, 0x1000).is_err() || self.drain_bar1_wc().is_err() {
                     self.free(pa, 0x1000);
                     return None;
