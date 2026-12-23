@@ -10853,7 +10853,8 @@ static int nv_rs_rmapi_query_device_intr(struct file *file, u8 *top, size_t size
     nv_rs_rmapi_lock_acquire();
     if (context->gpu < NV_RS_RMAPI_MAX_GPUS) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-        if (node->live && node->read32)
+        /* A file that outlived its GPU holds no PM reference on the GPU now at this minor, which may be suspended. */
+        if (node->live && node->generation == context->generation && node->read32)
             (void)node->read32(node->cookie, 0x100, &intr);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -10876,7 +10877,8 @@ static int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t 
     if (st < 0 || st > 5)
         return -EINVAL;
     nv_rs_rmapi_lock_acquire();
-    if (context->gpu >= 0 && context->gpu < NV_RS_RMAPI_MAX_GPUS)
+    if (context->gpu < NV_RS_RMAPI_MAX_GPUS &&
+        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         (void)nv_rs_gpu_slot_set_numa((u32)context->gpu, st);
     mutex_unlock(&nv_rs_rmapi_lock);
     return 0;

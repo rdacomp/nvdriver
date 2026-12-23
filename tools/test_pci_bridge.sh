@@ -18,6 +18,8 @@ python3 tests/offline/test_rmapi_workqueues.py
 python3 tests/offline/test_rmapi_attach_registers.py
 python3 tests/offline/test_rmapi_early_kernel_open_pm.py
 python3 tests/offline/test_rmapi_procfs_power.py
+python3 tests/offline/test_rmapi_retired_file.py
+python3 tests/offline/test_modeset_hotplug_event.py
 RUSTC="$RUSTC" python3 tests/vm/test_modeset_dp_dsc.py
 python3 tests/offline/test_modeset_core_notifier_bind.py
 python3 tests/modeset/test_drm_render_node_without_kms.py
