@@ -46,6 +46,18 @@ declare -A PIN_BDF=()
 declare -A PIN_BINDING=()
 declare -A PIN_PCI=()
 declare -A PIN_MINOR=()
+# Identities of the destinations published by this run: a later cleanup may only
+# remove or unmount its own publication, never another manager's replacement.
+declare -A PUBLISHED_MOUNT_ID=()
+declare -A PUBLISHED_NODE_ID=()
+
+mount_identity() {
+    stat -Lc '%d:%i' -- "$1" 2>/dev/null || true
+}
+
+node_identity() {
+    stat -c '%d:%i' -- "$1" 2>/dev/null || true
+}
 add_pin() {
     local spec=$1 alias rest bdf binding pci minor extra digits
     case "$spec" in *=*) ;; *) return 1 ;; esac
@@ -245,8 +257,9 @@ bind_one() {
     local src="$1"
     local dst="$2"
     [ -c "$src" ] || return "$SELECTIVE"
-    local src_dev
+    local src_dev src_identity
     src_dev=$(stat -Lc '%t:%T' "$src") || return 1
+    src_identity=$(mount_identity "$src")
     if [ -L "$dst" ]; then
         # Always replace symlinks with real bind mounts: nvidia-ctk cdi generate skips symlinks (#158).
         rm -f "$dst" || return 1
@@ -257,6 +270,7 @@ bind_one() {
         # A mount with the source's device number still opens the live device, stale or not: keep it rather
         # than unmount it and risk leaving the alias offline if the new bind fails.
         if [ "$dst_dev" = "$src_dev" ]; then
+            PUBLISHED_MOUNT_ID[$dst]=$(mount_identity "$dst")
             return 0
         fi
         recovery_owns_mount "$src" "$dst" || return 1
@@ -273,6 +287,7 @@ bind_one() {
         fi
         return 1
     fi
+    PUBLISHED_MOUNT_ID[$dst]=$src_identity
 }
 
 # Stock nvidia.ko is loaded. nvidia_rs presents /sys/module/nvidia as a symlink to itself whenever it owns
@@ -374,6 +389,7 @@ ensure_major195_node() {
     local hex_minor src
     hex_minor=$(printf '%x' "$minor")
     if [ ! -L "$dst" ] && [ -c "$dst" ] && [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" = "c3:${hex_minor}" ]; then
+        PUBLISHED_NODE_ID[$dst]=$(node_identity "$dst")
         return 0
     fi
     ensure_devnode_policy_loaded || return 1
@@ -384,8 +400,12 @@ ensure_major195_node() {
     fi
     rm -f "$dst" || return 1
     mknod -m 0000 "$dst" c 195 "$minor" || return 1
+    PUBLISHED_NODE_ID[$dst]=$(node_identity "$dst")
     if ! apply_devnode_policy_new "$dst"; then
-        rm -f "$dst" || true
+        if [ -n "${PUBLISHED_NODE_ID[$dst]:-}" ] &&
+           [ "$(node_identity "$dst")" = "${PUBLISHED_NODE_ID[$dst]}" ]; then
+            rm -f "$dst" || true
+        fi
         return 1
     fi
 }
@@ -407,20 +427,34 @@ unbind_one() {
 # unmount a bind-mount alias, or remove a native major-195 device node, and
 # report failure.
 verify_published_gpu_alias() {
-    local alias=$1 dst=/dev/$1 kind=${2:-mount} minor hex_minor
+    local alias=$1 dst=/dev/$1 kind=${2:-mount} minor hex_minor recorded current
     [ -n "${PINNED[$alias]:-}" ] || return 0
     gpu_alias_identity_matches "$alias" && return 0
     if [ "$kind" = native ]; then
         minor=${PIN_MINOR[$alias]}
         hex_minor=$(printf '%x' "$minor")
-        if [ ! -L "$dst" ] && [ -c "$dst" ] &&
+        recorded=${PUBLISHED_NODE_ID[$dst]:-}
+        current=$(node_identity "$dst")
+        if [ -n "$recorded" ] && [ "$current" = "$recorded" ] &&
+           [ ! -L "$dst" ] && [ -c "$dst" ] &&
            [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" = "c3:${hex_minor}" ]; then
             if ! rm -f "$dst"; then
                 echo "could not remove $dst after its PCI binding changed" >&2
             fi
+        else
+            echo "refusing to remove $dst after its PCI binding changed: the published device node was replaced" >&2
         fi
-    elif ! unbind_one "$dst"; then
-        echo "could not unmount $dst after its PCI binding changed" >&2
+    else
+        recorded=${PUBLISHED_MOUNT_ID[$dst]:-}
+        current=$(mount_identity "$dst")
+        if [ -n "$recorded" ] && [ "$current" = "$recorded" ] &&
+           mountpoint -q "$dst" 2>/dev/null; then
+            if ! unbind_one "$dst"; then
+                echo "could not unmount $dst after its PCI binding changed" >&2
+            fi
+        else
+            echo "refusing to unmount $dst after its PCI binding changed: the published mount was replaced" >&2
+        fi
     fi
     return 1
 }

@@ -15202,9 +15202,9 @@ mod tests {
         let client = 0xc1d0_0041;
         let channel = 0x4444_0001;
         let other = 0x4444_0002;
-        drop_client(gpu, client);
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
                 assert!(add(Mirror {
                     gpu,
                     owner: 0x7777_0041,
@@ -15226,24 +15226,24 @@ mod tests {
                 assert_eq!(ga10x_channel_gpu(client, channel), Some(gpu));
                 assert_eq!(ga10x_channel_gpu(client, other), None);
                 assert_eq!(ga10x_channel_gpu(client, 0xdead_0000), None);
+                let inactive_gpu = 0xd42;
+                let inactive_client = 0xc1d0_0042;
+                let inactive_channel = 0x4444_0003;
+                drop_client(inactive_gpu, inactive_client);
+                assert!(add(Mirror {
+                    gpu: inactive_gpu,
+                    owner: 0x7777_0042,
+                    client: inactive_client,
+                    parent: inactive_client,
+                    object: inactive_channel,
+                    class: 0xc46f,
+                    ..EMPTY
+                }));
+                assert_eq!(ga10x_channel_gpu(inactive_client, inactive_channel), None);
+                drop_client(inactive_gpu, inactive_client);
+                drop_client(gpu, client);
             });
         });
-        let inactive_gpu = 0xd42;
-        let inactive_client = 0xc1d0_0042;
-        let inactive_channel = 0x4444_0003;
-        drop_client(inactive_gpu, inactive_client);
-        assert!(add(Mirror {
-            gpu: inactive_gpu,
-            owner: 0x7777_0042,
-            client: inactive_client,
-            parent: inactive_client,
-            object: inactive_channel,
-            class: 0xc46f,
-            ..EMPTY
-        }));
-        assert_eq!(ga10x_channel_gpu(inactive_client, inactive_channel), None);
-        drop_client(inactive_gpu, inactive_client);
-        drop_client(gpu, client);
     }
 
     #[test]

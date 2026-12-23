@@ -512,6 +512,65 @@ fn region_short_reply_status_depends_on_queue_layout() {
     }
 }
 
+fn gp107_ready(queue: Queue, head: u32) -> (Model, Transport) {
+    let mut transport = Transport::for_gp107();
+    let mut model = Model::new(0);
+    model.registers.insert(head, 0);
+    model.reply_queue = (queue, head);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    (model, transport)
+}
+
+#[test]
+fn gp107_private_short_fan_load_rejection_is_not_an_acknowledgement() {
+    use crate::gpu::gp10x_fan::FanLoadAccounting;
+
+    for load in [true, false] {
+        let (mut model, mut transport) = gp107_ready(Queue::Low, GP107_LPQ_HEAD);
+        model.replies.push((1, 1, 1, 2, 1, 0, 4));
+        let outcome = transport.execute_gp10x_fan_load(&mut model, load);
+        assert_eq!(outcome.status, Ok(NOT_SUPPORTED), "load={load}");
+        assert_eq!(outcome.reply_copy, ReplyCopy::PrivateShort);
+        if load {
+            let mut accounting = FanLoadAccounting::default();
+            assert_eq!(
+                accounting.after_load(
+                    outcome.status,
+                    outcome.published,
+                    transport.last_execute_unanswered(),
+                    transport.has_failed(),
+                ),
+                Ok(false)
+            );
+            assert!(!accounting.fan_loaded);
+        } else {
+            let mut accounting = FanLoadAccounting {
+                fan_loaded: true,
+                reset_on_stop: false,
+            };
+            let release = match outcome.status {
+                Ok(status) if status == NvStatus::OK => Ok(()),
+                Ok(status) | Err(status) => Err(status),
+            };
+            assert!(accounting.after_release(release).is_err());
+            assert!(accounting.fan_loaded);
+            assert!(accounting.reset_on_stop);
+        }
+    }
+}
+
+#[test]
+fn gp107_private_short_detach_rejection_is_not_detached() {
+    let (mut model, mut transport) = gp107_ready(Queue::High, GP107_HPQ_HEAD);
+    model.replies.push((1, 1, 1, 2, 1, 0, 4));
+    assert_eq!(
+        crate::gpu::pmu_unload::detach(&mut model, &mut transport),
+        Ok(false)
+    );
+}
+
 #[test]
 fn acr_region_registration_reuses_an_acknowledged_region() {
     let (mut model, mut transport) = ready();

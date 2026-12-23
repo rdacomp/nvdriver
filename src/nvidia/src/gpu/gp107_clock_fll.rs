@@ -23,7 +23,7 @@ pub const GPC_MASK: u32 = 0b11;
 
 /// Whether the controller exists on this board. Controllers 3 and 4 belong to
 /// physical GPC0 and GPC1; a fused-off GPC answers reads with a PRI error.
-pub fn controller_present(id: u8, disabled_gpcs: u32) -> bool {
+pub const fn controller_present(id: u8, disabled_gpcs: u32) -> bool {
     match id {
         3 | 4 => disabled_gpcs & (1 << (id - 3)) == 0,
         _ => true,

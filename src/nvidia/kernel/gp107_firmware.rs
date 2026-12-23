@@ -2229,10 +2229,10 @@ pub(crate) fn prepare_runtime_pmu(
     if gp102 && guard.read(0x0008_8000)? != 0x1b06_10de {
         return Err(-95);
     }
+    let disabled_gpcs = read_pri_status(&mut guard, GPC_DISABLE_FUSE)? & GPC_MASK;
     let clocks = if !gp102 {
         // The clock policy reads back both GPC controllers. A board with a fused-off
         // GPC therefore boots the signed PMU without it.
-        let disabled_gpcs = read_pri_status(&mut guard, GPC_DISABLE_FUSE)? & GPC_MASK;
         if disabled_gpcs != 0 {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01cc, disabled_gpcs) };
         }
@@ -2260,9 +2260,15 @@ pub(crate) fn prepare_runtime_pmu(
             // SAFETY: the lease owns the live GPU reference and the register lock
             // excludes concurrent BAR0 users.
             let mut guard = unsafe { lease.lock_register_io()? };
-            Some(RuntimeClockBoard(pmu::BoardGroups::from_prom(&mut guard, &fuses)?))
+            Some(RuntimeClockBoard(pmu::BoardGroups::from_prom(
+                &mut guard,
+                &fuses,
+                disabled_gpcs,
+            )?))
         }
-        Some(fuses) => match unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses, false) } {
+        Some(fuses) => match unsafe {
+            pmu::BoardGroups::from_board_rom(pci, &fuses, false, disabled_gpcs)
+        } {
             Ok(groups) => Some(RuntimeClockBoard(groups)),
             Err(error) => {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };

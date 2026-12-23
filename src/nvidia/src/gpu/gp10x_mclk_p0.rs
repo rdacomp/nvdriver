@@ -1270,16 +1270,32 @@ pub struct DefaultClockState {
     pub voltage_changed: bool,
     pub mclk_p0_active: bool,
     pub mclk_restore_failed: bool,
+    /// The GPU is parked at a verified deep-idle point below the boot clocks/rail.
+    pub deep_idle: bool,
+    /// A descending FLL request left the clocks below the boot baseline until an
+    /// ascending restore verifies the baseline.
+    pub upward_restore_pending: bool,
+    /// The video clock controller is lowered and still owes its nominal restore.
+    pub video_lowered: bool,
+    /// The non-FLL host divider is parked and still owes its nominal restore.
+    pub host_divider_parked: bool,
 }
 
-/// True only when the PMU transport has failed while core clocks, logic rail, and DRAM
-/// all remain intact at their boot defaults.
+/// True only when the PMU transport has failed while core clocks, logic rail, video clock,
+/// host divider, and DRAM all remain intact at their boot defaults. A deep park is a
+/// changed operating point even though it records neither `clock_changed` nor
+/// `voltage_changed`; keeping it eligible for recovery or retirement means the runtime
+/// tick stays armed.
 pub const fn failed_at_default_clocks(state: DefaultClockState) -> bool {
     state.transport_failed
         && !state.clock_changed
         && !state.voltage_changed
         && !state.mclk_p0_active
         && !state.mclk_restore_failed
+        && !state.deep_idle
+        && !state.upward_restore_pending
+        && !state.video_lowered
+        && !state.host_divider_parked
 }
 
 /// The parameter generation a new runtime starts from. The idle tick services
@@ -3466,6 +3482,29 @@ mod tests {
             ..base
         }));
 
+        // A deep park (and its retained upward/video/divider restore obligations) is a
+        // changed operating point and must stay eligible for recovery.
+        for departed in [
+            DefaultClockState {
+                deep_idle: true,
+                ..base
+            },
+            DefaultClockState {
+                upward_restore_pending: true,
+                ..base
+            },
+            DefaultClockState {
+                video_lowered: true,
+                ..base
+            },
+            DefaultClockState {
+                host_divider_parked: true,
+                ..base
+            },
+        ] {
+            assert!(!failed_at_default_clocks(departed));
+        }
+
         // A successful mode-2 probe leaves DRAM at P8 unlatched; a later read-only transport
         // failure is still at default clocks.
         let mut clean_latch = false;
@@ -3727,6 +3766,7 @@ mod tests {
             voltage_changed,
             mclk_p0_active: false,
             mclk_restore_failed,
+            ..DefaultClockState::default()
         }));
 
         // Default-clock PMU death: restore succeeds without issuing any PMU request.

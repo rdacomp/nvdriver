@@ -65,6 +65,8 @@ impl Bar0 for Io {
             return u32::MAX;
         }
         let mut v = u32::MAX;
+        // SAFETY: `self.pci` is the live GPU device pointer this slot was started with;
+        // the C helper writes only into the stack `v` and returns an error for a gone device.
         self.failed |= unsafe { nv_rs_pci_read32_irq(self.pci, u64::from(offset), &mut v) } != 0;
         v
     }
@@ -72,6 +74,8 @@ impl Bar0 for Io {
         if self.failed {
             return;
         }
+        // SAFETY: `self.pci` is the live GPU device pointer this slot was started with;
+        // the C helper validates the register access before issuing the store.
         self.failed |= unsafe { nv_rs_pci_write32_irq(self.pci, u64::from(offset), value) } != 0;
     }
     fn failed(&self) -> bool {
@@ -121,6 +125,8 @@ struct Entry {
 }
 
 struct Table([UnsafeCell<Entry>; MAX_GP102]);
+// SAFETY: every `Entry` field is an atomic and callers only form shared `&Entry`
+// references; the `UnsafeCell` exists solely to construct the static table.
 unsafe impl Sync for Table {}
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -240,7 +246,11 @@ impl Entry {
                 if !self.on.load(Ordering::Acquire) {
                     return;
                 }
+                // SAFETY: the C `trylock` takes the RM API node lock and returns nonzero
+                // only when this thread now owns it; the paired service/unlock holds it.
                 if unsafe { nv_rs_rmapi_node_trylock() } != 0 {
+                    // SAFETY: the RM API node lock is held above, `gpu` is this slot's
+                    // registered GPU id, and the unlock releases the same lock.
                     unsafe {
                         crate::rmapi_node::service_gpu_interrupts(gpu);
                         nv_rs_rmapi_node_unlock();
@@ -253,6 +263,8 @@ impl Entry {
                     self.flags.fetch_or(flags::STALL_LOCK_BUSY, Ordering::Relaxed);
                     self.stall_parked.store(true, Ordering::Release);
                     self.stall_deferred.store(true, Ordering::Release);
+                    // SAFETY: schedules the kernel deferred worker and holds no Rust
+                    // reference across the call.
                     unsafe { nv_rs_rmapi_engine_events_later() };
                     return;
                 }
@@ -278,6 +290,8 @@ impl Entry {
             Some(count) => {
                 self.stall_requeues.store(count, Ordering::Release);
                 self.stall_deferred.store(true, Ordering::Release);
+                // SAFETY: schedules the kernel deferred worker and holds no Rust
+                // reference across the call.
                 unsafe { nv_rs_rmapi_engine_events_later() };
             }
             None => {
@@ -382,6 +396,8 @@ impl Entry {
             if p == 0 {
                 return;
             }
+            // SAFETY: `gpu` is this slot's registered GPU id and `p` is a non-zero
+            // pending slot mask; the C helper posts those slots and returns their count.
             let n = unsafe { nv_rs_rmapi_engine_events(gpu, p) };
             if n >= 0 {
                 self.posts.fetch_add(1, Ordering::Relaxed);
@@ -405,6 +421,8 @@ impl Entry {
             }
             if tries > LOCK_TRIES {
                 self.flags.fetch_or(flags::POST_DEFERRED, Ordering::Relaxed);
+                // SAFETY: schedules the kernel deferred worker and holds no Rust
+                // reference across the call.
                 unsafe { nv_rs_rmapi_engine_events_later() };
                 return;
             }
@@ -414,6 +432,8 @@ impl Entry {
 }
 
 unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `ctx` is the `&'static Entry` passed to `nv_rs_irq_prepare` and the
+    // callback runs only while the interrupt vector references that slot.
     unsafe {
         let e = &*ctx.cast::<Entry>();
         e.on.store(false, Ordering::SeqCst);
@@ -425,6 +445,8 @@ unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn gp102_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `ctx` is the `&'static Entry` passed to `nv_rs_irq_prepare` and the
+    // callback runs only while the interrupt vector references that slot.
     unsafe {
         let e = &*ctx.cast::<Entry>();
         let m = e.nonstall.load(Ordering::Acquire);
@@ -453,6 +475,8 @@ unsafe extern "C" fn gp102_unmask(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
+    // SAFETY: `ctx` is the `&'static Entry` passed to `nv_rs_irq_prepare` and the
+    // hard-IRQ callback runs only while the interrupt vector references that slot.
     unsafe {
         let e = &*ctx.cast::<Entry>();
         let pci = e.pci();
@@ -505,6 +529,8 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
 }
 
 unsafe extern "C" fn gp102_thread(ctx: *mut c_void, _vector: u32) {
+    // SAFETY: `ctx` is the `&'static Entry` passed to `nv_rs_irq_prepare` and the
+    // threaded callback runs only while the interrupt vector references that slot.
     unsafe {
         let e = &*ctx.cast::<Entry>();
         if e.tripped.load(Ordering::Acquire) {
@@ -543,12 +569,16 @@ fn find(pci: *mut c_void) -> Option<&'static Entry> {
     GP102
         .0
         .iter()
+        // SAFETY: the static table entries live for the program lifetime and are
+        // only read as shared references; all fields are atomic.
         .map(|cell| unsafe { &*cell.get() })
         .find(|e| e.pci.load(Ordering::Acquire) == pci)
 }
 
 fn claim(pci: *mut c_void) -> Option<&'static Entry> {
     for cell in GP102.0.iter() {
+        // SAFETY: the static table entries live for the program lifetime and are
+        // only read as shared references; all fields are atomic.
         let e = unsafe { &*cell.get() };
         if e.pci
             .compare_exchange(
@@ -614,13 +644,17 @@ pub(crate) fn start(pci: *mut c_void) {
     if pci.is_null() {
         return;
     }
+    // SAFETY: reads the module parameter through a lock-free C accessor.
     let want = unsafe { nv_rs_gp102_events() };
     if want & (mode::NONSTALL | mode::GR_STALL) == 0 {
+        // SAFETY: `pci` is the caller's live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, 1) };
         return;
     }
+    // SAFETY: `pci` is the live device pointer passed by the GPU owner.
     let gpu = unsafe { nv_rs_pci_gpu_id(pci) };
     if gpu == u32::MAX {
+        // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(ENODEV)) };
         return;
     }
@@ -628,6 +662,7 @@ pub(crate) fn start(pci: *mut c_void) {
         return;
     }
     let Some(e) = claim(pci) else {
+        // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, 3) };
         return;
     };
@@ -652,6 +687,8 @@ pub(crate) fn start(pci: *mut c_void) {
     e.nonstall.store(owned_nonstall, Ordering::Release);
     let ce = [0u32, 1, 2, 3].map(|i| io.rd(ns::CE_INTR_ENABLE + ns::CE_STRIDE * i));
     let en0 = io.rd(ns::PMC_INTR_EN_STALL);
+    // SAFETY: `pci` is the live device pointer and every call only records a note
+    // or reads one of this GPU's BAR0 registers.
     unsafe {
         nv_rs_bringup_note(pci, note::NONSTALL_MASK, owned_nonstall);
         nv_rs_bringup_note(pci, note::STALL_MASK, owned_stall);
@@ -664,30 +701,38 @@ pub(crate) fn start(pci: *mut c_void) {
         );
     }
     if owned_nonstall | owned_stall == 0 {
+        // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, 2) };
         release(e);
         return;
     }
     let mut irq = core::ptr::null_mut();
     let ctx = core::ptr::from_ref(e).cast_mut().cast::<c_void>();
+    // SAFETY: `pci` is live, `e` is a claimed static slot for its lifetime, and the
+    // callback table/context stay valid until `nv_rs_irq_close` in `stop`.
     let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GP102_OPS, ctx, &mut irq) };
     if rc != 0 || irq.is_null() {
         let rc = if rc != 0 { rc } else { ENODEV };
+        // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
         release(e);
         return;
     }
     e.irq.store(irq, Ordering::Release);
+    // SAFETY: `irq` is the non-null vector handle returned by `nv_rs_irq_prepare`.
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc != 0 {
         e.irq.store(core::ptr::null_mut(), Ordering::Release);
+        // SAFETY: `irq` is the handle returned by `nv_rs_irq_prepare` and owns its vector.
         let closed = unsafe { nv_rs_irq_close(irq) };
         e.clear_owned(&mut io);
+        // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
         // The vector was live for a moment, so the deferred worker may be looking at the slot.
         e.closed.store(closed == 0, Ordering::Release);
         return;
     }
+    // SAFETY: `pci` is the live device pointer and the note only records it.
     unsafe { nv_rs_bringup_note(pci, note::START, 0) };
     ga10x_gsp::note(
         pci,
@@ -719,6 +764,8 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     let closed = if irq.is_null() {
         0
     } else {
+        // SAFETY: `irq` was published by `start` and is removed from the slot above,
+        // so this frees the vector exactly once.
         unsafe { nv_rs_irq_close(irq) }
     };
     let mut io = Io::new(pci);
@@ -729,6 +776,8 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     if e.stall_parked.load(Ordering::Relaxed) {
         fl |= flags::STALL_PARKED;
     }
+    // SAFETY: `pci` is the live device pointer and each call only records notes or
+    // reads this GPU's BAR0 registers while `abandoned` is false.
     unsafe {
         nv_rs_bringup_note(pci, note::IRQS, sat(e.irqs.load(Ordering::Relaxed)));
         nv_rs_bringup_note(pci, note::POSTS, sat(e.posts.load(Ordering::Relaxed)));
@@ -795,6 +844,8 @@ pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
     for cell in GP102.0.iter() {
+        // SAFETY: the static table entries live for the program lifetime and are
+        // only read as shared references; all fields are atomic.
         let e = unsafe { &*cell.get() };
         if e.pci().is_null() || !e.on.load(Ordering::Acquire) {
             continue;
@@ -804,6 +855,7 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
             && !e.tripped.load(Ordering::Acquire)
             && !e.stall_off.load(Ordering::Acquire)
         {
+            // SAFETY: `retry` runs under the RM API node lock as required by the callee.
             unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
             e.stall_serviced.fetch_add(1, Ordering::Relaxed);
             e.settle_stall();

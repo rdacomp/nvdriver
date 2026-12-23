@@ -868,8 +868,10 @@ class TestBindDevNodesArguments(unittest.TestCase):
                         installed_layout=False,
                         replace_binding_during_lookup=False,
                         replace_binding_on_mount=False,
+                        replace_dest_on_mount=False,
                         native_major195=False,
-                        replace_binding_on_node=False):
+                        replace_binding_on_node=False,
+                        replace_published_node=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -951,10 +953,15 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 '#!/bin/sh\n'
                 'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
                 'touch "$FIXTURE_MOUNTED_MARKER"\n'
+                'ln -f "$2" "$3" 2>/dev/null || true\n'
                 'if [ "$FIXTURE_REPLACE_BINDING_ON_MOUNT" = 1 ]; then\n'
                 '  link="$FIXTURE_BINDING_LINK"\n'
                 '  mv "$link" "$link.old"\n'
                 '  mkdir "$link"\n'
+                'fi\n'
+                'if [ "$FIXTURE_REPLACE_DEST_ON_MOUNT" = 1 ]; then\n'
+                '  rm -f "$3"\n'
+                '  printf "replacement\\n" > "$3"\n'
                 'fi\n'
                 'exit 0\n'
             )
@@ -976,6 +983,18 @@ class TestBindDevNodesArguments(unittest.TestCase):
                         'exit 0\n'
                     )
                     command.chmod(0o755)
+                chmod_script = root / "bin" / "chmod"
+                chmod_script.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    'for path do :; done\n'
+                    'if [ "$FIXTURE_REPLACE_PUBLISHED_NODE" = 1 ]; then\n'
+                    f'  {real_rm} -f "$path"\n'
+                    '  printf "replacement\\n" > "$path"\n'
+                    'fi\n'
+                    'exit 0\n'
+                )
+                chmod_script.chmod(0o755)
                 mknod = root / "bin" / "mknod"
                 mknod.write_text(
                     '#!/bin/sh\n'
@@ -1021,7 +1040,9 @@ class TestBindDevNodesArguments(unittest.TestCase):
                        FIXTURE_BINDING_LINK=str(link),
                        FIXTURE_MOUNTED_MARKER=str(marker),
                        FIXTURE_REPLACE_BINDING_ON_MOUNT=str(int(replace_binding_on_mount)),
-                       FIXTURE_REPLACE_BINDING_ON_NODE=str(int(replace_binding_on_node)))
+                       FIXTURE_REPLACE_DEST_ON_MOUNT=str(int(replace_dest_on_mount)),
+                       FIXTURE_REPLACE_BINDING_ON_NODE=str(int(replace_binding_on_node)),
+                       FIXTURE_REPLACE_PUBLISHED_NODE=str(int(replace_published_node)))
             mode = "--check-bind" if check_bind else "--bind"
             proc = subprocess.run(
                 [bash, str(script), mode, "--only", "nvidia0",
@@ -1098,6 +1119,21 @@ class TestBindDevNodesArguments(unittest.TestCase):
                             if line.startswith("umount ") and line.endswith("/dev/nvidia0"))
         self.assertLess(mount_index, umount_index)
 
+    def test_pinned_alias_cleanup_leaves_a_replaced_mount(self):
+        proc, calls = self.run_pinned_bind(
+            replace_binding_on_mount=True, replace_dest_on_mount=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(
+            "refusing nvidia0: PCI binding at 0000:01:00.0 changed since the rollback snapshot",
+            proc.stderr,
+        )
+        self.assertIn("refusing to unmount ", proc.stderr)
+        self.assertIn(
+            "/dev/nvidia0 after its PCI binding changed: the published mount was replaced",
+            proc.stderr,
+        )
+        self.assertNotIn("umount ", calls)
+
     def test_pinned_alias_publication_recheck_keeps_an_unchanged_binding(self):
         proc, calls = self.run_pinned_bind()
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1118,6 +1154,24 @@ class TestBindDevNodesArguments(unittest.TestCase):
                       if line.startswith("rm -f ") and line.endswith("/dev/nvidia0")]
         self.assertTrue(rm_indices, calls)
         self.assertLess(mknod_index, rm_indices[-1], calls)
+
+    def test_native_alias_cleanup_leaves_a_replaced_node(self):
+        proc, calls = self.run_pinned_bind(
+            native_major195=True,
+            replace_binding_on_node=True,
+            replace_published_node=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("refusing to remove ", proc.stderr)
+        self.assertIn(
+            "/dev/nvidia0 after its PCI binding changed: the published device node was replaced",
+            proc.stderr,
+        )
+        lines = calls.splitlines()
+        mknod_index = next(i for i, line in enumerate(lines) if line.startswith("mknod "))
+        self.assertFalse([line for i, line in enumerate(lines)
+                          if i > mknod_index and line.startswith("rm -f ")
+                          and line.endswith("/dev/nvidia0")], calls)
 
     def test_native_alias_publication_recheck_keeps_an_unchanged_binding(self):
         proc, calls = self.run_pinned_bind(native_major195=True)
