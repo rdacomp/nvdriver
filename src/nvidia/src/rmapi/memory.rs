@@ -10478,7 +10478,7 @@ mod tests {
             let arch = if turing_plus {
                 PteArch::TuringPlus
             } else {
-                PteArch::Gm200ToVolta
+                PteArch::PascalToVolta
             };
             resources_for_arch(&mut params, space, arch, space == Space::System)
                 .map(|_| (params.format, params.attr & 0x007f_ffff))
