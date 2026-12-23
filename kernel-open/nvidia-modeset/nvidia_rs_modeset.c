@@ -934,6 +934,7 @@ struct nv_rs_kms_head_state {
 	/* The last window update sent turned the window off. False = it may hold a surface, also one from
 	 * before this driver. A head disable sends the window nothing, so it leaves this alone. */
 	bool hw_win_off;
+	bool hw_win_off_unconfirmed; /* sent, but not seen to take effect: the window may still show the old surface */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -3979,6 +3980,19 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				*out_count = 0;
 				return -EIO;
 			}
+		}
+		/* Without the Core and Window channels no commit can reach a monitor (kms_hw_commit_head() returns -EIO).
+		 * Report no connector, and no virtual one in place of a real display.
+		 * stock divergence SD-62: stock does not register the DRM device at all. */
+		if (supported_mask != 0 && !dev->hw_channels_ready) {
+			mutex_lock(&dev->conn_probe_lock);
+			dev->has_physical_connectors = true;
+			dev->connector_probe_ok = true;
+			mutex_unlock(&dev->conn_probe_lock);
+			pr_warn("nvidia_rs_modeset: no display channels, so displays 0x%x are not offered\n",
+				supported_mask);
+			*out_count = 0;
+			return 0;
 		}
 		if (supported_mask != 0) {
 			u32 retries;
@@ -8574,6 +8588,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 		/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
 		hs->hw_win_off = win_off;
+		hs->hw_win_off_unconfirmed = win_off;
 		/* For immediate tearing flips, defer the window-channel idle wait until
 		 * after dev->commit_lock is released so a slow flip on one head does not
 		 * block commits on other heads (#1650). A window-off waits there too. */
@@ -8581,6 +8596,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			*out_wait_win_ctrl = win_ctrl;
 			*out_wait_win_put = dev->win_put[head];
 		}
+	} else if (win_usable && hs->hw_win_off_unconfirmed && out_wait_win_ctrl && out_wait_win_put) {
+		/* An earlier wait for the window-off timed out: wait again, or this commit would report success while the
+		 * window may still show the old surface. */
+		*out_wait_win_ctrl = win_ctrl;
+		*out_wait_win_put = dev->win_put[head];
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
@@ -8655,6 +8675,11 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	    (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl)))
 		ret = -ETIMEDOUT;
 	up_read(&dev->flip_wait_sem);
+	if (ret == 0 && win_off && kms_commit_lock(dev) == 0) {
+		if (dev->win_put[commit->head] == wait_win_put) /* nothing newer was sent while we waited unlocked */
+			hs->hw_win_off_unconfirmed = false;
+		mutex_unlock(&dev->commit_lock);
+	}
 	return ret;
 }
 
