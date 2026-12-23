@@ -110,7 +110,7 @@ pub(crate) struct CeScrubber {
     /// `last_submit.wrapping_add(1).max(1)` so seq 0 is never a fence target
     /// (`scrub_seq_reached(0, 0)` is true).
     last_submit: u32,
-    /// `retire` stopped `SCRUB_CLIENT`. False when the client is still live.
+    /// `retire` stopped `SCRUB_CLIENT` and released its resources. False when either is pending.
     retire_clean: bool,
     /// `retire` ran and the RM node has not yet disarmed or held this gpu.
     needs_release: bool,
@@ -169,6 +169,7 @@ pub(crate) fn on_vas_retired(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 /// Returns `false` and retains buffers mapped into `SCRUB_VAS` if `SCRUB_VAS`'s own TLB
 /// invalidation failed and remains quarantined (ignoring unrelated clients' quarantined spaces).
 #[inline(never)]
+#[must_use]
 fn release_resources(g: &mut Ga10xGpu) -> bool {
     if g.scrub.vas_unretired && ga10x_gsp::now_ns() < g.scrub.vas_retry_after_ns {
         return false;
@@ -186,6 +187,14 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
             g.scrub.vas_root = root;
             g.scrub.vas_space_id = space_id;
         }
+        ga10x_gsp::error(
+            g.pci,
+            b"CE scrubber: VA space not invalidated, retaining buffers\0",
+            root,
+            space_id,
+            0,
+            0,
+        );
         g.scrub.vas_unretired = true;
         g.scrub.vas_retry_after_ns = ga10x_gsp::now_ns().saturating_add(VAS_RETRY_COOLDOWN_NS);
         return false;
@@ -886,8 +895,8 @@ pub(crate) fn sync_zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<
     g.mem.zero(phys, bytes)
 }
 
-/// After a clean stop, build a new scrub channel. False when the old client is still
-/// live or the new channel does not come up. `gp_put` is reset: the new GPFIFO starts
+/// After a clean stop, build a new scrub channel. False when the old one is not retired
+/// (its buffers and channel id are kept) or the new channel does not come up. `gp_put` is reset: the new GPFIFO starts
 /// at 0, and a stale put would skip the first entries.
 #[inline(never)]
 pub(crate) fn rearm(g: &mut Ga10xGpu) -> bool {
@@ -964,6 +973,7 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
 mod tests {
     use super::*;
     use core::ffi::c_void;
+    use crate::ga10x_mem::test_regs::{set_stuck, with_regs}; // preflight-allow: module is gated in lib.rs
 
     #[test]
     fn encode_scrub_push_writes_pipelined_fused_sem_to_scratch_buffer() {
@@ -1041,7 +1051,7 @@ mod tests {
                 // 1. Quarantine an unrelated client's VA space under a stuck TLB invalidate.
                 objs::seed_test_vas(g, 0, other_client, 0, other_vas, other_root, other_sid);
                 unsafe { fixture_tlb_invalidate_stuck(true) };
-                objs::release_kernel_vas(g, other_client, other_vas);
+                assert!(!objs::release_kernel_vas(g, other_client, other_vas));
                 assert!(objs::is_vas_space_unretired(g, other_root, other_sid));
 
                 // 2. Unstuck hardware invalidate without retiring the unrelated client's entry,
@@ -1482,5 +1492,48 @@ mod tests {
             });
         });
         assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+    }
+
+
+    #[test]
+    fn a_stopped_client_with_a_quarantined_space_is_retried_before_a_rearm() {
+        const GPU: u32 = 0x0007_0041;
+        const CHID: u32 = 9;
+        with_regs(|| {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| { // preflight-allow: module is gated in lib.rs
+                crate::ga10x::with_test_control_gpu(GPU, gsp, || { // preflight-allow: module is gated in lib.rs
+                    let (mut map, root, inst) = ([u64::MAX; 1], 0x1000_0000, 0x1000_1000);
+                    let g = crate::ga10x::get(GPU).unwrap(); // preflight-allow: module is gated in lib.rs
+                    g.mem.use_test_area(&mut map, root);
+                    objs::test_space(g, SCRUB_CLIENT, SCRUB_VAS, root);
+                    g.objs.chid_set(CHID as usize, true);
+                    (g.scrub.chid, g.scrub.inst_pa, g.scrub.last_submit) = (CHID, inst, 5);
+
+                    set_stuck(fw::VF_MMU_INVALIDATE);
+                    fail(g);
+                    for _ in 0..2 {
+                        // GSP-RM has no client, but the GPU may still reach the buffers: all are kept
+                        assert!(!g.scrub.client_live && unclean(g) && vas_retire_pending(g));
+                        g.scrub.vas_retry_after_ns = 0; // retry the invalidate now, not after the cooldown
+                        assert!(!rearm(g));
+                        assert_eq!((g.scrub.chid, g.scrub.inst_pa, g.scrub.last_submit), (CHID, inst, 5));
+                        assert!(g.objs.chid_used(CHID as usize) && g.mem.test_page_used(inst));
+                        assert!(g.mem.test_page_used(root));
+                    }
+                    set_stuck(0);
+                    g.scrub.needs_release = false;
+                    g.scrub.vas_retry_after_ns = 0;
+                    assert_eq!(take_fault(g), Some(true));
+                    assert!(retired_clean(g) && !unclean(g));
+                    assert_eq!((g.scrub.chid, g.scrub.inst_pa), (0, 0));
+                    assert!(!g.objs.chid_used(CHID as usize) && !g.mem.test_page_used(inst));
+                    assert!(!g.mem.test_page_used(root));
+                    // The rearm starts a new channel. This GPU has no copy engine, so it does not come up.
+                    assert!(!rearm(g));
+                    assert_eq!(g.scrub.last_submit, 0);
+                    objs::release_all(g);
+                })
+            })
+        });
     }
 }

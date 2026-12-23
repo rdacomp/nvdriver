@@ -21070,6 +21070,7 @@ mod tests {
         crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle| {
             let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
             let (mut written, mut remaining) = (0, 0);
+            let mut l2_at_unmap = false;
             // SAFETY: every pointer is null, which these functions skip, or a live local of the size they write.
             unsafe {
                 assert_eq!(
@@ -21082,6 +21083,7 @@ mod tests {
                 assert_eq!(
                     nv_rs_uvm_iface_get_external_alloc_ptes(
                         vas, duped, 0, 0x1000, 0, 0, 0, 0x1000, &mut pte, 8, &mut written, &mut remaining,
+                        &mut l2_at_unmap,
                     ),
                     status::OK.0
                 );
