@@ -107,6 +107,8 @@ static void nv_rs_turing_bar1_decode_off(struct pci_dev *pdev)
 
     if (!pci_read_config_word(pdev, PCI_COMMAND, &cmd))
         pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || (cmd & PCI_COMMAND_MEMORY))
+        dev_err(&pdev->dev, "turing_bar1_straps: could not confirm that memory decode is off\n");
 }
 
 /* Probe may continue when the stock aperture still matches the assigned
@@ -117,7 +119,7 @@ static int nv_rs_turing_bar1_skip_unless_size_matches(struct pci_dev *pdev, int 
     if (nv_rs_turing_bar1_assigned_size_matches(pdev, bar1))
         return 0;
     nv_rs_turing_bar1_decode_off(pdev);
-    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 hardware aperture is unreadable or does not match the assigned %llu MiB; memory decode left off\n",
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 hardware aperture is unreadable or does not match the assigned %llu MiB; turned memory decode off\n",
             (unsigned long long)(pci_resource_len(pdev, bar1) >> 20));
     return -EIO;
 }
@@ -280,6 +282,11 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
 
     if (!turing_bar1_straps)
         return 0;
+    /* Linux reserved no address for such a BAR, so nothing may turn its decode on. */
+    if ((pci_resource_flags(pdev, 0) | pci_resource_flags(pdev, bar1)) & IORESOURCE_UNSET) {
+        dev_warn(&pdev->dev, "turing_bar1_straps: BAR0 or BAR1 has no address assigned; straps left alone\n");
+        return 0;
+    }
     if (pci_resource_len(pdev, 0) < NV_TURING_BAR1_STRAPS1 + 4 ||
         nv_rs_turing_bar1_rebar_ctrl(pdev, bar1) <= 0)
         return nv_rs_turing_bar1_skip_unless_size_matches(pdev, bar1);

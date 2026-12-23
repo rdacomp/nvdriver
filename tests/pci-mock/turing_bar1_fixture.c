@@ -24,6 +24,7 @@ typedef uint16_t u16;
 #define module_param(...)
 #define MODULE_PARM_DESC(...)
 #define IORESOURCE_MEM 0x200
+#define IORESOURCE_UNSET 0x20000000
 #define IORESOURCE_MEM_64 0x100000
 #define PCI_CFG_SPACE_SIZE 0x100
 #define PCI_COMMAND 4
@@ -92,7 +93,8 @@ static int nv_rs_pci_bar_index(struct pci_dev *p, unsigned int bar) { (void)p; r
 static u64 pci_resource_start(struct pci_dev *p, int bar) { (void)p; return bar ? BAR1_START : 0xf0000000; }
 static u64 pci_bus_address(struct pci_dev *p, int bar) { return pci_resource_start(p, bar); }
 static u64 pci_resource_len(struct pci_dev *p, int bar) { (void)p; return bar ? 1ull << (20 + BAR1_SIZE) : 16u << 20; }
-static unsigned long pci_resource_flags(struct pci_dev *p, int bar) { (void)p; return IORESOURCE_MEM | (bar ? IORESOURCE_MEM_64 | 0xc : 0); }
+static int unset_bar;
+static unsigned long pci_resource_flags(struct pci_dev *p, int bar) { (void)p; return (bar == unset_bar ? IORESOURCE_UNSET : 0) | IORESOURCE_MEM | (bar ? IORESOURCE_MEM_64 | 0xc : 0); }
 static int pci_rebar_bytes_to_size(u64 bytes) { return __builtin_ctzll(bytes) - 20; }
 static u64 pci_rebar_get_possible_sizes(struct pci_dev *p, int bar)
 {
@@ -117,12 +119,13 @@ enum { NV_RS_PM_QUARANTINE_NONE, NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS, NV_RS_PM_
 static bool straps_untouched(void) { return !(mmio[0x10100c / 4] & BIT(31)); }
 /* An open or a boot that is still running uses BAR0: the strap restore, which stops decode, must not have started. */
 #define wait_event_timeout(queue, condition, left) (assert(straps_untouched()), booting = false, (condition))
-static bool booting;
+static bool booting, quarantined;
+static int cleanups;
 static void *pci_get_drvdata(struct pci_dev *p) { return p; }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, int ms) { (void)o; (void)ms; assert(straps_untouched()); return true; }
-static u32 nv_rs_gpu_pm_quarantine_state(u32 id) { (void)id; return booting ? NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS : NV_RS_PM_QUARANTINE_NONE; }
-static void nv_rs_gpu_pm_retry_retained_cleanup(u32 id) { (void)id; }
+static u32 nv_rs_gpu_pm_quarantine_state(u32 id) { (void)id; return booting ? NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS : quarantined ? NV_RS_PM_QUARANTINE_PERMANENT : NV_RS_PM_QUARANTINE_NONE; }
+static void nv_rs_gpu_pm_retry_retained_cleanup(u32 id) { (void)id; cleanups++; }
 static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return 0; }
 static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return (struct nv_rs_pci *)o; }
@@ -152,6 +155,7 @@ static void after_reset(void)
     read_error_skip = 0;
     gone = false;
     has_rebar = true;
+    unset_bar = -1;
     errors = 0;
 }
 static bool decodes(void) { return config[PCI_COMMAND / 4] & PCI_COMMAND_MEMORY; }
@@ -193,6 +197,23 @@ int main(void)
     gone = true;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO);
 
+    /* A BAR without an assigned address: decode is not turned on and the straps are not written. */
+    for (int bar = 0; bar < 2; bar++) {
+        after_reset();
+        unset_bar = bar;
+        config[PCI_COMMAND / 4] = 0;
+        CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && !decodes() && straps_untouched());
+    }
+
+    /* Decode that cannot be turned off is reported on top of the failure itself. */
+    after_reset();
+    read_error_at = CTRL;
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && errors == 1);
+    after_reset();
+    read_error_at = CTRL;
+    write_error_at = PCI_COMMAND;
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && decodes() && errors == 2);
+
     /* Any failed write of the size or the address leaves decode off. */
     for (unsigned int i = 0; i < 3; i++) {
         after_reset();
@@ -223,6 +244,12 @@ int main(void)
         nv_rs_reset_done(&gpu);
         CHECK(gpu.enables == 0);
     }
+    /* A quarantined GPU is disconnected either way: its kept memory is retried even if BAR1 cannot be restored. */
+    after_reset();
+    write_error_at = CTRL;
+    quarantined = true;
+    CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT && cleanups == 1 && straps_untouched());
+    quarantined = false;
     /* Neither does a recovery that fails. */
     after_reset();
     gpu.enables = 1;

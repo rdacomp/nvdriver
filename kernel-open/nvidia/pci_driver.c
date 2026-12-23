@@ -1184,14 +1184,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         }
     }
 
-    /* Turns memory decode off for a moment, so only after the open and the boot that may still use BAR0. */
-    if (nv_rs_turing_bar1_straps(pdev)) {
-        pci_clear_master(pdev);
-        if (pci_is_enabled(pdev))
-            pci_disable_device(pdev);
-        return PCI_ERS_RESULT_DISCONNECT;
-    }
-
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         u16 cmd;
 
@@ -1206,6 +1198,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         dev_err(&pdev->dev,
                 "nvidia_rs: refusing AER slot_reset for permanently DMA-quarantined GSP session (gpu_id=0x%08x); disconnecting device\n",
                 gpu_id);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
+
+    /* Turns memory decode off for a moment, so only after the open and the boot that may still use BAR0. */
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pci_clear_master(pdev);
+        if (pci_is_enabled(pdev))
+            pci_disable_device(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
