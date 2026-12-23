@@ -648,6 +648,28 @@ class RotationBudget(unittest.TestCase):
                 else:
                     self.assertRaises(ValueError, d.load_state, path)
 
+    def test_a_named_pipe_is_refused_without_waiting(self):
+        with tempfile.TemporaryDirectory() as root:
+            pipe = os.path.join(root, "current.log")
+            os.mkfifo(pipe)
+            self.assertRaises(OSError, d.open_private, pipe)
+            self.assertRaises(OSError, d.load_state, pipe)
+            reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+            try:  # with a reader the open itself works
+                self.assertRaises(OSError, d.open_private, pipe)
+            finally:
+                os.close(reader)
+
+    def test_a_leftover_temporary_does_not_keep_the_state_from_being_saved(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "state.json")
+            os.symlink(os.path.join(root, "elsewhere"), path + ".tmp")
+            gpu = d.Gpu("0000:01:00.0", "", root, None, None, None)
+            gpu.state = {"LOGRM": [7, 9]}
+            gpu.save_state()
+            self.assertEqual(d.load_state(path), {"LOGRM": [7, 9]})
+            self.assertFalse(os.path.lexists(os.path.join(root, "elsewhere")))
+
     def test_an_archive_is_locked_until_the_last_recorder_ends(self):
         with tempfile.TemporaryDirectory() as root:
             lock = d.lock_root(root)

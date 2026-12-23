@@ -115,11 +115,19 @@ def make_private_dir(path):
         os.close(fd)
 
 
+def open_regular(path, flags):
+    """A descriptor of the regular file `path`. A symlink is an error (ELOOP), not a way to its target, and so is
+    anything else: opening a named pipe would wait for its other end and stop the collection for every GPU."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, FILE_MODE)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a regular file", path)
+    return fd
+
+
 def open_private(path, mode="a"):
-    """Open `path` for writing with mode 0600, including an existing file that was more open. A symlink planted
-    in a --root that others can write is an error (ELOOP), not a way to write its target."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if "a" in mode else os.O_TRUNC)
-    fd = os.open(path, flags, FILE_MODE)
+    """Open `path` for writing with mode 0600, including an existing file that was more open."""
+    fd = open_regular(path, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC))
     os.fchmod(fd, FILE_MODE)
     return os.fdopen(fd, mode)
 
@@ -154,7 +162,7 @@ def lock_root(root):
 
 def load_state(path):
     """{ring: [put, timestamp before it]} as saved by an earlier run."""
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+    with os.fdopen(open_regular(path, os.O_RDONLY)) as f:
         state = json.load(f)
     if not isinstance(state, dict) or not all(
             isinstance(v, list) and len(v) == 2 and all(type(n) is int and 0 <= n < 1 << 64 for n in v) for v in state.values()):
@@ -225,8 +233,8 @@ def finish_leftovers(root):
         # stale temporaries first: compress() reuses the name for its segment and renames it away
         for f in sorted(files, key=lambda f: not f.startswith(COMPRESS_TMP)):
             p = os.path.join(d, f)
-            if os.path.islink(p):
-                continue  # not ours: its target must not end up in the archive
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue  # not ours: a link's target must not end up in the archive, and a named pipe would block
             if f.startswith("gsp-") and f.endswith(".log") or f.startswith("trace-") and f.endswith(".dat"):
                 log(f"compressing leftover {p}")
                 compress(p)
@@ -411,6 +419,10 @@ class Gpu:
         self.saved.update(self.state)
         self.state = {}
         tmp = self.state_path + ".tmp"
+        try:
+            os.unlink(tmp)  # whatever is left there must not keep the state from being saved
+        except FileNotFoundError:
+            pass
         with open_private(tmp, "w") as f:
             json.dump(self.saved, f)
         os.replace(tmp, self.state_path)
