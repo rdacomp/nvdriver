@@ -19718,6 +19718,11 @@ mod pr10_tests {
                 ),
                 0
             );
+            let alias_space_id = node.classes.device_default_space_id(cl, dev);
+            assert_ne!(
+                alias_space_id, 0,
+                "boot0 {boot0:#x}: device default identity"
+            );
             for (handle, space) in [(0x5001u32, 0u32), (0x5002, 0x9001)] {
                 let mut ch_p = [0u8; crate::rmapi::channel::CHANNEL_PARAMS];
                 ch_p[4..8].copy_from_slice(&0x4001u32.to_le_bytes()); // hObjectBuffer
@@ -19740,7 +19745,13 @@ mod pr10_tests {
                     0,
                     "boot0 {boot0:#x} hVASpace {space:#x}"
                 );
+                assert_eq!(
+                    node.classes.channels.channel_info(cl, handle).unwrap().va_space_identity,
+                    alias_space_id,
+                    "boot0 {boot0:#x} hVASpace {space:#x}: both default-space selectors share one identity"
+                );
             }
+            assert_eq!(node.classes.space_id_of(cl, 0x9001), alias_space_id);
             assert_eq!(eng.address_limits, [limit; 2], "boot0 {boot0:#x}");
         }
     }

@@ -238,8 +238,8 @@ impl PcieBifState {
     /// before touching the link again; the restore failure is returned even when the
     /// link operation also failed.
     ///
-    /// Deliberately omitted from the full `_nv017105` sequence: the
-    /// `NV_XVE_PRIV_XV_0` bits 7/8 force-and-restore (the controls are already set on
+    /// Deliberately omitted from the full `_nv017105` sequence (stock divergence SD-54):
+    /// the `NV_XVE_PRIV_XV_0` bits 7/8 force-and-restore (the controls are already set on
     /// this board and the helper has no BIF policy callbacks to restore them) and the
     /// `0x137450 = 3` write when `gpu_4de5` is absent.
     pub fn force_link_speed_with_pex(
@@ -252,6 +252,9 @@ impl PcieBifState {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
         let current = io.read32(NV_XVE_LINK_SPEED_CONTROL)?;
+        if super::bar0_poll::is_pri_fault_word(current) {
+            return Err(super::stage::GPU_IS_LOST);
+        }
         // Bit 2 is the link-change hold bit (stock load clears it before touching
         // the link). A prior call whose restore write failed leaves it set: clear
         // it now to complete that pending restoration before a new operation.
@@ -679,6 +682,40 @@ mod tests {
             bif.read_link_status(&mut gen1).unwrap().speed,
             PcieSpeed::Gen1
         );
+    }
+
+    #[test]
+    fn pex_force_rejects_a_pri_fault_link_speed_control_before_any_write() {
+        struct FaultedControl {
+            fault: u32,
+            writes: usize,
+        }
+        impl RegisterIo for FaultedControl {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(if offset == NV_XVE_LINK_SPEED_CONTROL {
+                    self.fault
+                } else {
+                    0
+                })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        for fault in [u32::MAX, 0xbadf_1100] {
+            let mut regs = FaultedControl { fault, writes: 0 };
+            assert_eq!(
+                bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
+                Err(crate::gpu::stage::GPU_IS_LOST),
+                "{fault:#x}"
+            );
+            assert_eq!(
+                regs.writes, 0,
+                "{fault:#x}: a faulted control word must not be written"
+            );
+        }
     }
 
     #[test]

@@ -37,7 +37,11 @@ impl NonContextInit {
         self.chip
     }
 
+    /// # Safety
+    /// `pci` is the live adapter token and the caller is sleepable.
     pub(crate) unsafe fn request(pci: *mut c_void, chip: ChipId, with_golden: bool) -> Result<Self, i32> {
+        // SAFETY: the caller contract guarantees the live token for the
+        // NUL-terminated firmware paths; each buffer owns its loader handle.
         unsafe {
             let data = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_nonctx"))?;
             let (rows, remainder) = data.bytes().as_chunks::<8>();
@@ -117,12 +121,15 @@ impl NonContextInit {
             if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
                 return Err(-110);
             }
+            // SAFETY: yields the CPU from sleepable controller context.
             unsafe { nv_rs_os_schedule_tick() };
         }
         let topology = Topology::read(guard, self.chip)?;
         topology.program_raster(guard)?;
         guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topology.initialize_exceptions(guard)?;
+        // SAFETY: `guard` holds the live GPU lease token across this call and the
+        // note argument is an integer.
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004d, rows.len() as u32) };
         Ok((
             topology.floorsweeping(),
@@ -153,7 +160,11 @@ struct GoldenInit {
 }
 
 impl GoldenInit {
+    /// # Safety
+    /// `pci` is the live adapter token and the caller is sleepable.
     unsafe fn request(pci: *mut c_void, chip: ChipId) -> Result<Self, i32> {
+        // SAFETY: the caller contract guarantees the live token for the
+        // NUL-terminated golden-init firmware paths.
         unsafe {
             let context = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_ctx"))?;
             let bundles = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_bundle_init"))?;
@@ -245,6 +256,7 @@ impl GoldenInit {
         {
             return Err(-5);
         }
+        // SAFETY: `guard` holds the live GPU lease token across this call.
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00bd, records.len() as u32) };
         Ok(())
     }
@@ -289,6 +301,7 @@ fn wait_graphics(guard: &mut LockedGpuRegisters, status: u32, busy: u32) -> Resu
         if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
             return Err(-110);
         }
+        // SAFETY: yields the CPU from sleepable controller context.
         unsafe { nv_rs_os_schedule_tick() };
     }
 }
@@ -328,6 +341,7 @@ impl Topology {
         let gpcs = (gpc_config & 0x1f) as usize;
         let rops = rop_config & 0xff;
         let pci = guard.pci_token();
+        // SAFETY: `guard` holds the live GPU lease token; both values are integers.
         unsafe {
             nv_rs_bringup_note(pci, 0x4c47_00b0, gpc_config);
             nv_rs_bringup_note(pci, 0x4c47_00b1, rop_config);
@@ -342,6 +356,7 @@ impl Topology {
         };
         for gpc in 0..gpcs {
             let tpc_config = super::gp107_firmware::read_pri_status(guard, gpc_register(gpc, 0x2608))?;
+            // SAFETY: `pci` is the live lease token held by `guard`.
             unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0 + gpc as u32, tpc_config) };
             let tpcs = tpc_config & 0xff;
             if !(1..=chip.tpc_nr.min(MAX_TPCS_PER_GPC)).contains(&tpcs) {
@@ -363,6 +378,7 @@ impl Topology {
                 t.ppc_tpc_max = t.ppc_tpc_max.max(n);
             }
             // Per-GPC PES masks (`pes0 | pes1<<8 | pes2<<16`), matching GP100's 0x4c47_0336..3b.
+            // SAFETY: `pci` is the live lease token held by `guard`.
             unsafe {
                 nv_rs_bringup_note(
                     pci,
@@ -506,6 +522,7 @@ impl Topology {
             guard.write(register, (value & !0xf) | u32::from(self.rops & 0xf))?;
         }
         guard.write(0x4181d0, pes)?;
+        // SAFETY: `guard` holds the live GPU lease token across this call.
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_006d, u32::from(self.gpcs) | total << 8) };
         Ok(())
     }

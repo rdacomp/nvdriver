@@ -155,12 +155,14 @@ def decode(payload):
 
 
 def reap_capture(run):
-    """Kills the tracer's process group and reaps it. Idempotent; no-op once it exited."""
-    if run.returncode is None:
-        try:
-            os.killpg(run.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    """Kills the tracer's process group and reaps it.
+
+    Idempotent; also terminates descendants that outlived an exited tracer.
+    """
+    try:
+        os.killpg(run.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     try:
         run.wait(timeout=3)
     except subprocess.TimeoutExpired:
@@ -198,8 +200,9 @@ def capture(args):
             )
             cancelled = []
             previous_sigterm = signal.getsignal(signal.SIGTERM)
+            previous_sighup = signal.getsignal(signal.SIGHUP)
 
-            def on_sigterm(sig, _frame):
+            def on_cancel(sig, _frame):
                 # Kill the tracer's process group here; it runs in a new session,
                 # so terminating this process alone would leave it tracing. The
                 # reap happens on the normal path: Popen.wait must not re-enter
@@ -210,7 +213,8 @@ def capture(args):
                 except ProcessLookupError:
                     pass
 
-            signal.signal(signal.SIGTERM, on_sigterm)
+            signal.signal(signal.SIGTERM, on_cancel)
+            signal.signal(signal.SIGHUP, on_cancel)
             try:
                 try:
                     run.wait(timeout=45)
@@ -224,6 +228,7 @@ def capture(args):
             finally:
                 reap_capture(run)
                 signal.signal(signal.SIGTERM, previous_sigterm)
+                signal.signal(signal.SIGHUP, previous_sighup)
         if cancelled:
             raise SystemExit(128 + cancelled[0])
         output = args.log.read_text()

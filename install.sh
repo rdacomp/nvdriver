@@ -355,6 +355,13 @@ clear_node_policy_snapshot() {
   node_policy_recovery_pending=0
   node_policy_recovered_binding=0
   node_policy_loaded_acl_names=()
+  retained_recovery_bdfs=()
+  retained_recovery_minors=()
+  retained_recovery_alias_for_bdf=()
+  retained_binding_minors=()
+  retained_binding_identities=()
+  retained_pending_minors=()
+  retained_persistenced_restart=0
 }
 rollback_dir=$(mktemp -d) || exit 1
 clear_rollback_images() {
@@ -394,7 +401,14 @@ module_unload_attempts=()
 stock_unload_attempts=()
 stock_unload_images=()
 alias_restore_attempts=()
-retained_recovery_aliases=()
+declare -A retained_recovery_bdfs=()
+declare -A retained_recovery_minors=()
+declare -A retained_recovery_alias_for_bdf=()
+declare -A retained_binding_minors=()
+declare -A retained_binding_identities=()
+declare -A retained_pending_minors=()
+retained_persistenced_restart=0
+persistenced_restart_owed=0
 declare -A alias_bdfs=()
 declare -A native_bdfs=()
 declare -A saved_drm_cards=()
@@ -650,6 +664,7 @@ alias_source_path() {
 load_node_policy_snapshot() {
   local meta line rec path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity acl_file
   local alias source alias_bdf alias_minor alias_identity extra expected_source version_seen=0
+  local binding_bdf binding_minor binding_identity persistenced_state existing
   meta=$(sudo cat -- "$node_policy_state_dir/snapshot" 2>/dev/null) || return 1
   [ -n "$meta" ] || return 1
   while IFS= read -r line; do
@@ -682,6 +697,23 @@ load_node_policy_snapshot() {
             fi ;;
         esac
         saved_alias_sources[$alias]=$source ;;
+      binding\|*)
+        IFS='|' read -r rec binding_bdf binding_minor binding_identity extra <<<"$line"
+        [ -z "${extra:-}" ] || return 1
+        [[ "$binding_bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
+        [[ "$binding_minor" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+        [[ "$binding_identity" =~ ^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$ ]] || return 1
+        [ -z "${retained_binding_minors[$binding_bdf]:-}" ] || return 1
+        for existing in "${!retained_binding_minors[@]}"; do
+          [ "${retained_binding_minors[$existing]}" != "$binding_minor" ] || return 1
+        done
+        retained_binding_minors[$binding_bdf]=$binding_minor
+        retained_binding_identities[$binding_bdf]=$binding_identity ;;
+      persistenced\|*)
+        IFS='|' read -r rec persistenced_state extra <<<"$line"
+        [ "$persistenced_state" = restart ] && [ -z "${extra:-}" ] || return 1
+        [ "$retained_persistenced_restart" = 0 ] || return 1
+        retained_persistenced_restart=1 ;;
       /*)
         IFS='|' read -r path policy acl_state acl_name guard drm_bdf pci_bdf pci_identity extra <<<"$line"
         [ -z "${extra:-}" ] || return 1
@@ -727,6 +759,19 @@ load_node_policy_snapshot() {
   done <<<"$meta"
   [ "$version_seen" = 1 ] || return 1
   for alias in "${!saved_alias_sources[@]}"; do
+    alias_bdf=${saved_alias_bdfs[$alias]:-}
+    if [ -n "$alias_bdf" ] && [ -n "${retained_binding_minors[$alias_bdf]:-}" ]; then
+      [ "${retained_binding_minors[$alias_bdf]}" = "${saved_alias_minors[$alias]}" ] || return 1
+      [ "${retained_binding_identities[$alias_bdf]}" = "${saved_alias_pci_identities[$alias]}" ] || return 1
+    fi
+  done
+  for path in "${!saved_node_pci_bdfs[@]}"; do
+    pci_bdf=${saved_node_pci_bdfs[$path]}
+    if [ -n "${retained_binding_minors[$pci_bdf]:-}" ]; then
+      [ "${retained_binding_identities[$pci_bdf]}" = "${saved_node_pci_identities[$path]}" ] || return 1
+    fi
+  done
+  for alias in "${!saved_alias_sources[@]}"; do
     path=/dev/$alias
     [ -n "${saved_node_policies[$path]:-}" ] || continue
     if [ -n "${saved_alias_bdfs[$alias]:-}" ]; then
@@ -737,11 +782,40 @@ load_node_policy_snapshot() {
   done
   node_policy_state_loaded=1
   node_policy_recovery_pending=1
+  if [ "$retained_persistenced_restart" = 1 ]; then
+    persistenced_restart_owed=1
+  fi
+}
+
+# Loads the retained snapshot (if one exists) before the layout checks, so a
+# retry knows which GPU PCI bindings it must recover.
+load_retained_node_policy_snapshot() {
+  if ! load_node_policy_snapshot; then
+    if sudo test -e "$node_policy_state_dir/snapshot"; then
+      echo "ABORT: could not load the retained device-node policy snapshot at $node_policy_state_dir/snapshot; its recovery state remains unchanged and must be preserved until rollback recovery is verified." >&2
+      return 1
+    fi
+    saved_node_policies=()
+    saved_node_acl_states=()
+    saved_node_acl_files=()
+    saved_node_guards=()
+    saved_node_drm_bdfs=()
+    saved_node_pci_bdfs=()
+    saved_node_pci_identities=()
+    saved_alias_sources=()
+    saved_alias_bdfs=()
+    saved_alias_minors=()
+    saved_alias_pci_identities=()
+    retained_binding_minors=()
+    retained_binding_identities=()
+    retained_persistenced_restart=0
+    persistenced_restart_owed=0
+  fi
 }
 persist_node_policy_snapshot() {
   local path acl_state acl_file acl_name alias meta=$'version|1\n' meta_file old_name
-  local generation=a index=0
-  [ "${#saved_node_policies[@]}" -gt 0 ] || [ "${#saved_alias_sources[@]}" -gt 0 ] || return 0
+  local generation=a index=0 dev bdf minor identity
+  [ "${#saved_node_policies[@]}" -gt 0 ] || [ "${#saved_alias_sources[@]}" -gt 0 ] || [ "$persistenced_restart_owed" = 1 ] || return 0
   # Alternate between two complete ACL generations so a retry never truncates
   # an ACL file the committed snapshot still references.
   for old_name in "${node_policy_loaded_acl_names[@]}"; do
@@ -757,6 +831,9 @@ persist_node_policy_snapshot() {
     return 1
   fi
   node_policy_state_staged=1
+  if [ "$persistenced_restart_owed" = 1 ]; then
+    meta+="persistenced|restart"$'\n'
+  fi
   for path in "${!saved_node_policies[@]}"; do
     acl_state=${saved_node_acl_states[$path]:-none}
     acl_name=-
@@ -774,6 +851,13 @@ persist_node_policy_snapshot() {
   done
   for alias in "${!saved_alias_sources[@]}"; do
     meta+="alias|${alias}|${saved_alias_sources[$alias]}|${saved_alias_bdfs[$alias]:-}|${saved_alias_minors[$alias]:-}|${saved_alias_pci_identities[$alias]:-}"$'\n'
+  done
+  for dev in "${!saved_bindings[@]}"; do
+    bdf=${dev##*/}
+    minor=${saved_minors[$dev]:-}
+    identity=${saved_pci_identities[$bdf]:-}
+    [ -n "$minor" ] && [ -n "$identity" ] || continue
+    meta+="binding|${bdf}|${minor}|${identity}"$'\n'
   done
   meta_file="$rollback_dir/node-policy-snapshot"
   if ! printf '%s' "$meta" > "$meta_file" ||
@@ -859,7 +943,7 @@ sorted_saved_alias_names() {
 # retry recovers that state by rebinding the PCI device only while its
 # attributes still match the snapshotted identity and its saved minor is still
 # the next free one; a replacement device at the address stays refused.
-recover_retained_alias_binding() {
+recover_retained_binding() {
   local alias=$1 bdf=$2 minor=$3 identity=$4
   local dev=/sys/bus/pci/drivers/nvidia_rs/$bdf recovered_binding
   saved_pci_identities[$bdf]=$identity
@@ -867,7 +951,11 @@ recover_retained_alias_binding() {
   # restore_gpu_binding verifies the PCI identity, the next free minor and the
   # resulting binding before the recovered device joins this run's snapshot.
   if ! restore_gpu_binding "$dev" "$minor"; then
-    echo "ABORT: the retained device alias /dev/$alias could not be recovered to $bdf." >&2
+    if [ -n "$alias" ]; then
+      echo "ABORT: the retained device alias /dev/$alias could not be recovered to $bdf." >&2
+    else
+      echo "ABORT: the retained GPU binding $bdf could not be recovered to its original GPU minor $minor." >&2
+    fi
     return 1
   fi
   # The bind recreated its device nodes with the driver's creation policy.
@@ -895,18 +983,25 @@ recover_retained_alias_binding() {
   record_native_gpu_binding "$bdf" "$minor"
 }
 # The driver assigns the lowest free GPU minor on each bind, so recovered
-# aliases are rebound in saved-minor order; a higher minor cannot bind before
+# bindings are rebound in saved-minor order; a higher minor cannot bind before
 # the lower ones are present.
-recover_retained_alias_bindings() {
-  local alias
-  [ "${#retained_recovery_aliases[@]}" -gt 0 ] || return 0
+sorted_retained_recovery_bdfs() {
+  local minor
+  for minor in "${!retained_recovery_minors[@]}"; do
+    printf '%s\t%s\n' "$minor" "${retained_recovery_minors[$minor]}"
+  done | sort -t$'\t' -k1,1n -k2,2
+}
+recover_retained_bindings() {
+  local minor bdf alias
+  [ "${#retained_recovery_bdfs[@]}" -gt 0 ] || return 0
   # Armed before the first bind so any exit from here restricts recreated nodes.
   node_policy_recovered_binding=1
-  while IFS= read -r alias; do
-    [ -n "$alias" ] || continue
-    recover_retained_alias_binding "$alias" "${saved_alias_bdfs[$alias]}" \
-      "${saved_alias_minors[$alias]}" "${saved_alias_pci_identities[$alias]}" || return 1
-  done <<< "$(sorted_saved_alias_names "${retained_recovery_aliases[@]}")"
+  while IFS=$'\t' read -r minor bdf; do
+    [ -n "$bdf" ] || continue
+    alias=${retained_recovery_alias_for_bdf[$bdf]:-}
+    recover_retained_binding "$alias" "$bdf" "$minor" \
+      "${retained_recovery_bdfs[$bdf]}" || return 1
+  done <<< "$(sorted_retained_recovery_bdfs)"
 }
 # Retained alias obligations must still match the bound devices and PCI
 # attributes they were recorded for. An alias the retry no longer lists as
@@ -917,8 +1012,10 @@ recover_retained_alias_bindings() {
 # after the rest of the retained layout has been validated.
 validate_alias_obligations() {
   local alias path source bdf minor identity dev
-  local -A current_aliases=() retained_recovery_bdfs=() retained_recovery_minors=()
-  retained_recovery_aliases=()
+  local -A current_aliases=()
+  retained_recovery_bdfs=()
+  retained_recovery_minors=()
+  retained_recovery_alias_for_bdf=()
   for alias in "${aliases[@]}"; do
     current_aliases[$alias]=1
   done
@@ -942,11 +1039,11 @@ validate_alias_obligations() {
           echo "ABORT: the retained device aliases do not map to unique GPU minors and PCI devices." >&2
           return 1
         fi
-        retained_recovery_bdfs[$bdf]=$alias
-        retained_recovery_minors[$minor]=$alias
+        retained_recovery_bdfs[$bdf]=$identity
+        retained_recovery_minors[$minor]=$bdf
+        retained_recovery_alias_for_bdf[$bdf]=$alias
         saved_minors[$dev]=$minor
         saved_pci_identities[$bdf]=$identity
-        retained_recovery_aliases+=("$alias")
       elif [ "${saved_minors[$dev]:-}" != "$minor" ] ||
            [ "$(pci_device_identity "$bdf" 2>/dev/null || true)" != "$identity" ]; then
         echo "ABORT: the retained device alias $path no longer matches its snapshotted PCI device." >&2
@@ -1064,25 +1161,51 @@ validate_retained_pci_devices() {
   done
   return 0
 }
-snapshot_node_policies() {
-  local name path dev minor guard bdf
-  if ! load_node_policy_snapshot; then
-    if sudo test -e "$node_policy_state_dir/snapshot"; then
-      echo "ABORT: could not load the retained device-node policy snapshot at $node_policy_state_dir/snapshot; its recovery state remains unchanged and must be preserved until rollback recovery is verified." >&2
+# A retained PCI binding/minor record keeps the original GPU recoverable even
+# when userspace reached it through native nodes without a mounted alias. A
+# bound device must still carry its recorded minor and PCI identity; an
+# unbound device is queued for saved-minor recovery only while its live PCI
+# identity still matches the snapshot.
+validate_retained_bindings() {
+  local bdf dev minor identity live
+  for bdf in "${!retained_binding_minors[@]}"; do
+    dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+    minor=${retained_binding_minors[$bdf]}
+    identity=${retained_binding_identities[$bdf]}
+    if [ -n "${saved_bindings[$dev]:-}" ]; then
+      if [ "${saved_minors[$dev]:-}" != "$minor" ] ||
+         [ "${saved_pci_identities[$bdf]:-}" != "$identity" ]; then
+        echo "ABORT: the retained GPU binding $bdf no longer matches its snapshotted GPU minor and PCI device." >&2
+        return 1
+      fi
+      continue
+    fi
+    live=$(pci_device_identity "$bdf" 2>/dev/null || true)
+    if [ "$live" != "$identity" ]; then
+      echo "ABORT: the retained GPU binding $bdf no longer matches its snapshotted PCI device." >&2
       return 1
     fi
-    saved_node_policies=()
-    saved_node_acl_states=()
-    saved_node_acl_files=()
-    saved_node_guards=()
-    saved_node_drm_bdfs=()
-    saved_node_pci_bdfs=()
-    saved_node_pci_identities=()
-    saved_alias_sources=()
-    saved_alias_bdfs=()
-    saved_alias_minors=()
-    saved_alias_pci_identities=()
-  fi
+    if [ -n "${retained_recovery_bdfs[$bdf]:-}" ]; then
+      if [ "${retained_recovery_minors[$minor]:-}" != "$bdf" ] ||
+         [ "${retained_recovery_bdfs[$bdf]}" != "$identity" ]; then
+        echo "ABORT: the retained device aliases and GPU bindings do not map to unique GPU minors and PCI devices." >&2
+        return 1
+      fi
+      continue
+    fi
+    if [ -n "${retained_recovery_minors[$minor]:-}" ]; then
+      echo "ABORT: the retained GPU bindings do not map to unique GPU minors and PCI devices." >&2
+      return 1
+    fi
+    retained_recovery_bdfs[$bdf]=$identity
+    retained_recovery_minors[$minor]=$bdf
+    saved_minors[$dev]=$minor
+    saved_pci_identities[$bdf]=$identity
+  done
+  return 0
+}
+snapshot_node_policies() {
+  local name path dev minor guard bdf
   validate_alias_obligations || return 1
   node_policy_paths=()
   for name in "${!native_bdfs[@]}"; do
@@ -1138,7 +1261,8 @@ snapshot_node_policies() {
   done
   validate_alias_policy_conflicts || return 1
   validate_retained_pci_devices || return 1
-  recover_retained_alias_bindings || return 1
+  validate_retained_bindings || return 1
+  recover_retained_bindings || return 1
   persist_node_policy_snapshot
 }
 node_policy_drm_matches() {
@@ -1939,6 +2063,15 @@ aliases=()
 if [ -n "$alias_list" ]; then
   mapfile -t aliases <<<"$alias_list"
 fi
+load_retained_node_policy_snapshot || exit 1
+# Seed the retained minor/identity associations before the bound-device loop
+# overwrites them for currently bound devices; the native-node guard lookup
+# and recovery both read these maps for unbound retained GPUs.
+for bdf in "${!retained_binding_minors[@]}"; do
+  dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+  saved_minors[$dev]=${retained_binding_minors[$bdf]}
+  saved_pci_identities[$bdf]=${retained_binding_identities[$bdf]}
+done
 declare -A minor_devices=()
 for dev in "${bound[@]}"; do
   [ -e "$dev" ] || continue
@@ -1971,9 +2104,35 @@ for dev in "${bound[@]}"; do
   fi
   record_native_gpu_binding "${dev##*/}" "$minor"
 done
+# A retained binding whose original GPU is unbound is awaiting recovery, so
+# its minor counts for the vacancy guard below; the retry still validates the
+# retained layout before rebinding anything.
+retained_pending_minors=()
+add_retained_pending_minor() {
+  local binding_bdf=$1 binding_minor=$2 binding_identity=$3 dev live
+  dev=/sys/bus/pci/drivers/nvidia_rs/$binding_bdf
+  [ -n "${saved_bindings[$dev]:-}" ] && return 0
+  live=$(pci_device_identity "$binding_bdf" 2>/dev/null || true)
+  if [ "$live" = "$binding_identity" ]; then
+    retained_pending_minors[$binding_minor]=1
+  fi
+}
+for bdf in "${!retained_binding_minors[@]}"; do
+  add_retained_pending_minor "$bdf" "${retained_binding_minors[$bdf]}" \
+    "${retained_binding_identities[$bdf]}"
+done
+for alias in "${!saved_alias_bdfs[@]}"; do
+  bdf=${saved_alias_bdfs[$alias]}
+  add_retained_pending_minor "$bdf" "${saved_alias_minors[$alias]}" \
+    "${saved_alias_pci_identities[$alias]}"
+done
+expected_gpu_count=${#minor_devices[@]}
+for minor in "${!retained_pending_minors[@]}"; do
+  [ -n "${minor_devices[$minor]:-}" ] || expected_gpu_count=$((expected_gpu_count + 1))
+done
 # All bound devices may be detached, leaving a first-free allocator at minor 0.
-for ((minor=0; minor<${#saved_minors[@]}; minor++)); do
-  if [ -z "${minor_devices[$minor]:-}" ]; then
+for ((minor=0; minor<expected_gpu_count; minor++)); do
+  if [ -z "${minor_devices[$minor]:-}" ] && [ -z "${retained_pending_minors[$minor]:-}" ]; then
     echo "ABORT: GPU minor $minor is vacant, so rollback cannot restore the original minor assignments." >&2
     exit 1
   fi
@@ -2056,6 +2215,16 @@ if [ -n "${replacement_images[nvidia_rs_drm]:-}" ]; then
     fi
   done
 fi
+persistence_state=
+persistence_state_ok=0
+if command -v systemctl >/dev/null 2>&1; then
+  if persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced); then
+    persistence_state_ok=1
+  fi
+fi
+if [ "$persistence_state_ok" = 1 ] && [ "$persistence_state" = active ]; then
+  persistenced_restart_owed=1
+fi
 snapshot_node_policies || exit 1
 restore_persistence_before_teardown() {
   [ "$PERSISTENCED_WAS_ACTIVE" = 1 ] || return 0
@@ -2076,12 +2245,18 @@ restore_persistence_before_teardown() {
 }
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
-  if ! persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced); then
+  if [ "$persistence_state_ok" != 1 ]; then
     echo "ABORT: cannot read the nvidia-persistenced state before device teardown." >&2
     exit 1
   fi
   case "$persistence_state" in
-    inactive|failed) ;;
+    inactive|failed)
+      if [ "$persistenced_restart_owed" = 1 ]; then
+        # A previous run stopped nvidia-persistenced and left the restart owed
+        # in the retained snapshot; keep the obligation so verified recovery or
+        # a successful install restarts it.
+        PERSISTENCED_WAS_ACTIVE=1
+      fi ;;
     active)
       persistence_stop_returned=0
       trap 'set +e; ( set -e; restore_persistence_before_teardown; restrict_recovered_node_policies || true; clear_rollback_images ); release_policy_lock' EXIT

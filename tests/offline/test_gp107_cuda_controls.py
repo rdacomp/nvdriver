@@ -50,7 +50,9 @@ def popen_writing(text, returncode=0):
     return popen
 
 
-class _SigtermOnWait:
+class _SignalOnWait:
+    signum = signal.SIGTERM
+
     def __init__(self, returncode=0, pid=0x7FFFFFFF):
         self.returncode = None
         self.pid = pid
@@ -60,19 +62,27 @@ class _SigtermOnWait:
     def wait(self, timeout=None):
         if not self._signalled:
             self._signalled = True
-            signal.raise_signal(signal.SIGTERM)
-        self.returncode = -signal.SIGTERM if self._final is None else self._final
+            signal.raise_signal(self.signum)
+        self.returncode = -self.signum if self._final is None else self._final
         return self.returncode
 
 
-def popen_sigterm_on_wait(text, returncode=0):
+class _SighupOnWait(_SignalOnWait):
+    signum = signal.SIGHUP
+
+
+def popen_signal_on_wait(text, returncode=0, waiter=_SignalOnWait):
     def popen(argv, stdout=None, stderr=None, start_new_session=None):
         stdout.write(text)
         wrapper = Path(argv[2].split(" ", 1)[1])
         (wrapper.parent / "workload-status").write_text(f"{returncode}\n")
-        return _SigtermOnWait(returncode)
+        return waiter(returncode)
 
     return popen
+
+
+def popen_sigterm_on_wait(text, returncode=0):
+    return popen_signal_on_wait(text, returncode, _SignalOnWait)
 
 
 def run_main(module, argv):
@@ -164,10 +174,14 @@ class Gp107CudaControlsTests(unittest.TestCase):
                         "--log", str(log), str(output),
                         "--", "/tmp/gp107-clock",
                     ]
-                    with mock.patch.object(
-                        self.mod.subprocess, "Popen", popen_writing(EMPTY_LOG),
+                    with (
+                        mock.patch.object(
+                            self.mod.subprocess, "Popen", popen_writing(EMPTY_LOG),
+                        ),
+                        mock.patch.object(self.mod.os, "killpg") as killpg,
                     ):
                         code, stderr = run_main(self.mod, argv)
+                    killpg.assert_called_once_with(1, signal.SIGKILL)
                     self.assertEqual(code, 1, stderr)
                     self.assertIn(f"--comm {comm}", stderr)
                     self.assertEqual(log.read_text(), EMPTY_LOG)
@@ -181,14 +195,42 @@ class Gp107CudaControlsTests(unittest.TestCase):
                 str(root / "out.json"), "--", "true",
             ]
             before = signal.getsignal(signal.SIGTERM)
+            previous_sighup = signal.getsignal(signal.SIGHUP)
             with (
                 mock.patch.object(self.mod.subprocess, "Popen", popen_sigterm_on_wait(NONEMPTY_LOG)),
                 mock.patch.object(self.mod.os, "killpg") as killpg,
             ):
                 code, stderr = run_main(self.mod, argv)
             self.assertEqual(code, 128 + signal.SIGTERM, stderr)
-            killpg.assert_called_once()
+            self.assertGreaterEqual(killpg.call_count, 1)
+            for call in killpg.call_args_list:
+                self.assertEqual(call.args[1], signal.SIGKILL)
             self.assertIs(signal.getsignal(signal.SIGTERM), before)
+            self.assertIs(signal.getsignal(signal.SIGHUP), previous_sighup)
+
+    def test_sighup_kills_the_tracer_group_and_exits_with_the_signal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = [
+                str(SCRIPT), "capture", "--log", str(root / "trace.log"),
+                str(root / "out.json"), "--", "true",
+            ]
+            before_term = signal.getsignal(signal.SIGTERM)
+            before_hup = signal.getsignal(signal.SIGHUP)
+            with (
+                mock.patch.object(
+                    self.mod.subprocess, "Popen",
+                    popen_signal_on_wait(NONEMPTY_LOG, waiter=_SighupOnWait),
+                ),
+                mock.patch.object(self.mod.os, "killpg") as killpg,
+            ):
+                code, stderr = run_main(self.mod, argv)
+            self.assertEqual(code, 128 + signal.SIGHUP, stderr)
+            self.assertGreaterEqual(killpg.call_count, 1)
+            for call in killpg.call_args_list:
+                self.assertEqual(call.args[1], signal.SIGKILL)
+            self.assertIs(signal.getsignal(signal.SIGTERM), before_term)
+            self.assertIs(signal.getsignal(signal.SIGHUP), before_hup)
 
     def test_capture_with_records_still_writes_json(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -199,10 +241,14 @@ class Gp107CudaControlsTests(unittest.TestCase):
                 str(SCRIPT), "capture", "--comm", "gp107-clock",
                 "--log", str(log), str(output), "--", "true",
             ]
-            with mock.patch.object(
-                self.mod.subprocess, "Popen", popen_writing(NONEMPTY_LOG),
+            with (
+                mock.patch.object(
+                    self.mod.subprocess, "Popen", popen_writing(NONEMPTY_LOG),
+                ),
+                mock.patch.object(self.mod.os, "killpg") as killpg,
             ):
                 code, stderr = run_main(self.mod, argv)
+            killpg.assert_called_once_with(1, signal.SIGKILL)
             self.assertEqual(code, 0, stderr)
             self.assertEqual(log.read_text(), NONEMPTY_LOG)
             records = json.loads(output.read_text())

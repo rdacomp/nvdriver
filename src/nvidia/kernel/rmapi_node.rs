@@ -3498,6 +3498,36 @@ pub(crate) unsafe fn uvm_channel_engine_retired(lifetime: u64) -> bool {
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).uvm_lifetime_retired(lifetime) }
 }
 
+/// Reaps the retained context record of a freed GP107 channel, if one exists
+/// for `(client, handle)`, and reports its retirement state. `None` when the
+/// channel has no retained record. The caller holds the node lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn confirm_retired_channel_context(
+    client: u32,
+    handle: u32,
+) -> Option<nv_rs_core::uvm::channel_stop::ChannelStop> {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &mut *ptr;
+        let (gpu, runlist) = node.classes.channels.retired_context_runlist(client, handle)?;
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if let Some(engine) = engines.by_gpu_mut(gpu) {
+            node.classes.channels.reap_retired_channels(engine, gpu, runlist);
+        }
+        Some(
+            if node.classes.channels.retired_context_runlist(client, handle).is_some() {
+                ChannelStop::Unconfirmed
+            } else {
+                ChannelStop::Stopped
+            },
+        )
+    }
+}
+
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
 /// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
 /// for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`), and for
@@ -3524,15 +3554,8 @@ pub(crate) unsafe fn stop_channel_context(
             return ChannelStop::Stopped;
         }
         let node = &mut *ptr;
-        if let Some((gpu, runlist)) = node.classes.channels.retired_context_runlist(client, handle) {
-            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            if let Some(engine) = engines.by_gpu_mut(gpu) {
-                node.classes.channels.reap_retired_channels(engine, gpu, runlist);
-            }
-            if node.classes.channels.retired_context_runlist(client, handle).is_some() {
-                return ChannelStop::Unconfirmed;
-            }
-            return ChannelStop::Stopped;
+        if let Some(stop) = confirm_retired_channel_context(client, handle) {
+            return stop;
         }
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);

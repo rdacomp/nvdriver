@@ -284,8 +284,10 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
 
 /// Full top-half decision for `gp102_top`: services pending sources, re-arms MSI
 /// (`MSI_REARM = 0`) only when BAR0 access succeeded without PRI/bus-loss errors, and returns
-/// the decoded [`Top`] together with the IRQ outcome. Any failed or PRI-error access returns
-/// `(Top::default(), IrqResult::None)` without writing `MSI_REARM`.
+/// the decoded [`Top`] together with the IRQ outcome. A failed or PRI-error access while
+/// servicing returns `(Top::default(), IrqResult::None)` without writing `MSI_REARM`. If
+/// only the `MSI_REARM` write fails, the sources already acknowledged by [`top_inner`] are
+/// kept: they cannot fire again and no further BAR0 access is made.
 pub fn top_irq(
     io: &mut impl Bar0,
     routing: &Routing,
@@ -298,9 +300,8 @@ pub fn top_irq(
         return (Top::default(), IrqResult::None);
     }
     io.wr(MSI_REARM, 0);
-    if io.failed() {
-        return (Top::default(), IrqResult::None);
-    }
+    // A failed re-arm does not undo the source acknowledgements made above:
+    // preserve the decoded work without touching BAR0 again.
     let action = if t.slots != 0 || t.stall || log_trip {
         IrqResult::WakeThread
     } else if t.claimed {

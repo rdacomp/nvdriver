@@ -1910,6 +1910,33 @@ static void test_gp10x_telemetry_publication_is_fresh_by_itself(void)
     mock_set_hwmon_poll_ms(500);
 }
 
+/* A direct telemetry publication owns its channel's freshness: a source
+ * deadline left by an earlier dated poll must not hide it. */
+static void test_direct_gp10x_publication_clears_stale_source_deadline(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 31) == 0,
+          "register stale source deadline slot");
+    slot = dev_get_drvdata(&mock_dev);
+    slot->live_src_deadline_ns[NV_RS_HWMON_LIVE_POWER] = 1;
+    slot->live_src_deadline_ns[NV_RS_HWMON_LIVE_VOLT] = 1;
+    slot->live_src_deadline_ns[NV_RS_HWMON_LIVE_GPC_CLK] = 1;
+    nv_rs_hwmon_update_gp10x_telemetry(31, 52000, 900000, 139);
+    CHECK(read_power() == 52000000,
+          "direct power publication clears an expired source deadline");
+    CHECK(read_in0() == 900,
+          "direct voltage publication clears an expired source deadline");
+    CHECK(slot->live_src_deadline_ns[NV_RS_HWMON_LIVE_POWER] == 0 &&
+          slot->live_src_deadline_ns[NV_RS_HWMON_LIVE_VOLT] == 0 &&
+          slot->live_src_deadline_ns[NV_RS_HWMON_LIVE_GPC_CLK] == 0,
+          "direct publication stores no source deadline");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
 /* Which valid bits a Boost 3.0 publication sets and clears, and that it
  * touches only the slot of its own GPU. */
 static void test_gp10x_telemetry_validity_transitions(void)
@@ -2146,6 +2173,7 @@ int main(void)
     test_pwm_expires_and_refreshes();
     test_fan_publishers_recheck_the_slot_under_the_lock();
     test_gp10x_telemetry_publication_is_fresh_by_itself();
+    test_direct_gp10x_publication_clears_stale_source_deadline();
     test_gp10x_telemetry_validity_transitions();
     test_gp10x_volt_invalidation_is_immediate_and_scoped();
 #else
