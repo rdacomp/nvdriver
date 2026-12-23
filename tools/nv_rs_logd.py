@@ -327,6 +327,10 @@ class Gpu:
             if lost > self.lost.get(name, lost):
                 notes.append(f"{name} # {lost - self.lost[name]} qwords lost: GSP-RM overwrote them before the driver copied them")
             self.lost[name] = lost
+            if not put:
+                continue
+            last = ring_off + g.slot(put - 1, cap)  # the newest record's timestamp
+            anchor = self.pread(8, last)
             cur = self.cursor(name, ring_off, size, put)
             seen = cur.seen
             floor = max(0, put - cap)
@@ -335,12 +339,12 @@ class Gpu:
                 continue
             data = self.qwords(ring_off, cap, lo, put)
             put_after = struct.unpack("<Q", self.pread(8, ring_off))[0]
-            if put_after < put:
+            lap = g.log_intact_from(size, put, put_after)
+            if put_after < put or (lap < put and self.pread(8, last) != anchor):
                 continue  # GSP-RM booted again while we read; the next poll starts over
             q = lambda i: struct.unpack_from("<Q", data, 8 * (i - lo))[0] if lo <= i < put else 0
             self.state[name] = [put, q(put - 1)]
             try:
-                lap = g.log_intact_from(size, put, put_after)
                 # `lap` is at most the `put` this poll is committing: a later lap is charged on the next poll.
                 batch, skipped, spans = cur.advance(q, put, max(lo, lap), lost)
             except Exception as e:

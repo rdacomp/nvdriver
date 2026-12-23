@@ -167,6 +167,45 @@ class Drain(unittest.TestCase):
         self.assertEqual(got, packed.written[before:])
         gpu.close()
 
+    def test_reboot_during_a_poll_past_the_old_put_loses_nothing(self):
+        # GSP-RM boots again and logs past the old `put` just before the poll's n-th read of the slots
+        for saved in (True, False):
+            for nth in (1, 2):
+                with self.subTest(saved=saved, nth=nth):
+                    packed, _ = self.rings()
+                    gpu = self.gpu()
+                    gpu.saved = {}
+                    if saved:
+                        packed.record(0x1000, [1])
+                        write_stream(self.path, [packed])
+                        gpu.poll()
+                    packed.record(0x1000, [2])
+                    packed.record(0x1000, [3])
+                    write_stream(self.path, [packed])
+                    before, old = len(packed.written), packed.put
+                    qwords = gpu.qwords
+
+                    def reboot():
+                        packed.restart()
+                        while packed.put <= old:
+                            packed.record(0x2000, [7])
+                        write_stream(self.path, [packed])
+
+                    def rebooting_qwords(off, cap, lo, hi):
+                        if nth == 1:
+                            reboot()
+                            return qwords(off, cap, lo, hi)
+                        mid = (lo + hi) // 2
+                        head = qwords(off, cap, lo, mid)
+                        reboot()
+                        return head + qwords(off, cap, mid, hi)
+                    gpu.qwords = rebooting_qwords
+                    self.assertEqual(gpu.poll(), [])
+                    gpu.qwords = qwords
+                    got = [(ts, s, a) for _, ts, s, a in parsed(gpu.poll())[0]]
+                    self.assertEqual(got, packed.written[before:])
+                    gpu.close()
+
     def test_slots_lapped_while_reading_are_skipped(self):
         packed, _ = self.rings()
         gpu = self.gpu()
@@ -563,11 +602,14 @@ class RotationBudget(unittest.TestCase):
             with unittest.mock.patch.object(d.shutil, "which", lambda name: exe):
                 rec = d.TraceRecorder(out, 1 << 20, lambda: None)
             rec.start()
-            rec.proc.wait(timeout=10)
-            self.assertEqual(len(os.listdir(out)), 2)
-            rec.tick()
-            time.sleep(0.1)
-            self.assertEqual(os.listdir(out), [])
+            try:
+                rec.proc.wait(timeout=10)
+                self.assertEqual(len(os.listdir(out)), 2)
+                rec.tick()
+                time.sleep(0.1)
+                self.assertEqual(os.listdir(out), [])
+            finally:
+                rec.stop()  # also kills the writer left behind
 
 
 class Timeline(unittest.TestCase):
