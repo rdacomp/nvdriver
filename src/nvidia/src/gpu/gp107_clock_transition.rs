@@ -381,7 +381,7 @@ pub fn p8_min_operating_point(
 /// stock-measured 650 mV: `minimum_uv` is the binding V/F point and `target_uv`
 /// the stock value. On the GTX 1080 Ti the video 1080 MHz V/F point equals the
 /// boot rail (693.75 mV), so the guard refuses the 650 mV divider point and
-/// the deep park keeps the boot rail (stock divergence SD-32); a future
+/// the deep park keeps the boot rail (stock divergence SD-57); a future
 /// REA-verified video-clock path could lower the nominal floor and unlock the
 /// stock 650 mV step.
 ///

@@ -3088,6 +3088,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if retain_status != status::OK {
             return Ok(retain_status);
         }
+        self.register_retained_channel(backend, gpu, token, &rm, base, length, &mut info)
+    }
+
+    /// Continues [`Self::register_channel`] after the backend retained the channel;
+    /// kept out of line so the channel bookkeeping stays off its stack frame.
+    #[inline(never)]
+    fn register_retained_channel(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: GpuProperties,
+        token: u64,
+        rm: &RmUserObject,
+        base: u64,
+        length: u64,
+        info: &mut ChannelInfo,
+    ) -> Result<NvStatus, Unavailable> {
         let count = info.resource_count;
         if count > MAX_CHANNEL_RESOURCES {
             backend.release_channel(info.token)?;
@@ -3163,7 +3179,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if result != status::OK {
                     break;
                 }
-                match self.channel_range(backend, gpu.id, &info, resource, base, end) {
+                match self.channel_range(backend, gpu.id, info, resource, base, end) {
                     Ok((start, new)) => {
                         channel.ranges[index] = start;
                         if new {
@@ -3179,8 +3195,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let (mapped, map_added) = Self::map_and_bind_channel(
                 backend,
                 token,
-                &rm,
-                &info,
+                rm,
+                info,
                 &channel.ranges[..count],
                 created,
             )?;
@@ -3213,7 +3229,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend.release_channel(info.token)?;
         Ok(result)
     }
-
     /// Out-of-line helper keeping `bindings` off `register_channel`'s stack frame.
     #[inline(never)]
     fn map_and_bind_channel(

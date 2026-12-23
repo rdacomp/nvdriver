@@ -1276,35 +1276,28 @@ enforce_retained_vf_counts() {
         saved_vf_counts[$dev]=0
         continue
       fi
-      echo "ABORT: the enabled VF count for $bdf changed since the rollback snapshot: expected $expected, found $actual. The installer cannot unbind a PF with unassigned SR-IOV VFs because the driver disables them: restore the count and bind the VFs to a driver before retrying, or disable all VFs and rerun with RECONCILE_VF_COUNTS=1 to release the recorded count." >&2
+      echo "ABORT: the enabled VF count for $bdf changed since the rollback snapshot: expected $expected, found $actual. The installer refuses PF teardown while SR-IOV VFs are enabled because nvidia_rs may disable them on unbind and the installer does not recreate them. Disable all VFs and rerun with RECONCILE_VF_COUNTS=1 to release the recorded count." >&2
       return 1
     fi
     saved_vf_counts[$dev]=$expected
   done
   return 0
 }
-# nv_rs_remove() disables a PF's unassigned SR-IOV VFs on a deferred workqueue
-# and the installer does not recreate them. Refuse teardown of a PF with enabled
-# unassigned VFs instead of destroying a layout rollback cannot restore; VFs
-# bound to a driver are left intact by the driver and may stay enabled.
+# nv_rs_remove() disables a PF's SR-IOV VFs on a deferred workqueue unless
+# the kernel's pci_vfs_assigned() reports guest-assigned VFs
+# (PCI_DEV_FLAGS_ASSIGNED), and the installer does not recreate them. A VF's
+# sysfs driver link does not establish that flag (for example pci-stub binds
+# without setting it), and sysfs does not expose it, so refuse teardown while
+# a PF has any enabled VFs.
 validate_vf_teardown_safety() {
-  local dev bdf count pci_dev i assigned
+  local dev bdf count pci_dev
   for dev in "${!saved_vf_counts[@]}"; do
     count=${saved_vf_counts[$dev]}
     [ "$count" -gt 0 ] || continue
     bdf=${dev##*/}
     pci_dev=/sys/bus/pci/devices/$bdf
-    assigned=0
-    for ((i=0; i<count; i++)); do
-      if [ -L "$pci_dev/virtfn$i/driver" ] || [ -e "$pci_dev/virtfn$i/driver" ]; then
-        assigned=1
-        break
-      fi
-    done
-    if [ "$assigned" != 1 ]; then
-      echo "ABORT: $bdf has $count enabled unassigned SR-IOV VFs; the driver disables unassigned VFs on unbind and the installer does not recreate them. Disable them with 'echo 0 | sudo tee $pci_dev/sriov_numvfs' and rerun, or bind them to a driver before installation." >&2
-      return 1
-    fi
+    echo "ABORT: $bdf has $count enabled SR-IOV VFs. The installer cannot verify that the kernel counts them as guest-assigned, so nvidia_rs may disable them on unbind and they are not recreated. Disable them with 'echo 0 | sudo tee $pci_dev/sriov_numvfs' and rerun." >&2
+    return 1
   done
   return 0
 }
@@ -1939,7 +1932,7 @@ restore_prepared_devices() {
     [ -z "${layout_changed[$dev]:-}" ] || continue
     expected_vfs=${saved_vf_counts[$dev]}
     if ! actual_vfs=$(cat "$dev/sriov_numvfs" 2>/dev/null) || [ "$actual_vfs" != "$expected_vfs" ]; then
-      echo "Incomplete rollback for ${dev##*/}: expected $expected_vfs enabled VFs. Verify its binding and VF configuration; restore the count and bind the VFs to a driver, or if the VFs were intentionally disabled, disable any remaining VFs and rerun with RECONCILE_VF_COUNTS=1." >&2
+      echo "Incomplete rollback for ${dev##*/}: expected $expected_vfs enabled VFs. Verify its binding and VF configuration; disable any remaining VFs and rerun." >&2
       nodes_ok=0
     fi
   done
