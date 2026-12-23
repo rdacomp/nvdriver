@@ -6,7 +6,7 @@
 //! CPU driver passes 0 (`kbusTeardownBar2GpuVaSpace_GM107`, kern_bus_gm107.c:2113-2120).
 //!
 //! stock divergence SD-41: stock maps memory into this space on demand; here one fixed range is mapped at BAR2
-//! offset 0. Nothing uses it yet: [`install`] only checks that it works.
+//! offset 0. [`install`] checks that it works; with `gsp_bar2_window=3` the page tables are written through it.
 
 use super::bar1_dynamic::leaf_pte;
 use super::bar2_setup::directory_pointer;

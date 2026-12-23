@@ -2719,7 +2719,7 @@ impl Ga10xGpu {
     /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
     pub fn fb_flush(&mut self) -> Result<(), i32> {
         if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
-            self.mem.drain_bar1_wc();
+            self.mem.drain_pt_writes();
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
             return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
                 Ok(0) => Ok(()),

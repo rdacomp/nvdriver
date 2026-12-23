@@ -1,5 +1,6 @@
-//! The BAR2 window of a Turing GPU run by GSP-RM (`gsp_bar2_window=1`): set up and checked at boot, taken back before
-//! GSP-RM stops, used for nothing. With the parameter off nothing here touches the GPU or sends an RPC.
+//! The BAR2 window of a Turing GPU run by GSP-RM: set up and checked at boot, taken back before GSP-RM stops.
+//! `gsp_bar2_window=1` only checks it, 2 also times it, 3 writes the GPU's page tables through it. With the parameter
+//! off nothing here touches the GPU or sends an RPC.
 //! The tables and the check are [`gsp_bar2`].
 
 use core::ffi::c_void;
@@ -10,12 +11,15 @@ use nv_rs_core::mmu::gsp_bar2::{self, Step};
 
 use crate::bar2_io;
 use crate::ga10x::Ga10xGpu;
-use crate::ga10x_gsp::{error, note};
+use crate::ga10x_gsp::{error, note, now_ns};
+use crate::ga10x_mem::PtPath;
+use crate::ga10x_objects::free_space;
 
 const EIO: i32 = -5;
+const ENOMEM: i32 = -12;
 
 unsafe extern "C" {
-    fn nv_rs_gsp_bar2_window_enabled() -> bool;
+    fn nv_rs_gsp_bar2_window_param() -> u32;
     fn nv_rs_pci_bar2_map(pci: *mut c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut c_void);
 }
@@ -71,9 +75,8 @@ impl gsp_bar2::Io for Bar2<'_> {
 #[inline(never)]
 pub(crate) fn open(g: &mut Ga10xGpu) {
     // SAFETY: reads a module parameter.
-    if !unsafe { nv_rs_gsp_bar2_window_enabled() }
-        || g.boot_id().arch_family() != Some(ArchFamily::Turing)
-    {
+    let mode = unsafe { nv_rs_gsp_bar2_window_param() };
+    if mode == 0 || g.boot_id().arch_family() != Some(ArchFamily::Turing) {
         return;
     }
     let pci = g.pci;
@@ -95,14 +98,21 @@ pub(crate) fn open(g: &mut Ga10xGpu) {
     };
     g.bar2_tables = block;
     match gsp_bar2::install(&mut Bar2(g), window, block) {
-        Ok(entry) => note(
-            pci,
-            b"BAR2 window: check passed, not used (video memory, bytes, tables, root entry)\0",
-            window,
-            gsp_bar2::WINDOW_BYTES,
-            block,
-            entry,
-        ),
+        Ok(entry) => {
+            note(
+                pci,
+                b"BAR2 window: check passed (video memory, bytes, tables, root entry)\0",
+                window,
+                gsp_bar2::WINDOW_BYTES,
+                block,
+                entry,
+            );
+            match mode {
+                2 => measure(g, window),
+                3 => use_for_tables(g, window),
+                _ => {}
+            }
+        }
         Err(f) => {
             // tables the hardware may still reach stay allocated; `close` tries again
             if f.withdrawn {
@@ -129,18 +139,168 @@ pub(crate) fn open(g: &mut Ga10xGpu) {
     }
 }
 
-/// Takes the root entry back while GSP-RM still runs. The caller drops the pool and stops GSP-RM next, so a failure is
-/// only logged. The RPC waits up to 10 s for a stuck GSP-RM. It is not sent if an RPC timed out and none was answered
-/// since, or if one more timeout would make GSP-RM fatal and cost it the unload request: that leaves the entry in place,
-/// as a timeout here would, and nothing accesses BAR2 any more. After an `open` that got no reply for another reason,
-/// this sends the first withdrawal.
+/// Page table access moves to the window. If that fails it stays where it was, on BAR1 or PRAMIN.
+fn use_for_tables(g: &mut Ga10xGpu, window: u64) {
+    match g.mem.map_pt_bar2(window) {
+        Ok(()) => note(
+            g.pci,
+            b"BAR2 window: page tables use it (from, BAR1 window beside it)\0",
+            window,
+            u64::from(g.mem.pt_bar1_covers(window)),
+            0,
+            0,
+        ),
+        Err(e) => error(
+            g.pci,
+            b"BAR2 window: disabled, not mapped write-combined, page tables stay as without it (error)\0",
+            e as u64,
+            0,
+            0,
+            0,
+        ),
+    }
+}
+
+/// Bytes one timed mapping covers.
+const TIMED_BYTES: u64 = 1 << 30;
+const TIMED_ROUNDS: u32 = 3;
+
+/// Times page table work through each path with the driver's own map and unmap code, and logs one line a path. The
+/// tables hang under a root that no VA space uses, so the GPU never walks them and the mapped addresses do not matter.
+/// Runs before the pool has users: the part below the window is held meanwhile, so all paths use tables in the window.
+#[inline(never)]
+fn measure(g: &mut Ga10xGpu, window: u64) {
+    let pci = g.pci;
+    let below = window - g.mem.int_floor;
+    let filler = if !g.mem.pt_bar1_covers(window) {
+        None
+    } else if below == 0 {
+        Some(0)
+    } else {
+        g.mem.alloc(below, 0x1000)
+    };
+    let Some(filler) = filler else {
+        error(
+            pci,
+            b"BAR2 window: not timed, no BAR1 window over it or pool in use\0",
+            below,
+            0,
+            0,
+            0,
+        );
+        return;
+    };
+    let paths: [(PtPath, &'static [u8]); 3] = [
+        (
+            PtPath::Bar1,
+            b"page table time, BAR1, 1 GiB (ns: map 4K, unmap 4K, map 64K, unmap 64K)\0",
+        ),
+        (
+            PtPath::Pramin,
+            b"page table time, PRAMIN, 1 GiB (ns: map 4K, unmap 4K, map 64K, unmap 64K)\0",
+        ),
+        (
+            PtPath::Bar2,
+            b"page table time, BAR2, 1 GiB (ns: map 4K, unmap 4K, map 64K, unmap 64K)\0",
+        ),
+    ];
+    for (path, what) in paths {
+        let on_path = match path {
+            PtPath::Bar1 => Ok(()),
+            PtPath::Pramin => {
+                g.mem.drain_pt_writes();
+                g.mem.unmap_pt_bar1();
+                Ok(())
+            }
+            PtPath::Bar2 => g.mem.map_pt_bar2(window),
+        };
+        // the odd start keeps the mapping code from using larger pages
+        match on_path.and_then(|()| Ok((time_map(g, 0x1000)?, time_map(g, 0x1_0000)?))) {
+            Ok((small, big)) => note(pci, what, small.0, small.1, big.0, big.1),
+            Err(e) => error(
+                pci,
+                b"BAR2 window: timing failed (error)\0",
+                e as u64,
+                0,
+                0,
+                0,
+            ),
+        }
+    }
+    g.mem.drain_pt_writes();
+    g.mem.unmap_pt_bar2();
+    if let Err(e) = g.mem.remap_pt_bar1() {
+        error(
+            pci,
+            b"BAR2 window: BAR1 page table window not mapped again, using PRAMIN (error)\0",
+            e as u64,
+            0,
+            0,
+            0,
+        );
+    }
+    if filler != 0 {
+        g.mem.free(filler, below);
+    }
+}
+
+/// The shortest of [`TIMED_ROUNDS`] map and unmap times in ns for [`TIMED_BYTES`] from physical address `phys`, table
+/// allocation and the flush that ends each update included, the TLB invalidate not.
+#[inline(never)]
+fn time_map(g: &mut Ga10xGpu, phys: u64) -> Result<(u64, u64), i32> {
+    const VA: u64 = 0x10_0000_0000;
+    const PAGES: u64 = TIMED_BYTES >> 12;
+    let mut best = (u64::MAX, u64::MAX);
+    for _ in 0..TIMED_ROUNDS {
+        let root = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        let start = now_ns();
+        let mapped = g
+            .mem
+            .map4k_range_vram(root, VA, phys, PAGES, 0)
+            .and_then(|()| g.mem.fb_flush());
+        let middle = now_ns();
+        let unmapped = mapped
+            .and_then(|()| g.mem.unmap4k_range(root, VA, PAGES))
+            .and_then(|()| g.mem.fb_flush());
+        let end = now_ns();
+        g.mem.invalidate_pd0_cache_root(root);
+        free_space(g, root);
+        unmapped?;
+        best = (best.0.min(middle - start), best.1.min(end - middle));
+    }
+    Ok(best)
+}
+
+/// Moves page table access off the window, then takes the root entry back while GSP-RM still runs. UVM no longer writes
+/// or frees its tables in the window (`nv_rs_uvm_vid_area_ending`); they stay there until the pool goes. The tables the
+/// caller still changes afterwards (dynamic BAR1) go the way they went without the window. The caller drops the pool and
+/// stops GSP-RM next, so a failure is only logged. The RPC waits up to 10 s for a stuck GSP-RM. It is not sent if an RPC
+/// timed out and none was answered since, or if one more timeout would make GSP-RM fatal and cost it the unload request:
+/// that leaves the entry in place, as a timeout here would, and nothing accesses BAR2 any more. After an `open` that got
+/// no reply for another reason, this sends the first withdrawal.
 #[inline(never)]
 pub(crate) fn close(g: &mut Ga10xGpu) {
     let block = core::mem::take(&mut g.bar2_tables);
     if block == 0 {
         return;
     }
-    if !g.transport_answers() || !g.mem.bar1_hw_live() {
+    let live = g.mem.bar1_hw_live();
+    if g.mem.pt_bar2_in_use() {
+        let [inside, below, uvm, bar1] = g.mem.pt_counts;
+        note(
+            g.pci,
+            b"BAR2 window: page tables made (in it, below it, UVM's in it, dynamic BAR1's)\0",
+            inside,
+            below,
+            uvm,
+            bar1,
+        );
+        if live {
+            g.mem.drain_pt_writes();
+        }
+        g.mem.unmap_pt_bar2();
+    }
+    if !g.transport_answers() || !live {
         note(
             g.pci,
             b"BAR2 window: not taken back, GSP-RM or the GPU does not answer (tables)\0",
@@ -176,7 +336,7 @@ mod tests {
     use nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE;
 
     unsafe extern "C" {
-        fn fixture_gsp_bar2_window(on: bool);
+        fn fixture_gsp_bar2_window(mode: u32);
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
     }
@@ -187,7 +347,7 @@ mod tests {
         const TU104: u32 = 0x1640_0000;
         const AD102: u32 = 0x1920_0000;
         let gpu = 0x7777_0041;
-        for (on, boot42) in [(false, TU104), (true, AD102)] {
+        for (mode, boot42) in [(0, TU104), (1, AD102), (2, AD102), (3, AD102)] {
             // asserts that no RPC was sent
             with_test_running_no_send_transport(|gsp| {
                 gsp.set_test_boot42(boot42);
@@ -205,9 +365,9 @@ mod tests {
                         .init_zero_fb(pci, info, false, false, &mut g.sys)
                         .unwrap();
                     // SAFETY: sets a flag of the single-threaded test adapter.
-                    unsafe { fixture_gsp_bar2_window(on) };
+                    unsafe { fixture_gsp_bar2_window(mode) };
                     open(g);
-                    unsafe { fixture_gsp_bar2_window(false) };
+                    unsafe { fixture_gsp_bar2_window(0) };
                     assert_eq!((g.bar2_tables, g.mem.int_used), (0, 0));
                     close(g);
                     g.mem.fini();
@@ -264,6 +424,36 @@ mod tests {
                 assert!(g.sys.close());
                 // SAFETY: the pool is gone and the handle is still owned here.
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            });
+        });
+    }
+
+    /// Dynamic BAR1 still changes tables after `close`, so they must not go through BAR2 by then, lost GPU or not.
+    #[test]
+    fn close_moves_page_tables_off_the_window_even_when_the_gpu_is_gone() {
+        unsafe extern "C" {
+            fn fixture_pt_trace(on: bool);
+            fn fixture_pt_trace_take(out: *mut u64) -> u32;
+        }
+        with_test_running_no_send_transport(|gsp| {
+            with_test_control_gpu(0x7777_0044, gsp, || {
+                let g = get(0x7777_0044).expect("test gpu");
+                // no adapter handle: `bar1_hw_live` is false
+                (g.mem.int_floor, g.mem.int_top) = (0x200_0000, 0x6c0_0000);
+                // SAFETY: a flag of the single-threaded test adapter.
+                unsafe { fixture_pt_trace(true) };
+                g.mem.map_pt_bar2(0x5c0_0000).unwrap();
+                g.bar2_tables = 0x6b0_0000;
+                close(g);
+                assert_eq!((g.mem.pt_bar2_in_use(), g.bar2_tables), (false, 0));
+                let mut raw = [0u64; 64];
+                // SAFETY: the adapter records at most 64 accesses.
+                let n = unsafe { fixture_pt_trace_take(raw.as_mut_ptr()) } as usize;
+                let kinds: std::string::String =
+                    raw[..n].iter().map(|e| (e >> 56) as u8 as char).collect();
+                assert_eq!(kinds, "mu", "no access to a GPU that is gone");
+                // SAFETY: as above.
+                unsafe { fixture_pt_trace(false) };
             });
         });
     }
