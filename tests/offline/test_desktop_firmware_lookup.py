@@ -1,6 +1,7 @@
 """fw_file_exists in tools/desktop_release.sh: the directories request_firmware searches, firmware_class.path first
 (drivers/base/firmware_loader/main.c, fw_path). Reads only files, so no sandbox is needed."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -68,6 +69,11 @@ class FirmwareLookupTests(unittest.TestCase):
         self.assertTrue(found([], custom=NAME + ".zst", config=zstd))
         # an uncompressed file needs no option
         self.assertTrue(found([NAME], config=""))
+
+
+# what nvidia_rs.ko states (`modinfo -F nv_rs_profile_chips`): the generated header's line, or CORE_CHIPS
+CHIPS = re.search(r'NV_RS_PROFILE_CHIPS "(.*)"', (ROOT / "kernel-open/nvidia/nv-rs-profiles.h").read_text()).group(1)
+MODINFO = 'modinfo() { [ "$*" = "-F nv_rs_profile_chips core.ko" ] && echo "%s"; }; '
 
 
 class UnknownCompressionTests(unittest.TestCase):
@@ -141,9 +147,9 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         without one cannot boot it at all."""
         ucode_580 = ["nvidia/gb202/gsp/bootloader-580.bin", "nvidia/gb202/gsp/fmc-580.bin"]
         ucode_620 = ["nvidia/gb202/gsp/bootloader-620.73.04.bin", "nvidia/gb202/gsp/fmc-620.73.04.bin"]
-        check = 'nv_rs_boot_ucode_ok 0.0.0-x 0000:01:00.0 {} "$3" "testing"'
+        check = 'nv_rs_boot_ucode_ok 0.0.0-x 0000:01:00.0 {} "$3" "testing" core.ko'
 
-        def run(files, release):
+        def run(files, release, root=ROOT):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 for relative in files:
@@ -153,20 +159,24 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
                 (work / "pci/0000:01:00.0/device").write_text("0x2b85\n")
                 return subprocess.run(
                     ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
-                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + check.format(release), "x",
-                     str(ROOT / "tools/desktop_release.sh"), tmp, str(ROOT)], capture_output=True, text=True,
+                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + MODINFO % CHIPS + check.format(release),
+                     "x", str(ROOT / "tools/desktop_release.sh"), tmp, str(root)], capture_output=True, text=True,
                     timeout=10)
 
         self.assertEqual(run(ucode_580, "580.178.04").returncode, 0)
         refused = run(ucode_580 + ucode_620, "615.71.09")
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("cannot boot under driver release 615.71.09", refused.stderr)
+        self.assertIn("cannot boot a GPU of family gb20x under driver release 615.71.09", refused.stderr)
         missing = run(ucode_580, "620.73.04")
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("bootloader-620.73.04.bin (missing)", missing.stderr)
         self.assertIn("fmc-620.73.04.bin (missing)", missing.stderr)
         self.assertNotIn("extract_gsp_boot_ucode", missing.stderr)
         self.assertEqual(run(ucode_620, "620.73.04").returncode, 0)
+        # a checkout without the record of the pair's names cannot tell whether it is installed: not a pass
+        unnamed = run(ucode_620, "620.73.04", root="/nonexistent")
+        self.assertNotEqual(unnamed.returncode, 0)
+        self.assertIn("no names in /nonexistent/analysis/driver-profiles/620.73.04/gb20x-firmware.json", unnamed.stderr)
 
     def test_gmcapi_preflight_refuses_a_chip_the_profile_does_not_boot(self):
         """With every firmware file in place, a GMCAPI release still refuses the chips its driver profile does not
@@ -174,9 +184,9 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         while a TU104 (10de:1e87, 615's Booter set) passes and an AD102 (10de:2684) is admitted."""
         files = ["nvidia/615.71.09/" + n for n in ("gsp_tu10x.bin", "ucodes_tu10x.bin", "gsp_ga10x.bin",
                                                      "ucodes_ga10x.bin")]
-        check = 'nv_rs_boot_ucode_ok 0.0.0-x 0000:01:00.0 615.71.09 "$3" "testing"'
+        check = 'nv_rs_boot_ucode_ok 0.0.0-x 0000:01:00.0 615.71.09 "$3" "testing" core.ko'
 
-        def run(device):
+        def run(device, chips=CHIPS, root=ROOT):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 for relative in files:
@@ -186,20 +196,28 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
                 (work / "pci/0000:01:00.0/device").write_text(device + "\n")
                 return subprocess.run(
                     ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
-                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + check, "x",
-                     str(ROOT / "tools/desktop_release.sh"), tmp, str(ROOT)], capture_output=True, text=True,
+                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + MODINFO % chips + check, "x",
+                     str(ROOT / "tools/desktop_release.sh"), tmp, str(root)], capture_output=True, text=True,
                     timeout=10)
 
         for device, family in (("0x20b0", "ga100"), ("0x2204", "other")):
             refused = run(device)
             self.assertNotEqual(refused.returncode, 0, device)
-            self.assertIn(f"family {family}) cannot boot under driver release 615.71.09", refused.stderr)
-        self.assertEqual(run("0x1e87").returncode, 0)
+            self.assertIn(f"cannot boot a GPU of family {family} under driver release 615.71.09", refused.stderr)
+        # the module decides, not the checkout: it passes without profile data there
+        self.assertEqual(run("0x1e87", root="/nonexistent").returncode, 0)
+        # an older core that has the release but not Turing in it, and one that does not say
+        old = run("0x1e87", chips="615.71.09:ad10x 620.73.04:ad10x,tu10x")
+        self.assertNotEqual(old.returncode, 0)
+        self.assertIn("cannot boot a GPU of family tu10x under driver release 615.71.09, only ad10x", old.stderr)
+        silent = run("0x1e87", chips="")
+        self.assertNotEqual(silent.returncode, 0)
+        self.assertIn("does not state which GPUs it boots", silent.stderr)
         # admitted; what remains is its 580 SEC2 scrubber set, which this test does not install and the 615 package
         # does not carry: the message names the extractor, not that package
         ada = run("0x2684")
         self.assertNotEqual(ada.returncode, 0)
-        self.assertNotIn("cannot boot under driver release", ada.stderr)
+        self.assertNotIn("cannot boot a GPU", ada.stderr)
         self.assertIn("scrubber-580.bin (missing)", ada.stderr)
         self.assertIn("extract_gsp_boot_ucode.py", ada.stderr)
         self.assertIn("--chip ad102", ada.stderr)

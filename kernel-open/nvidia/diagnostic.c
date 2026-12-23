@@ -297,3 +297,5 @@ MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
 MODULE_VERSION("0.4.0");
 /* The releases of the compiled-in driver profiles, for the desktop scripts (`modinfo -F nv_rs_profiles`). */
 MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);
+/* The chip families each of them boots (`modinfo -F nv_rs_profile_chips`). */
+MODULE_INFO(nv_rs_profile_chips, NV_RS_PROFILE_CHIPS);

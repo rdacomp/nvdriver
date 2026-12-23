@@ -375,23 +375,23 @@ nv_rs_chip_family() { # nv_rs_chip_family DEVICE_ID
     fi
 }
 
-# 0 when GMCAPI RELEASE's driver profile boots a chip of FAMILY (nv_rs_chip_family), from the records the profile
-# is generated from (analysis/driver-profiles/<release>/: facts.json, gb20x-firmware.json). Mirrors
-# Firmware::admits (src/nvidia/src/profile.rs): AD10x always, TU10x/TU11x with a Booter set, GB20x with an FSP/FMC
-# pair and a usable FMC layout, nothing else; a release without a profile boots nothing.
-nv_rs_gmcapi_admits() { # nv_rs_gmcapi_admits REPO_ROOT RELEASE FAMILY
-    python3 -I -c 'import json, sys
-from pathlib import Path
-data, family = Path(sys.argv[1]), sys.argv[2]
-try:
-    facts = json.loads((data / "facts.json").read_text())
-except OSError:
-    sys.exit(1)
-pair = data / "gb20x-firmware.json"
-fmc = json.loads(pair.read_text()) if pair.is_file() else {}
-ok = {"ad10x": True, "tu10x": bool(facts.get("tu_booters")),
-      "gb20x": bool(fmc.get("bootloader") and fmc.get("fmc") and facts["profile"].get("layout.fmc.bytes"))}
-sys.exit(0 if ok.get(family) else 1)' "$1/analysis/driver-profiles/$2" "$3"
+# 0 when the nvidia_rs.ko KO boots a chip of FAMILY (nv_rs_chip_family) under GMCAPI RELEASE: its `nv_rs_profile_chips`
+# (MODULE_INFO, kernel-open/nvidia/nv-rs-profiles.h: "RELEASE:FAMILY,... ..."). Asked of the module that is installed
+# or loaded, not of the checkout: an older build may have the release and refuse the chip at first open.
+nv_rs_check_core_chip() { # nv_rs_check_core_chip KO RELEASE FAMILY
+    local entry chips
+    chips="$(modinfo -F nv_rs_profile_chips "$1" 2>/dev/null)" || chips=""
+    for entry in ${chips}; do
+        [ "${entry%%:*}" = "$2" ] || continue
+        case ",${entry#*:}," in
+            *",$3,"*) return 0 ;;
+        esac
+        echo "error: $1 cannot boot a GPU of family $3 under driver release $2, only ${entry#*:}" >&2
+        return 1
+    done
+    echo "error: $1 does not state which GPUs it boots under driver release $2 (built before nv_rs_profile_chips);" \
+        "rebuild it: make modules" >&2
+    return 1
 }
 
 # Prints the firmware files of the release that are missing (empty for 580: its files are checked per chip by
@@ -440,24 +440,23 @@ if d.get("bootloader") and d.get("fmc"):
     print(d["bootloader"], d["fmc"])' "${json}"
 }
 
-# Checks that PCI_BDF's chip can cold-boot: on a GMCAPI release, that the release's driver profile boots the chip at
-# all (nv_rs_gmcapi_admits; the kernel refuses it at first open otherwise, after the desktop is gone), which always
+# Checks that PCI_BDF's chip can cold-boot: on a GMCAPI release, that the nvidia_rs.ko KO boots the chip under it at
+# all (nv_rs_check_core_chip; the kernel refuses it at first open otherwise, after the desktop is gone), which always
 # fails; then the boot ucodes it needs: the 580 ones on 580 (the AD10x SEC2 scrubber with the GSP bootloader and
 # booters, the Blackwell GSP-FMC; src/nvidia/kernel/ga10x_gsp.rs), and on a GMCAPI release the release's own GB20x
 # FSP/FMC pair, which the kernel loads there instead of 580's. Prints what is missing and how to get it and fails,
 # unless NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next. NV_RS_PCI_SYSFS overrides the PCI device
 # directory (the offline tests).
-nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT
-    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex family chip kind what missing="" fw hint
+nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT KO
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex family chip kind what missing="" fw names hint
     local gmcapi=0
     [ -r "${dev_file}" ] || return 0
     dev_hex="$(cat "${dev_file}" 2>/dev/null || echo 0)"
     family="$(nv_rs_chip_family "${dev_hex}")"
     if [ "${3#580.}" = "$3" ]; then
         gmcapi=1
-        if ! nv_rs_gmcapi_admits "$4" "$3" "${family}"; then
-            echo "error: GPU ($2, dev=${dev_hex}, family ${family}) cannot boot under driver release $3: its driver" \
-                "profile does not boot this chip (AD10x; TU10x/TU11x with a Booter set; GB20x with an FSP/FMC pair)" >&2
+        if ! nv_rs_check_core_chip "$6" "$3" "${family}"; then
+            echo "       GPU $2 is dev=${dev_hex}; stopped before $5." >&2
             return 1
         fi
     fi
@@ -471,7 +470,9 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
     elif [ "${family}" = gb20x ]; then
         chip=gb202 kind="Blackwell" what="GSP-FMC"
         if [ "${gmcapi}" = 1 ]; then
-            for fw in $(nv_rs_gb20x_fw_names "$4" "$3"); do
+            names="$(nv_rs_gb20x_fw_names "$4" "$3")"
+            [ -n "${names}" ] || missing=" the FSP/FMC pair (no names in $4/analysis/driver-profiles/$3/gb20x-firmware.json)"
+            for fw in ${names}; do
                 missing+="$(nv_rs_fw_problem "$1" "${fw}" "${fw##*/}")"
             done
         else
