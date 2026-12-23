@@ -739,14 +739,15 @@ static void nv_rs_gem_detach_bar1_revoker(struct nv_rs_gem_object *nv_gem)
 
 /* Gives back the KMS memory the GEM object holds on `kms` (NVKMS, imported DMA-BUF and PRIME fence context objects).
  * The caller is inside a section that returned `kms`, or is the removal after it waited for all of them. */
-static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_kms_device *kms)
+static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_kms_device *kms,
+				  void (*release)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem))
 {
 	if (!nv_gem->kms_mem)
 		return;
 	nv_rs_gem_detach_bar1_revoker(nv_gem);
 	if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
 		nv_rs_prime_fence_unmap_bar1(nv_gem);
-	nv_kms.free_memory(kms, nv_gem->kms_mem);
+	release(kms, nv_gem->kms_mem);
 	nv_gem->kms_mem = NULL;
 }
 
@@ -789,7 +790,7 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 		nv_gem->fbdev_sgt = NULL;
 	}
 	if (kms) {
-		nv_rs_gem_release_kms(nv_gem, kms);
+		nv_rs_gem_release_kms(nv_gem, kms, nv_kms.free_memory);
 	} else if (disowned && nv_gem->kms_mem) {
 		/* the pages a PRIME importer or kernel vmap used go with the object's final release */
 		nv_kms.free_memory(NULL, nv_gem->kms_mem);
@@ -3939,9 +3940,19 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	/* A primary fb with no scanout source (e.g. user memory) would make KMS
 	 * skip Window programming and return 0 while DRM swapped the active fb
 	 * and released the pins on the surface still being scanned. */
-	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
-	    !nv_rs_fb_has_scanout_source(to_nv_drm_dev(plane->dev), to_nv_fb(new_state->fb)))
-		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+		int idx, ret = 0;
+
+		/* reads the framebuffer's KMS memory, which the GPU's removal takes away */
+		if (!nv_rs_kms_enter(nv_dev, &idx))
+			ret = -ENODEV;
+		else if (!nv_rs_fb_has_scanout_source(nv_dev, to_nv_fb(new_state->fb)))
+			ret = -EINVAL;
+		nv_rs_kms_exit(idx);
+		if (ret)
+			return ret;
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
@@ -5633,7 +5644,8 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 			nv_kms.disown_memory(kms, nv_gem->kms_mem);
 			nv_gem->kms_disowned = true;
 		} else {
-			nv_rs_gem_release_kms(nv_gem, kms);
+			/* disowned, not freed: a head whose quiesce failed may still scan it out */
+			nv_rs_gem_release_kms(nv_gem, kms, nv_kms.disown_memory);
 		}
 		list_del_init(&nv_gem->dev_link);
 		nv_gem->tracked = false;

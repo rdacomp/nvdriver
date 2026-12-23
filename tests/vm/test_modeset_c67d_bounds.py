@@ -389,7 +389,7 @@ int main(int argc, char **argv) {
         c = function(self.src, "static int kms_hw_commit_head(")
         self.assertRegex(c, r"if \(lut_ready\) \{\s*kms_hw_push_output_lut_core\(dev, hbase\);"
                             r"\s*hs->hw_olut_on = true;\s*olut_used = true;\s*\} else \{\s*kms_hw_push_output_lut_off_core\(dev, hbase\);")
-        self.assertIn("needs_modeset = kms_head_needs_modeset(lut_ready, hs, commit);", c)
+        self.assertIn("needs_modeset = kms_head_needs_modeset(lut_ready, hs, commit, have_surface);", c)
         self.assertRegex(c, r"hs->hw_active = true;\s*hs->hw_olut_on = olut_used;")
         self.assertIn("nvdisp_dither_control(dither_type, dither_algo,", c)
         # Stock 580 writes HEAD_SET_DITHER_CONTROL once per head per update (_nv000313kms on CA7D),
@@ -513,7 +513,7 @@ int needs_modeset(bool olut) {
     struct nv_rs_kms_head_state *hs = &devs[0].heads[0];
     hs->hw_active = true; hs->hw_detach_pending = false; hs->hw_olut_on = olut;
     hs->hw_dpy_id = 0x100; hs->hw_fb_format = 0; hs->hw_mode = c.mode;
-    return kms_head_needs_modeset(devs[0].identity_lut_ready, hs, &c);
+    return kms_head_needs_modeset(devs[0].identity_lut_ready, hs, &c, true);
 }
 """,
         ))

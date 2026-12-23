@@ -2225,6 +2225,8 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static void kms_unmap_mem_entry("),
+                extract_function(source, "static void kms_retain_mem_entry("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2361,7 +2363,7 @@ struct nv_rs_kms_mem_entry {
     bool exported;
     void *sysmem_dma_sgt; /* never set by an import */
     void *sysmem_dma_dev;    bool disowned;
-    bool dma_unconfirmed;
+    u32 retained_gpu_id; bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
 };

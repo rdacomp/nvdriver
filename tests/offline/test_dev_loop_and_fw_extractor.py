@@ -102,8 +102,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev", "run"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            # One pass: the fixture root can itself be below /dev or /run.
+            source = re.sub(r"/(?=(?:sys|proc|dev|run)/)", lambda _: f"{root}/", source)
             if setup:
                 setup(root)
             if display_failure:
@@ -117,7 +117,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
                 'insmod) printf "%s\\n" "$*"; case "$2" in\n'
-                '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
+                '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;;\n'
+                '*nvidia_rs_drm.ko) echo "drm-loaded:$(cat "$2")"; [ -z "$TEST_REBUILD" ] || echo rebuilt > "$TEST_ROOT/nvidia_rs_drm.ko"\n'
+                '  exit "${TEST_DRM_STATUS:-0}" ;; esac\n'
                 '[ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
                 'mkdir -p "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
                 'bash) case "$3" in\n'
@@ -125,7 +127,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 '--unbind) printf "%s\\n" "$*"; exit "$TEST_UNBIND_STATUS" ;;\n'
                 '--bind) printf "%s\\n" "$*"; exit "$TEST_BIND_STATUS" ;;\n'
                 '*) exit 97 ;; esac ;;\n'
-                'systemctl|timeout|cat|install) exec "$@" ;;\n'
+                'systemctl|timeout|cat|install|mv|rm) exec "$@" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
@@ -572,6 +574,16 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([load[-1] for load in loads], ["driver.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"])
         self.assertEqual(kept, "cd" * 20)
+
+    def test_kept_drm_is_the_one_that_was_loaded(self):
+        old, new = "ab" * 20, "cd" * 20
+        # A rebuild that lands during the insmod does not reach the kept copy.
+        proc, _, _, kept = self.reload_display(old, new, old, modeset_rc=0, env={"TEST_REBUILD": "1"})
+        self.assertEqual((proc.returncode, kept), (0, new), proc.stderr)
+        self.assertIn(f"drm-loaded:{new}", proc.stdout)
+        # A module that does not load does not replace the copy that did.
+        proc, _, _, kept = self.reload_display(old, new, old, modeset_rc=0, env={"TEST_DRM_STATUS": "1"})
+        self.assertEqual((proc.returncode, kept), (1, old), proc.stderr)
 
     def test_modeset_in_use_stops_before_drm_is_unloaded(self):
         proc, calls, loads, _ = self.reload_display("ab" * 20, "ab" * 20, refs=2)

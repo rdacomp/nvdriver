@@ -47,7 +47,7 @@ struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
 struct drm_plane { int type; struct drm_device *dev; };
 struct drm_crtc_state { int unused; };
-struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h, src_x, src_y, src_w, src_h; };
+struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; u32 src_x, src_y, src_w, src_h; };
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
 static int mock_prepare_scanout_rc = 0;
 static int mock_prepare_scanout_calls = 0;
@@ -121,7 +121,8 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
 }
 /* A primary fb without any scanout source is refused; the cursor plane is not affected. */
 static void check_no_scanout_source(void) {
-    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID} };
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = { .nv.kms_dev = &kms_dev, .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID} };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
     struct nv_rs_gem_object native = {.base.size = 8192};
     struct nv_rs_gem_object buf = {.base.size = 8192};
@@ -147,7 +148,8 @@ static bool fbdev; /* the next native buffer is the in-kernel console's: sysmem 
 static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32 ctxdma, bool vidmem,
                            u64 vram_offset, int primary_error) {
     /* KMS types its virtual fallback DP (kms_query_connectors) and marks it is_virtual. */
-    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {window_class},
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = { .nv.kms_dev = &kms_dev, .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {window_class},
                               .nv.num_connectors = 1,
                               .nv.connectors = {{{is_virtual ? NV_RS_KMS_CONN_DP : NV_RS_KMS_CONN_HDMI, is_virtual}}} };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
@@ -165,6 +167,10 @@ static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32
     nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
     struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
     assert(nv_rs_plane_atomic_check(&plane, &state) == primary_error);
+    /* After the GPU's removal took the KMS device, the framebuffer's memory is not looked at. */
+    dev.nv.kms_dev = NULL;
+    assert(nv_rs_plane_atomic_check(&plane, &state) == -ENODEV);
+    dev.nv.kms_dev = &kms_dev;
     plane.type = DRM_PLANE_TYPE_CURSOR;
     assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
     drm_gem_object_put(fb->obj[0]);

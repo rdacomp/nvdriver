@@ -53,13 +53,25 @@ DRM_ARGS=""
 # Copy of the last DRM module loaded here: a rebuild overwrites $DRM_KO, and the kernel refuses a DRM
 # built for another nvidia_rs_modeset ABI.
 DRM_SAVED=/run/nvidia-rs-dev-reload/nvidia_rs_drm.ko
+DRM_STAGED=/run/nvidia-rs-dev-reload/new/nvidia_rs_drm.ko
 DRM_RESTORE_KO=$DRM_KO
 
 file_build_id() { readelf -n "$1" 2>/dev/null | awk '/Build ID:/ { print $3; exit }'; }
+# Loads a private copy and keeps that same file for a rollback: a rebuild may replace $1 at any time.
 load_drm() {
+    staged=$DRM_STAGED
+    if [ "$1" = "$DRM_SAVED" ]; then
+        staged=$1
+    elif ! sudo install -D -m 0644 "$1" "$staged"; then
+        echo "cannot keep a copy of $1 for a later rollback" >&2
+        staged=$1
+    fi
     # shellcheck disable=SC2086
-    sudo insmod "$1" $DRM_ARGS || return 1
-    [ "$1" = "$DRM_SAVED" ] || sudo install -D -m 0644 "$1" "$DRM_SAVED" ||
+    if ! sudo insmod "$staged" $DRM_ARGS; then
+        [ "$staged" != "$DRM_STAGED" ] || sudo rm -f "$staged"
+        return 1
+    fi
+    [ "$staged" != "$DRM_STAGED" ] || sudo mv -f "$staged" "$DRM_SAVED" ||
         echo "cannot keep a copy of $1 for a later rollback" >&2
 }
 
@@ -242,7 +254,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         held=$(find /sys/module/nvidia_rs_modeset/holders -mindepth 1 | wc -l)
         if [ "$refs" -gt "$held" ]; then
             echo "nvidia_rs_modeset is in use ($refs references, $held from modules); nothing was unloaded" >&2
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+            restore_persistence || :
             exit 1
         fi
     fi

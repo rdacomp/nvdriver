@@ -677,6 +677,9 @@ static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool 
 	if (release_pin && p->pin_token)
 		nv_rs_rmapi_os_release_kms_pages(p->pin_token);
 	p->pin_token = 0;
+	if (release_pin && p->vram_token)
+		nv_rs_modeset_vram_free(p->gpu_id, p->vram_token);
+	p->vram_token = 0;
 	/* The record is embedded in `owner`, so nothing of it may be touched after this. */
 	kfree(p->owner);
 }
