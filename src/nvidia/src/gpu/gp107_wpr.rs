@@ -384,7 +384,7 @@ pub fn compose(
             arguments: Some(SEC2_EMEM_ARGUMENT),
         },
     )?;
-    output[3 * 24..3 * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    crate::le::idx::copy(&mut output[3 * 24..3 * 24 + 4], &u32::MAX.to_le_bytes());
     Ok(region)
 }
 
@@ -498,7 +498,10 @@ pub fn compose_pmu_clients(
         },
     )?;
     let terminator = (pmu_index + 2) * WPR_HEADER_BYTES;
-    output[terminator..terminator + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    crate::le::idx::copy(
+        &mut output[terminator..terminator + 4],
+        &u32::MAX.to_le_bytes(),
+    );
     Ok(region)
 }
 

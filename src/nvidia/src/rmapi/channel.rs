@@ -2140,6 +2140,9 @@ pub struct Channel {
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
+    /// An eviction disabled this channel and cleared its context; a pending
+    /// schedule retry must not re-enable it until a successful context promotion.
+    pub eviction_fenced: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -3516,6 +3519,7 @@ impl<A: RmAlloc> Table<A> {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            eviction_fenced: false,
             flag_3b0,
             rm_group,
             group_id: group.id,
@@ -4702,7 +4706,7 @@ impl<A: RmAlloc> Table<A> {
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
             let need_enable = !skip_enable
                 && !channel.uvm_stopped
-                && !(group_was_pending && channel.enable_staged);
+                && !(group_was_pending && (channel.enable_staged || channel.eviction_fenced));
             if need_bind {
                 let Ok(word) =
                     fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
@@ -5833,6 +5837,7 @@ impl<A: RmAlloc> Table<A> {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
                 {
                     slot.bound = true;
+                    slot.eviction_fenced = false;
                 }
             }
         }
@@ -5890,6 +5895,7 @@ impl<A: RmAlloc> Table<A> {
             evicted.enabled = false;
             evicted.enable_staged = false;
             evicted.restore_enable_pending = false;
+            evicted.eviction_fenced = true;
         }
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
@@ -7116,6 +7122,7 @@ mod unit_tests {
                 on_runlist: false,
                 runlist_removal_state: 0,
                 enable_staged: false,
+                eviction_fenced: false,
                 context_bound: false,
                 va_space_identity: 0,
                 page_directory: PageDir {
@@ -7182,7 +7189,7 @@ mod unit_tests {
             status::OK
         );
         let evicted = table.channel(0xc1d0_0001, shared_chan_handle).unwrap();
-        assert!(!evicted.enabled && !evicted.enable_staged);
+        assert!(!evicted.enabled && !evicted.enable_staged && evicted.eviction_fenced);
         assert!(
             table
                 .channel(0xc1d0_0002, shared_chan_handle)
@@ -7217,6 +7224,7 @@ mod unit_tests {
             for channel in table.channels.iter_mut().flatten() {
                 channel.enabled = true;
                 channel.enable_staged = true;
+                channel.eviction_fenced = false;
             }
             engine.eviction = eviction;
             assert_eq!(
@@ -7228,6 +7236,7 @@ mod unit_tests {
                 (evicted.enabled, evicted.enable_staged),
                 (still_enabled, still_enabled)
             );
+            assert_eq!(evicted.eviction_fenced, !still_enabled);
         }
     }
 
@@ -7576,6 +7585,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            eviction_fenced: false,
             context_bound: false,
             va_space_identity: 0,
             page_directory: PageDir {
@@ -8980,6 +8990,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            eviction_fenced: false,
             context_bound: false,
             va_space_identity: 0,
             page_directory: PageDir {
@@ -9225,6 +9236,7 @@ mod unit_tests {
                 on_runlist: true,
                 runlist_removal_state: 0,
                 enable_staged: true,
+                eviction_fenced: false,
                 context_bound: false,
                 va_space_identity: 0,
                 page_directory: PageDir {
@@ -9485,6 +9497,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            eviction_fenced: false,
             context_bound: false,
             va_space_identity: 0,
             page_directory: PageDir {
@@ -9575,6 +9588,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            eviction_fenced: false,
             context_bound: false,
             va_space_identity: 0,
             page_directory: PageDir {
@@ -9926,6 +9940,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            eviction_fenced: false,
             context_bound: false,
             va_space_identity: 0,
             page_directory: PageDir {
@@ -9981,6 +9996,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            eviction_fenced: false,
             context_bound: false,
             va_space_identity: 0,
             page_directory: PageDir {
@@ -10109,6 +10125,7 @@ mod unit_tests {
                     on_runlist: true,
                     runlist_removal_state: 0,
                     enable_staged: true,
+                    eviction_fenced: false,
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
@@ -10290,5 +10307,58 @@ mod unit_tests {
         assert!(!ramfc_rmw_confirmed(stored, Some(0x20)));
         assert!(!ramfc_rmw_confirmed(stored, None));
         assert!(!ramfc_rmw_confirmed(0, Some(0x1_0000)));
+    }
+
+    #[test]
+    fn evicted_channel_stays_fenced_across_schedule_retry_until_promoted() {
+        let (client, group, ch_a) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let resolver = DummyResolver;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch_a);
+        let mut engine = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            NvStatus(0x65)
+        );
+        assert_eq!(engine.enables, 1);
+        assert!(table.channel(client, ch_a).unwrap().enable_staged);
+        assert!(table.group(client, group).unwrap().schedule_pending);
+
+        let mut evict = [0u8; 20];
+        put(&mut evict, 12, client);
+        put(&mut evict, 16, ch_a);
+        assert_eq!(table.evict_ctx(&mut engine, client, &evict), status::OK);
+        let evicted = table.channel(client, ch_a).unwrap();
+        assert!(!evicted.enabled && !evicted.enable_staged && evicted.eviction_fenced);
+        assert!(!evicted.bound);
+
+        let binds = engine.binds;
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            NvStatus(0x65)
+        );
+        assert_eq!(engine.binds, binds + 1, "the eviction cleared the binding");
+        assert_eq!(engine.enables, 1, "retry must not enable an evicted member");
+        assert!(!table.channel(client, ch_a).unwrap().enabled);
+        assert!(table.channel(client, ch_a).unwrap().eviction_fenced);
+        assert!(table.group(client, group).unwrap().schedule_pending);
+
+        let mut promote = [0u8; 560];
+        put(&mut promote, 12, client);
+        put(&mut promote, 16, ch_a);
+        put(&mut promote, 40, 1);
+        assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
+        let promoted = table.channel(client, ch_a).unwrap();
+        assert!(promoted.bound && !promoted.eviction_fenced);
+
+        engine.fail_submit = None;
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(engine.enables, 2);
+        assert!(table.channel(client, ch_a).unwrap().enabled);
+        assert!(table.channel(client, ch_a).unwrap().enable_staged);
+        assert!(!table.group(client, group).unwrap().schedule_pending);
     }
 }

@@ -62,7 +62,7 @@ impl Ring {
 fn read_emem(io: &mut impl RegisterIo, address: u32, bytes: &mut [u8]) -> Result<(), Error> {
     io.write32(EMEM_CONTROL, (1 << 25) | (address - EMEM_BASE))?;
     for part in bytes.as_chunks_mut::<4>().0 {
-        part.copy_from_slice(&io.read32(EMEM_DATA)?.to_le_bytes());
+        crate::le::idx::copy(part, &io.read32(EMEM_DATA)?.to_le_bytes());
     }
     Ok(())
 }

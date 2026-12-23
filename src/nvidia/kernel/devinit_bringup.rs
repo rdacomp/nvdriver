@@ -907,14 +907,32 @@ fn gp104_cold_post(
 /// reports why it cannot.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn gp104_devinit_settled(guard: &mut LockedGpuRegisters, device: u16) -> bool {
-    matches!(
-        guard.devinit_progress().get(),
-        DevinitProgress::Fresh | DevinitProgress::Idle
-    ) && match vbios_devinit::gp104_posted(guard) {
+    let posted = match vbios_devinit::gp104_posted(guard) {
         Some(posted) => posted,
         // As in gp104_runtime_vram (#1588): an unreadable completion marker on a fresh
         // Quadro P400 is not evidence of a cold board, so its geometry is read as before.
         None => device == nv_rs_core::gpu::legacy_hal::chip::QUADRO_P400_PCI_DEVICE,
+    };
+    if !posted {
+        return false;
+    }
+    match guard.devinit_progress().get() {
+        // A fresh PCI owner cannot tell from the POST marker whether the
+        // previous owner's GP104 bus-window and interrupt writes finished, so
+        // settle the bus state here before the signed path reads framebuffer
+        // geometry; a failure is not reported as settled.
+        DevinitProgress::Fresh => {
+            if bus_stage::gp104_devinit_bus_ready(guard).unwrap_or(false) {
+                true
+            } else if finish_gp104_bus(guard).is_ok() {
+                guard.devinit_progress().set(DevinitProgress::Idle);
+                true
+            } else {
+                false
+            }
+        }
+        DevinitProgress::Idle => true,
+        _ => false,
     }
 }
 

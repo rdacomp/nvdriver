@@ -518,6 +518,7 @@ fn rearm_stall_keeps_parked_when_the_enable_write_fails() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     };
     let mut mock = Mock::default();
     mock.set(PMC_INTR_STALL, 0);
@@ -530,6 +531,7 @@ fn rearm_stall_keeps_parked_when_the_enable_write_fails() {
         owned_stall,
         || active,
         || unparked = true,
+        |_| {},
     ));
     assert!(io.failed());
     assert!(unparked, "the caller is invoked before the enable write");
@@ -555,6 +557,7 @@ fn parked_stall_recheck_restores_parked_after_a_refused_enable() {
             5_000_000_000,
             parked_active,
             |p| parked = p,
+            |_| {},
         ),
         ParkedRecheck::StillPending,
     );
@@ -573,6 +576,7 @@ fn rearm_stall_clears_owned_enables_when_tripped_flips_before_write() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
@@ -594,6 +598,7 @@ fn rearm_stall_clears_owned_enables_when_tripped_flips_before_write() {
         owned_stall,
         || state.get(),
         || unparked = true,
+        |_| {},
     ));
     assert!(unparked);
     assert_eq!(io.mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
@@ -614,6 +619,7 @@ fn rearm_stall_keeps_the_parked_obligation_when_the_compensating_clear_fails() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
@@ -631,17 +637,130 @@ fn rearm_stall_keeps_the_parked_obligation_when_the_compensating_clear_fails() {
         owned_stall,
         || state.get(),
         || unparked = true,
+        |pending| {
+            let mut s = state.get();
+            s.clear_pending = pending;
+            state.set(s);
+        },
     ));
     assert!(
         unparked,
         "the enable write was issued before the trip was observed"
     );
     assert!(io.failed(), "the compensating clear did not reach BAR0");
+    assert!(
+        state.get().clear_pending,
+        "the failed compensating clear stays pending for retry"
+    );
     assert_eq!(
         io.mock.rd(PMC_INTR_EN_STALL) & owned_stall,
         owned_stall,
         "the owned stall enable is still set"
     );
+}
+
+#[test]
+fn rearm_stall_retries_a_pending_compensating_clear_before_settling() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: true,
+        lost: false,
+        stall_off: false,
+        clear_pending: true,
+    });
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
+    mock.set(PMC_INTR_EN_STALL, owned_stall);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut unparked = false;
+    assert!(rearm_stall(
+        &mut mock,
+        owned_nonstall,
+        owned_stall,
+        || state.get(),
+        || unparked = true,
+        |pending| {
+            let mut s = state.get();
+            s.clear_pending = pending;
+            state.set(s);
+        },
+    ));
+    assert!(!unparked, "a tripped channel is not re-enabled");
+    assert!(!state.get().clear_pending);
+    assert_eq!(mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
+    assert_eq!(mock.rd(PMC_INTR_EN_NONSTALL) & owned_nonstall, 0);
+    assert!(mock.wrote(PMC_INTR_EN_SET_STALL).is_empty());
+    assert_eq!(mock.wrote(PMC_INTR_EN_CLEAR_STALL), [owned_stall]);
+    assert_eq!(mock.wrote(PMC_INTR_EN_CLEAR_NONSTALL), [owned_nonstall]);
+
+    // `lost` still prohibits MMIO even with a pending clear.
+    let lost = core::cell::Cell::new(RearmState {
+        on: false,
+        tripped: true,
+        lost: true,
+        stall_off: false,
+        clear_pending: true,
+    });
+    let mut quiet = Mock::default();
+    assert!(rearm_stall(
+        &mut quiet,
+        owned_nonstall,
+        owned_stall,
+        || lost.get(),
+        || unparked = true,
+        |_| {},
+    ));
+    assert!(quiet.writes.is_empty(), "lost prohibits further MMIO");
+}
+
+#[test]
+fn recheck_parked_stall_retries_a_pending_compensating_clear_when_tripped() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: true,
+        lost: false,
+        stall_off: false,
+        clear_pending: true,
+    });
+    let parked = core::cell::Cell::new(true);
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
+    mock.set(PMC_INTR_EN_STALL, owned_stall);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut last = None;
+    assert_eq!(
+        recheck_parked_stall(
+            &mut mock,
+            owned_nonstall,
+            owned_stall,
+            &mut last,
+            5_000_000_000,
+            || ParkedStallState {
+                rearm: state.get(),
+                parked: parked.get(),
+                deferred: true,
+                pending: true,
+            },
+            |value| parked.set(value),
+            |pending| {
+                let mut s = state.get();
+                s.clear_pending = pending;
+                state.set(s);
+            },
+        ),
+        ParkedRecheck::Skipped
+    );
+    assert!(!state.get().clear_pending);
+    assert_eq!(mock.wrote(PMC_INTR_EN_CLEAR_STALL), [owned_stall]);
+    assert_eq!(mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
+    assert!(mock.wrote(PMC_INTR_EN_SET_STALL).is_empty());
+    assert!(parked.get());
 }
 
 #[test]
@@ -654,6 +773,7 @@ fn recheck_parked_stall_restores_parked_when_the_compensating_clear_fails() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     });
     let parked = core::cell::Cell::new(true);
     let mut mock = Mock::default();
@@ -680,6 +800,7 @@ fn recheck_parked_stall_restores_parked_when_the_compensating_clear_fails() {
                 pending: false,
             },
             |value| parked.set(value),
+            |_| {},
         ),
         ParkedRecheck::StillPending
     );
@@ -699,6 +820,7 @@ fn rearm_stall_clears_owned_enables_when_on_flips_false_before_write() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
@@ -720,6 +842,7 @@ fn rearm_stall_clears_owned_enables_when_on_flips_false_before_write() {
         owned_stall,
         || state.get(),
         || unparked = true,
+        |_| {},
     ));
     assert!(unparked);
     assert_eq!(io.mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
@@ -740,6 +863,7 @@ fn rearm_stall_clears_only_stall_enable_when_stall_off_flips_before_write() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
@@ -761,6 +885,7 @@ fn rearm_stall_clears_only_stall_enable_when_stall_off_flips_before_write() {
         owned_stall,
         || state.get(),
         || unparked = true,
+        |_| {},
     ));
     assert!(unparked);
     assert_eq!(io.mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
@@ -782,6 +907,7 @@ fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     });
     let mut mock = Mock::default();
     mock.set(PMC_INTR_EN_STALL, 0);
@@ -801,6 +927,7 @@ fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
         owned_stall,
         || state.get(),
         || {},
+        |_| {},
     ));
     assert!(io.mock.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
     assert!(io.mock.wrote(PMC_INTR_EN_CLEAR_STALL).is_empty());
@@ -809,6 +936,7 @@ fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
         tripped: true,
         lost: true,
         stall_off: false,
+        clear_pending: false,
     }));
 }
 
@@ -822,6 +950,7 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
         tripped: false,
         lost: false,
         stall_off: false,
+        clear_pending: false,
     };
 
     let mut m = Mock::default();
@@ -833,6 +962,7 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
         owned_stall,
         || active,
         || unparked = true,
+        |_| {},
     ));
     assert!(unparked);
     assert_eq!(m.rd(PMC_INTR_EN_STALL), owned_stall);
@@ -849,6 +979,7 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
             owned_stall,
             || active,
             || unparked = true,
+            |_| {},
         ));
         assert!(!unparked);
         assert!(m.writes.is_empty());
@@ -860,24 +991,28 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
             tripped: false,
             lost: false,
             stall_off: false,
+            clear_pending: false,
         },
         RearmState {
             on: true,
             tripped: true,
             lost: false,
             stall_off: false,
+            clear_pending: false,
         },
         RearmState {
             on: true,
             tripped: false,
             lost: true,
             stall_off: false,
+            clear_pending: false,
         },
         RearmState {
             on: true,
             tripped: false,
             lost: false,
             stall_off: true,
+            clear_pending: false,
         },
     ] {
         let mut m = Mock::default();
@@ -888,6 +1023,7 @@ fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
             owned_stall,
             || inactive,
             || unparked = true,
+            |_| {},
         ));
         assert!(!unparked);
         assert!(m.writes.is_empty());
@@ -901,6 +1037,7 @@ fn parked_active() -> ParkedStallState {
             tripped: false,
             lost: false,
             stall_off: false,
+            clear_pending: false,
         },
         parked: true,
         deferred: false,
@@ -955,6 +1092,7 @@ fn parked_stall_recheck_rearms_when_clear_in_stall_only_mode() {
                     unparked += 1;
                 }
             },
+            |_| {},
         ),
         ParkedRecheck::Rearmed,
     );
@@ -977,9 +1115,16 @@ fn parked_stall_recheck_stays_parked_when_pending_and_rate_limits() {
     let mut last = None;
     let mut parked = true;
     assert_eq!(
-        recheck_parked_stall(&mut m, 0, owned_stall, &mut last, t0, parked_active, |p| {
-            parked = p
-        },),
+        recheck_parked_stall(
+            &mut m,
+            0,
+            owned_stall,
+            &mut last,
+            t0,
+            parked_active,
+            |p| { parked = p },
+            |_| {},
+        ),
         ParkedRecheck::StillPending,
     );
     assert!(parked);
@@ -998,6 +1143,7 @@ fn parked_stall_recheck_stays_parked_when_pending_and_rate_limits() {
             t0 + STALL_RECHECK_INTERVAL_NS - 1,
             parked_active,
             |p| parked = p,
+            |_| {},
         ),
         ParkedRecheck::RateLimited,
     );
@@ -1009,9 +1155,16 @@ fn parked_stall_recheck_stays_parked_when_pending_and_rate_limits() {
     // Once the interval elapses, the clear source is re-armed.
     let t1 = t0 + STALL_RECHECK_INTERVAL_NS;
     assert_eq!(
-        recheck_parked_stall(&mut m, 0, owned_stall, &mut last, t1, parked_active, |p| {
-            parked = p
-        },),
+        recheck_parked_stall(
+            &mut m,
+            0,
+            owned_stall,
+            &mut last,
+            t1,
+            parked_active,
+            |p| { parked = p },
+            |_| {},
+        ),
         ParkedRecheck::Rearmed,
     );
     assert!(!parked);
@@ -1024,9 +1177,16 @@ fn parked_stall_recheck_stays_parked_when_pending_and_rate_limits() {
     let mut last = None;
     let mut parked = true;
     assert_eq!(
-        recheck_parked_stall(&mut m, 0, owned_stall, &mut last, t0, parked_active, |p| {
-            parked = p
-        },),
+        recheck_parked_stall(
+            &mut m,
+            0,
+            owned_stall,
+            &mut last,
+            t0,
+            parked_active,
+            |p| { parked = p },
+            |_| {},
+        ),
         ParkedRecheck::StillPending,
     );
     assert!(parked);
@@ -1118,6 +1278,7 @@ fn parked_stall_recheck_honours_guards_and_in_flight_flags() {
                 5_000_000_000,
                 || state,
                 |_| touched = true,
+                |_| {},
             ),
             ParkedRecheck::Skipped,
             "state {state:?}, mask {mask:#x}"
@@ -1160,6 +1321,7 @@ fn parked_stall_recheck_clears_enable_on_concurrent_trip_stop_or_stall_off() {
                 5_000_000_000,
                 || state.get(),
                 |_| {},
+                |_| {},
             ),
             ParkedRecheck::Skipped,
         );
@@ -1192,6 +1354,7 @@ fn parked_stall_recheck_clears_enable_on_concurrent_trip_stop_or_stall_off() {
                 5_000_000_000,
                 || state.get(),
                 |_| {},
+                |_| {},
             ),
             ParkedRecheck::Skipped,
         );
@@ -1222,6 +1385,7 @@ fn parked_stall_recheck_clears_enable_on_concurrent_trip_stop_or_stall_off() {
                 &mut last,
                 5_000_000_000,
                 || state.get(),
+                |_| {},
                 |_| {},
             ),
             ParkedRecheck::Skipped,
@@ -1257,6 +1421,7 @@ fn parked_stall_recheck_clears_enable_on_concurrent_trip_stop_or_stall_off() {
                 5_000_000_000,
                 || state.get(),
                 |p| parked = p,
+                |_| {},
             ),
             ParkedRecheck::Skipped,
         );
@@ -1290,6 +1455,7 @@ fn parked_stall_recheck_clears_enable_on_concurrent_trip_stop_or_stall_off() {
                 5_000_000_000,
                 || state.get(),
                 |p| parked = p,
+                |_| {},
             ),
             ParkedRecheck::Skipped,
         );

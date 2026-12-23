@@ -4772,6 +4772,11 @@ unsafe fn update_live_telemetry_with_guard(
             }
             sample
         };
+        let gp10x_telemetry = boost3_scope.then_some((
+            f.live_power_mw,
+            f.live_volt_uv,
+            f.live_gpc_khz / 1000,
+        ));
         drop(node_guard);
         #[cfg(not(test))]
         {
@@ -4779,11 +4784,13 @@ unsafe fn update_live_telemetry_with_guard(
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
-            if boost3_scope {
-                nv_rs_hwmon_update_gp10x_telemetry(gpu_id, f.live_power_mw, f.live_volt_uv, f.live_gpc_khz / 1000);
+            if let Some((power_mw, volt_uv, gpc_mhz)) = gp10x_telemetry {
+                nv_rs_hwmon_update_gp10x_telemetry(gpu_id, power_mw, volt_uv, gpc_mhz);
             }
             nv_rs_hwmon_update_pwm(gpu_id, fan_pwm.map_or(-1, i32::from));
         }
+        #[cfg(test)]
+        let _ = gp10x_telemetry;
     }
 }
 

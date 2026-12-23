@@ -11,15 +11,6 @@
 #include <string.h>
 
 /* Minimal no-op adapters for the first-open stage fixture. */
-u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
-bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
-{
-    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
-}
-u32 nv_rs_force_pcie_gen(void) { return 0; }
-size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
 bool nv_rs_nvlink_enabled(void) { return false; }

@@ -1988,6 +1988,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn gp107_insufficient_vram_note_is_the_size_after_the_vram_limit_cap() {
         // 4 GiB detected with vram_limit_mb=512 is the note value 0x200.
         let detected = 4u64 << 30;

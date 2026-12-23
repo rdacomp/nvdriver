@@ -103,6 +103,7 @@ struct Entry {
     stall_pending: AtomicBool,
     stall_deferred: AtomicBool,
     stall_parked: AtomicBool,
+    stall_clear_pending: AtomicBool,
     stall_rearm_busy: AtomicBool,
     stall_requeues: AtomicU32,
     stall_recheck_ns: AtomicU64,
@@ -146,6 +147,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     stall_pending: AtomicBool::new(false),
     stall_deferred: AtomicBool::new(false),
     stall_parked: AtomicBool::new(false),
+    stall_clear_pending: AtomicBool::new(false),
     stall_rearm_busy: AtomicBool::new(false),
     stall_requeues: AtomicU32::new(0),
     stall_recheck_ns: AtomicU64::new(0),
@@ -316,6 +318,7 @@ impl Entry {
             // Re-checked after the enable write so a storm guard that lands mid-rearm clears
             // the owned GR stall enable again.
             stall_off: self.stall_off.load(Ordering::Acquire),
+            clear_pending: self.stall_clear_pending.load(Ordering::Acquire),
         }
     }
 
@@ -329,13 +332,21 @@ impl Entry {
     /// Re-enables a parked GR stall bit only once its PMC stall bit is clear.
     /// Returns `true` when the bit is not left pending-parked.
     fn rearm_stall(&self) -> bool {
-        if !self.stall_parked.load(Ordering::Acquire) || self.stall_off.load(Ordering::Acquire) {
+        let pending_clear = self.stall_clear_pending.load(Ordering::Acquire);
+        if !pending_clear
+            && (!self.stall_parked.load(Ordering::Acquire)
+                || self.stall_off.load(Ordering::Acquire))
+        {
             return true;
         }
         let Some(_guard) = self.try_lock_rearm() else {
             return !self.stall_parked.load(Ordering::Acquire);
         };
-        if !self.stall_parked.load(Ordering::Acquire) || self.stall_off.load(Ordering::Acquire) {
+        let pending_clear = self.stall_clear_pending.load(Ordering::Acquire);
+        if !pending_clear
+            && (!self.stall_parked.load(Ordering::Acquire)
+                || self.stall_off.load(Ordering::Acquire))
+        {
             return true;
         }
         let mut io = Io::new(self.pci());
@@ -345,10 +356,12 @@ impl Entry {
             self.owned_stall(),
             || self.rearm_state(),
             || self.set_stall_parked(false),
+            |pending| self.stall_clear_pending.store(pending, Ordering::Release),
         );
         if !rearmed && io.failed() {
-            // The refused enable never armed the stall bit: keep the entry parked
-            // so the next interrupt or periodic recheck retries it.
+            // The refused enable or its compensating clear did not reach BAR0:
+            // keep the entry parked so the next interrupt or periodic recheck
+            // retries it.
             self.set_stall_parked(true);
         }
         rearmed
@@ -380,6 +393,7 @@ impl Entry {
                 pending: self.stall_pending.load(Ordering::Acquire),
             },
             |parked| self.set_stall_parked(parked),
+            |pending| self.stall_clear_pending.store(pending, Ordering::Release),
         );
         if last != prev {
             if let Some(ts) = last {
@@ -609,6 +623,7 @@ fn reset(e: &Entry) {
     e.stall_pending.store(false, Ordering::Relaxed);
     e.stall_deferred.store(false, Ordering::Relaxed);
     e.stall_parked.store(false, Ordering::Relaxed);
+    e.stall_clear_pending.store(false, Ordering::Relaxed);
     e.stall_rearm_busy.store(false, Ordering::Relaxed);
     e.stall_requeues.store(0, Ordering::Relaxed);
     e.stall_recheck_ns.store(0, Ordering::Relaxed);

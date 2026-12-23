@@ -769,7 +769,7 @@ fn get_word(bytes: &[u8]) -> u32 {
 
 fn read_snapshot(aperture: &mut Aperture<'_>, address: u64, bytes: &mut [u8]) -> Result<(), i32> {
     for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
-        word.copy_from_slice(&aperture.read(address + index as u64 * 4)?.to_le_bytes());
+        nv_rs_core::le::idx::copy(word, &aperture.read(address + index as u64 * 4)?.to_le_bytes());
     }
     Ok(())
 }
@@ -932,7 +932,7 @@ fn instance_image(
         return Err(-22);
     }
     let store = |image: &mut [u8], offset: usize, value: u64| {
-        image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        nv_rs_core::le::idx::copy(&mut image[offset..offset + 8], &value.to_le_bytes());
     };
     let root = instance + PAGE;
     store(image, 0x200, root | (1 << 10) | (1 << 11));
@@ -1491,7 +1491,7 @@ impl ScratchChannel {
             (0xf8, 0x1000_3080),
             (0xfc, 0x1000_0010),
         ] {
-            ramfc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            nv_rs_core::le::idx::copy(&mut ramfc[offset..offset + 4], &value.to_le_bytes());
         }
 
         let list = &mut memory.bytes_mut()[SCRATCH_MAPPED_BYTES..];
@@ -1502,7 +1502,7 @@ impl ScratchChannel {
             .chunks_exact_mut(4)
             .zip(group.into_iter().chain(entry))
         {
-            slot.copy_from_slice(&value.to_le_bytes());
+            nv_rs_core::le::idx::copy(slot, &value.to_le_bytes());
         }
         write_image(aperture, self.data, memory.bytes())?;
         write_image(aperture, self.instance, tables.bytes())?;
@@ -1960,7 +1960,7 @@ fn verify_context_reuse(
     // scratch VMM retains the original global buffer addresses, so the
     // graphics context needs no per-channel register patches.
     for &(field, value) in &CLONED_CONTEXT_HEADER {
-        clone.bytes_mut()[field..field + 4].copy_from_slice(&value.to_le_bytes());
+        nv_rs_core::le::idx::copy(&mut clone.bytes_mut()[field..field + 4], &value.to_le_bytes());
     }
     write_image(aperture, channel.data + clone_offset, clone.bytes())?;
     check_image(aperture, channel.data + clone_offset, clone.bytes())?;
@@ -1969,7 +1969,7 @@ fn verify_context_reuse(
     let mut ramin = ImageBuffer::allocate(PAGE as usize)?;
     read_snapshot(aperture, channel.instance, ramin.bytes_mut())?;
     let context = (GRAPHICS_VA + clone_offset) | 4;
-    ramin.bytes_mut()[0x210..0x218].copy_from_slice(&context.to_le_bytes());
+    nv_rs_core::le::idx::copy(&mut ramin.bytes_mut()[0x210..0x218], &context.to_le_bytes());
     write_image(aperture, instance, ramin.bytes())?;
     check_image(aperture, instance, ramin.bytes())?;
     let [id, pointer] = channel.runlist_entry(instance)?;

@@ -376,16 +376,36 @@ pub struct RearmState {
     pub tripped: bool,
     pub lost: bool,
     pub stall_off: bool,
+    /// A prior rearm wrote the owned stall enable and its compensating clear
+    /// did not reach BAR0; the clear is retried before reporting settlement.
+    pub clear_pending: bool,
 }
 
 /// Whether `rearm_stall` must clear owned enables again after writing `PMC_INTR_EN_SET_STALL`.
 pub const fn rearm_needs_clear(state: RearmState) -> bool {
-    !state.lost && (state.tripped || !state.on || state.stall_off)
+    !state.lost && (state.tripped || !state.on || state.stall_off || state.clear_pending)
+}
+
+/// Owned enable masks a trip, stop or storm guard requires cleared. A storm
+/// guard (`stall_off`) closes only the GR stall source; a trip or stop clears
+/// both owned enables. `lost` prohibits any MMIO.
+const fn rearm_clear_masks(state: RearmState, owned_nonstall: u32, owned_stall: u32) -> (u32, u32) {
+    if state.lost {
+        (0, 0)
+    } else if state.stall_off && state.on && !state.tripped {
+        (0, owned_stall)
+    } else if state.tripped || !state.on || state.stall_off {
+        (owned_nonstall, owned_stall)
+    } else {
+        (0, 0)
+    }
 }
 
 /// Re-enables a parked GR stall bit only once its PMC stall bit is clear, then re-checks the
 /// live state so a concurrent storm trip, GR stall storm guard or `stop` cannot leave owned
-/// enables armed. A `stall_off` re-check clears only the owned GR stall enable.
+/// enables armed. A `stall_off` re-check clears only the owned GR stall enable. A failed
+/// compensating clear is recorded through `mark_clear_pending` and retried on the next call
+/// before any settlement is reported; `lost` still prohibits MMIO.
 /// Returns `true` when the bit is not left pending-parked.
 pub fn rearm_stall(
     io: &mut impl Bar0,
@@ -393,9 +413,24 @@ pub fn rearm_stall(
     owned_stall: u32,
     mut read_state: impl FnMut() -> RearmState,
     mut mark_unparked: impl FnMut(),
+    mut mark_clear_pending: impl FnMut(bool),
 ) -> bool {
     let before = read_state();
-    if !before.on || before.tripped || before.lost || before.stall_off || owned_stall == 0 {
+    if owned_stall == 0 || before.lost {
+        return true;
+    }
+    if before.clear_pending {
+        let (nonstall, stall) = rearm_clear_masks(before, owned_nonstall, owned_stall);
+        clear_owned(io, nonstall, stall);
+        if io.failed() {
+            return false;
+        }
+        mark_clear_pending(false);
+        if !before.on || before.tripped || before.stall_off {
+            return true;
+        }
+    }
+    if !before.on || before.tripped || before.stall_off {
         return true;
     }
     let pending = io.rd(PMC_INTR_STALL);
@@ -411,17 +446,12 @@ pub fn rearm_stall(
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let after = read_state();
     if rearm_needs_clear(after) {
-        // A storm guard (`stall_off`) closes only the GR stall source; a trip or stop clears both
-        // owned enables.
-        let nonstall = if after.stall_off && after.on && !after.tripped {
-            0
-        } else {
-            owned_nonstall
-        };
-        clear_owned(io, nonstall, owned_stall);
+        let (nonstall, stall) = rearm_clear_masks(after, owned_nonstall, owned_stall);
+        clear_owned(io, nonstall, stall);
         if io.failed() {
             // The compensating clear did not reach BAR0: keep the rearm
             // obligation so the caller restores the parked state and retries.
+            mark_clear_pending(true);
             return false;
         }
     }
@@ -481,16 +511,18 @@ pub fn recheck_parked_stall(
     now_ns: u64,
     mut read_state: impl FnMut() -> ParkedStallState,
     mut set_parked: impl FnMut(bool),
+    mark_clear_pending: impl FnMut(bool),
 ) -> ParkedRecheck {
     let before = read_state();
     if owned_stall == 0
-        || !before.parked
-        || before.deferred
-        || before.pending
-        || before.rearm.stall_off
-        || !before.rearm.on
-        || before.rearm.tripped
         || before.rearm.lost
+        || (!before.rearm.clear_pending
+            && (!before.parked
+                || before.deferred
+                || before.pending
+                || before.rearm.stall_off
+                || !before.rearm.on
+                || before.rearm.tripped))
     {
         return ParkedRecheck::Skipped;
     }
@@ -512,6 +544,7 @@ pub fn recheck_parked_stall(
             unparked = true;
             set_parked(false);
         },
+        mark_clear_pending,
     );
     if !rearmed {
         if unparked {

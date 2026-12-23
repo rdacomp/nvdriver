@@ -3280,6 +3280,8 @@ static int release_gpu(struct inode *inode, struct file *file)
 {
     struct nv_rs_gpu_open_file *open_file = file->private_data;
 
+    (void)inode;
+
     if (open_file) {
         file->private_data = NULL;
         nv_rs_pci_pm_hold_release(&open_file->pm_hold);

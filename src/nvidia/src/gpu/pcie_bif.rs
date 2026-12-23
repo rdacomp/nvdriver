@@ -43,6 +43,15 @@ fn read_pex_link_control(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     Ok(value)
 }
 
+/// Confirms a previous PEX link-training command completed (command field idle)
+/// before accepting a matching-speed result or clearing a retained restore target.
+fn confirm_pex_idle(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    if read_pex_link_control(io)? & PEX_COMMAND_MASK != 0 {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+    }
+    Ok(())
+}
+
 /// Reads `NV_XVE_LINK_SPEED_CONTROL` and rejects PRI/bus-loss words.
 fn read_link_speed_control(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     let current = io.read32(NV_XVE_LINK_SPEED_CONTROL)?;
@@ -350,13 +359,8 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
                                 });
                             }
                             hold.map_err(PcieOverrideError::LinkSpeedControl)?;
-                            let pex = read_pex_link_control(io)
+                            confirm_pex_idle(io)
                                 .map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
-                            if pex & PEX_COMMAND_MASK != 0 {
-                                return Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(
-                                    0x65,
-                                )));
-                            }
                             // A failed PEX command may have moved the link before
                             // its polling or readback failed; do not report a
                             // clean rollback while the link is not at baseline.
@@ -721,6 +725,10 @@ impl PcieBifState {
         // saved target as restored.
         restore_link_speed_control_hold(io).map_err(|st| (st, Some(before)))?;
         if before == effective {
+            // A previous PEX command left busy by a timeout can still complete
+            // and move the link after this matching-speed readback: confirm it
+            // is idle before reporting the link already restored.
+            confirm_pex_idle(io).map_err(|st| (st, Some(before)))?;
             return Ok((before, before));
         }
         self.retrain_to_effective_speed(io, before, effective, delay_us)
@@ -1672,6 +1680,33 @@ mod tests {
         );
         assert_eq!(bridge_tls, 3);
         assert_eq!(regs.link_control, 0x0064_0003);
+    }
+
+    #[test]
+    fn tracked_matching_speed_rejects_a_pending_pex_command() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let lcs = (16 << 20) | (3 << 16);
+        let mut regs = MockPexRegs::new(lcs, 0x0064_0003);
+        regs.pex |= 1;
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((NvStatus(0x65), Some(PcieSpeed::Gen3)))
+        );
+        regs.pex &= !PEX_COMMAND_MASK;
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
     }
 
     #[test]

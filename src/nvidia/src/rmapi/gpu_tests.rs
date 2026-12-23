@@ -29255,7 +29255,6 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
     assert!(sub.facts().tesla_clocks().is_none());
 }
 
-
 #[test]
 fn gp10x_recorded_engine_lists_are_board_scoped() {
     for (boot, pci, fuse_read) in [
