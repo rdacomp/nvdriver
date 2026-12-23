@@ -117,14 +117,17 @@ static int nv_rs_turing_bar1_assigned_size_matches(struct pci_dev *pdev, int bar
     return FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, ctrl) == (u32)want;
 }
 
-static void nv_rs_turing_bar1_decode_off(struct pci_dev *pdev)
+static int nv_rs_turing_bar1_decode_off(struct pci_dev *pdev)
 {
     u16 cmd;
 
     if (!pci_read_config_word(pdev, PCI_COMMAND, &cmd))
         pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
-    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || (cmd & PCI_COMMAND_MEMORY))
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || (cmd & PCI_COMMAND_MEMORY)) {
         dev_err(&pdev->dev, "turing_bar1_straps: could not confirm that memory decode is off\n");
+        return -EIO;
+    }
+    return 0;
 }
 
 /* Probe may continue when the stock aperture still matches the assigned
@@ -186,18 +189,10 @@ static int nv_rs_turing_bar1_write_assigned_addr(struct pci_dev *pdev, int bar1)
 
 static int nv_rs_turing_bar1_repair_addr(struct pci_dev *pdev, int bar1)
 {
-    u16 cmd;
-
     if (nv_rs_turing_bar1_addr_matches(pdev, bar1))
         return 0;
-    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd)) {
-        dev_err(&pdev->dev, "turing_bar1_straps: cannot read the command register to repair BAR1\n");
+    if (nv_rs_turing_bar1_decode_off(pdev))
         return -EIO;
-    }
-    if ((cmd & PCI_COMMAND_MEMORY) && pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY)) {
-        dev_err(&pdev->dev, "turing_bar1_straps: cannot turn memory decode off to repair BAR1\n");
-        return -EIO;
-    }
     return nv_rs_turing_bar1_write_assigned_addr(pdev, bar1);
 }
 
@@ -249,11 +244,8 @@ static int nv_rs_turing_bar1_restore_ctrl(struct pci_dev *pdev, int bar1)
                 (u32)FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, ctrl));
         return -EIO;
     }
-    if (pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY)) {
-        dev_err(&pdev->dev, "turing_bar1_straps: cannot turn memory decode off; ReBAR control left at size %u\n",
-                (u32)FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, ctrl));
+    if (nv_rs_turing_bar1_decode_off(pdev))
         return -EIO;
-    }
     err = pci_write_config_dword(pdev, ctrl_pos, (ctrl & ~PCI_REBAR_CTRL_BAR_SIZE) |
                                                  FIELD_PREP(PCI_REBAR_CTRL_BAR_SIZE, want));
     if (err) {
@@ -308,6 +300,10 @@ int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev)
 
     if (!turing_bar1_straps)
         return 0;
+    if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) {
+        dev_err(&pdev->dev, "turing_bar1_straps: BAR1 has no address assigned; memory decode stays off\n");
+        return -EIO;
+    }
     if (nv_rs_turing_bar1_fit_window(pdev, bar1, nv_rs_turing_bar1_rebar_ctrl(pdev, bar1)))
         return -EIO;
     return nv_rs_turing_bar1_repair_addr(pdev, bar1);

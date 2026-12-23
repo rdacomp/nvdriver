@@ -59,6 +59,7 @@ static unsigned int checks;
 #define dev_warn dev_err
 #define dev_info(d, ...) ((void)(d), (void)snprintf(NULL, 0, __VA_ARGS__))
 
+static bool lose_command; /* command writes succeed and change nothing */
 static int pci_read_config_dword(struct pci_dev *p, int at, u32 *v)
 {
     (void)p;
@@ -85,6 +86,10 @@ static int pci_write_config_dword(struct pci_dev *p, int at, u32 v)
     /* decode never goes on while BAR1 is larger than its window */
     if (at == PCI_COMMAND && (v & PCI_COMMAND_MEMORY))
         assert(FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, config[CTRL / 4]) <= BAR1_SIZE);
+    if (at == PCI_COMMAND && lose_command)
+        return 0;
+    if (at == CTRL || at == BAR1_REG)
+        assert(!(config[PCI_COMMAND / 4] & PCI_COMMAND_MEMORY));
     config[at / 4] = v;
     if (at == CTRL) /* a size write leaves the BAR contents undefined */
         config[BAR1_REG / 4] = config[BAR1_REG / 4 + 1] = 0;
@@ -133,6 +138,7 @@ static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, int 
 static u32 nv_rs_gpu_pm_quarantine_state(u32 id) { (void)id; return booting ? NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS : quarantined ? NV_RS_PM_QUARANTINE_PERMANENT : NV_RS_PM_QUARANTINE_NONE; }
 static void nv_rs_gpu_pm_retry_retained_cleanup(u32 id) { (void)id; cleanups++; }
 static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
+static bool nv_rs_gpu_is_diagnostic_only(const void *state) { (void)state; return false; }
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return 0; }
 static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return (struct nv_rs_pci *)o; }
 static void nv_rs_pci_put(struct nv_rs_pci *l) { (void)l; }
@@ -245,6 +251,19 @@ int main(void)
         unset_bar = bar;
         config[PCI_COMMAND / 4] = 0;
         CHECK(nv_rs_turing_bar1_straps(&gpu) == 0 && !decodes() && straps_untouched());
+        if (bar)
+            CHECK(nv_rs_turing_bar1_prepare_decode(&gpu) == -EIO && !decodes());
+    }
+
+    /* A decode clear that is lost: neither the size nor the address is written (the mock asserts it). */
+    for (int size_matches = 0; size_matches < 2; size_matches++) {
+        after_reset();
+        if (size_matches)
+            config[CTRL / 4] = 1 << 5 | BAR1_SIZE << 8 | 1;
+        config[BAR1_REG / 4 + 1] = 0;
+        lose_command = true;
+        CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && errors);
+        lose_command = false;
     }
 
     /* Decode that cannot be turned off is reported on top of the failure itself. */

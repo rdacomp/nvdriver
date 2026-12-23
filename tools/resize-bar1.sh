@@ -25,8 +25,9 @@ set -u
 DRIVER_MOD=${NVDRIVER_MODULE:-nvidia_rs}
 
 reload_driver() {
-  modprobe "$DRIVER_MOD" || echo "WARNING: modprobe ${DRIVER_MOD} failed" >&2
-  systemctl start nvidia-persistenced 2>/dev/null || true
+  modprobe "$DRIVER_MOD" || { echo "WARNING: modprobe ${DRIVER_MOD} failed" >&2; return 1; }
+  # --no-block: when the boot service runs this, systemd starts persistenced only after this script has ended
+  systemctl --no-block start nvidia-persistenced 2>/dev/null || true
 }
 
 echo "== stopping GPU users, unloading driver =="
@@ -130,6 +131,8 @@ def program(dev):
         undo = []
         touched.append((dev, cmd, bar1, undo))
         f.seek(4); f.write(struct.pack('<H', cmd & ~0x2))  # memory decode off
+        if rd32(f, 4) & 0x2:
+            say(name, 'MEMORY DECODE STAYS ON'); return False
         done = False
         nbars = (rd32(f, rebar + 8) >> 5) & 0x7
         for i in range(nbars):
@@ -178,10 +181,10 @@ elif [ $rc -eq 3 ]; then
 fi
 
 echo "== removing GPU root-port subtrees =="
-bad=0
+bad=0 stuck=0
 for port in $ports; do
   echo "  removing $port"
-  echo 1 > "/sys/bus/pci/devices/$port/remove" || { echo "  $port: NOT REMOVED"; bad=1; }
+  echo 1 > "/sys/bus/pci/devices/$port/remove" || { echo "  $port: NOT REMOVED"; bad=1 stuck=1; }
 done
 sleep 2
 
@@ -204,11 +207,16 @@ done
 if dmesg | tail -200 | grep -q "BAR 1 .*can't assign; no space"; then
   echo "  dmesg: 'BAR 1 ... can't assign; no space' seen"; bad=1
 fi
+if [ $stuck -ne 0 ]; then
+  # Linux still has the old window for a GPU that now has the large BAR1.
+  echo "FAIL: a root port was not removed. ${DRIVER_MOD} is not loaded; reboot before using the GPUs."
+  exit 1
+fi
 if [ $bad -ne 0 ]; then
   echo "FAIL: BAR1 resize did not take effect. A GPU named above has memory decode off, so ${DRIVER_MOD} cannot drive it"
   echo "      until a reboot. Loading ${DRIVER_MOD} for the others."
 fi
 
 echo "== reloading driver =="
-reload_driver
+reload_driver || bad=1
 exit $bad
