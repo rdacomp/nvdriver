@@ -518,9 +518,14 @@ fn p8_min_rail(
             (rail, floor)
         }
         None if video == ParkedVideo::Nominal => {
-            // The FLL-only fallback does not lower the rail: when a parked
-            // domain's V/F point is above the boot rail the step keeps the boot
-            // rail (the clocks drop under it, which is safe) instead of refusing.
+            // The FLL-only fallback does not lower the rail: a non-GPC parked
+            // domain's V/F point above the boot rail keeps the boot rail (the
+            // clocks drop under it, which is safe) instead of refusing. The GPC
+            // point was evaluated at the lowered clock, so a boot rail below its
+            // requirement cannot support the fallback point at all.
+            if gpc_uv > baseline.target_uv {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
             let floor = minimum_uv.min(baseline.target_uv);
             (gpc_uv.max(minimum_uv).min(baseline.target_uv), floor)
         }
@@ -1375,7 +1380,7 @@ mod tests {
             "the combined GPC and non-GPC floor must fit under the boot rail"
         );
         // The FLL-only fallback does not lower the rail, so it keeps the boot
-        // rail instead of refusing when a parked domain's point is above it.
+        // rail instead of refusing when a parked non-GPC domain's point is above it.
         let clamped = p8_fallback_operating_point(&rom, &fll, baseline, &high)
             .unwrap()
             .unwrap();
@@ -1386,6 +1391,13 @@ mod tests {
                 target_uv: 693_750,
                 minimum_uv: 693_750,
             }
+        );
+        // A GPC V/F requirement above the boot rail cannot be met by the
+        // fallback at the boot rail, even with the lower P8 clock.
+        assert_eq!(
+            p8_fallback_operating_point(&rom, &fll, baseline, &gpc_high),
+            Err(NvStatus::NOT_SUPPORTED),
+            "the fallback must not return a rail under the evaluated GPC requirement"
         );
         // Missing VF status is refused (no blind rail lowering).
         let empty = std::vec![0u8; 0x110 + 2048 * 0xa0];

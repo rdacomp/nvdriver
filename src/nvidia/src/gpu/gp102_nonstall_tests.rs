@@ -428,7 +428,11 @@ fn top_irq_keeps_acknowledged_slots_when_a_later_servicing_write_fails() {
     let mut io = FailingBar0::from_mock(m);
     io.fail_on_write = Some(CE_INTR_STATUS + 3 * CE_STRIDE);
     let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), 0, false);
-    assert_eq!(t.slots, 1 << SLOT_GR0 | 1 << slot_of_lce(3));
+    assert_eq!(
+        t.slots,
+        1 << SLOT_GR0,
+        "a refused CE acknowledgement is not recorded, while the earlier GR slot stays"
+    );
     assert!(t.claimed);
     assert_eq!(action, IrqResult::WakeThread);
     assert_eq!(io.mock.wrote(GR_NONSTALL_STATUS), [NONSTALL_BIT]);
@@ -446,6 +450,40 @@ fn top_irq_keeps_acknowledged_slots_when_a_later_servicing_write_fails() {
     assert!(t.claimed);
     assert_eq!(action, IrqResult::WakeThread);
     assert!(io.mock.wrote(MSI_REARM).is_empty());
+}
+
+#[test]
+fn top_irq_records_no_slot_after_a_refused_acknowledgement() {
+    let r = routing();
+    // GR acknowledgement is refused: no slot is recorded and the later CE
+    // source is not acknowledged or added either.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_NONSTALL, 1 << 12 | 1 << 10);
+    m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+    m.set(CE_INTR_STATUS + 3 * CE_STRIDE, NONSTALL_BIT);
+    let mut io = FailingBar0::from_mock(m);
+    io.fail_on_write = Some(GR_NONSTALL_STATUS);
+    let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), 0, false);
+    assert_eq!(t.slots, 0);
+    assert_eq!(action, IrqResult::None);
+    assert!(io.mock.wrote(CE_INTR_STATUS + 3 * CE_STRIDE).is_empty());
+    assert!(io.mock.wrote(MSI_REARM).is_empty());
+
+    // A refused earlier CE acknowledgement stops the later CE source too.
+    let mut r2 = Routing::NONE;
+    r2.gr_bit = 12;
+    r2.ce_bit[0] = 5;
+    r2.ce_bit[1] = 6;
+    let mut m = Mock::default();
+    m.set(PMC_INTR_NONSTALL, 1 << 5 | 1 << 6);
+    m.set(CE_INTR_STATUS, NONSTALL_BIT);
+    m.set(CE_INTR_STATUS + CE_STRIDE, NONSTALL_BIT);
+    let mut io = FailingBar0::from_mock(m);
+    io.fail_on_write = Some(CE_INTR_STATUS);
+    let (t, action) = top_irq(&mut io, &r2, r2.nonstall_mask(), 0, false);
+    assert_eq!(t.slots, 0);
+    assert_eq!(action, IrqResult::None);
+    assert!(io.mock.wrote(CE_INTR_STATUS + CE_STRIDE).is_empty());
 }
 
 #[test]

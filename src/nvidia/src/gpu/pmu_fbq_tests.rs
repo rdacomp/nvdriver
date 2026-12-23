@@ -5482,12 +5482,50 @@ fn a_retired_async_reply_records_its_firmware_status() {
     );
     let status_at = (LPQ_OFFSET + REQUEST_OFFSET + 5) as usize;
     model.surface[status_at] = 0x2a;
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0xaau8; 0x20];
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert_eq!(transport.last_async_status(), 0x2a);
     assert_eq!(transport.async_retired(), 1);
     assert!(scratch.iter().all(|byte| *byte == 0xaa));
+}
+
+/// An irregular asynchronous reply naming the outstanding sequence still
+/// retires the request memory, but its status is not recorded as a confirmed
+/// completion: a corrupted frame must not clear a restore obligation.
+#[test]
+fn an_irregular_async_reply_retires_without_confirming_its_status() {
+    for (number, bad) in [(2u16, 0u16), (1, 1)] {
+        let (mut model, mut transport) = ready();
+        let mut request = hshub_update();
+        request[0] = 2;
+        assert_eq!(
+            transport.execute(&mut model, &mut request),
+            Ok(NvStatus::OK)
+        );
+        let status_at = (LPQ_OFFSET + REQUEST_OFFSET + 5) as usize;
+        model.surface[status_at] = 0x2a;
+        // Wrong message number (bad = 0) or corrupted checksum (bad = 1).
+        let tail = model.registers[&MSGQ_TAIL];
+        let at = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
+        model.surface[at..at + MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&reply_message(1, (1, tail, number, 0, 0, bad, 4)));
+        model.registers.insert(MSGQ_HEAD, (tail + 1) % ELEMENTS);
+        let mut scratch = [0xaau8; 0x20];
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+        assert!(
+            transport.async_record(1).is_none(),
+            "an irregular reply still releases the request slot"
+        );
+        assert_eq!(transport.irregular_messages, 1);
+        assert_eq!(
+            transport.retired_async_status(1),
+            None,
+            "an irregular frame must not confirm the asynchronous status"
+        );
+        assert_eq!(transport.last_async_status(), 0xff);
+        assert_eq!(transport.async_retired(), 0);
+    }
 }
 
 /// A stale async completion advances the global retirement count and sets
@@ -5507,7 +5545,7 @@ fn an_unrelated_async_reply_does_not_confirm_the_posted_sequence() {
 
     model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
     model.surface[(LPQ_OFFSET + COMMAND_ELEMENT + REQUEST_OFFSET + 5) as usize] = 1;
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert_eq!(transport.async_retired(), 1);
@@ -5519,7 +5557,7 @@ fn an_unrelated_async_reply_does_not_confirm_the_posted_sequence() {
         "the stale completion must not confirm the later request"
     );
 
-    inject_reply(&mut model, 2, 3);
+    inject_reply(&mut model, 2, 2);
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert_eq!(transport.async_retired(), 2);
     assert_eq!(transport.retired_async_status(2), Some(1));
@@ -5534,7 +5572,7 @@ fn reusing_an_async_sequence_clears_its_previous_completion() {
     first[0] = 2;
     assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
     model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert_eq!(transport.retired_async_status(1), Some(0));
@@ -5546,7 +5584,7 @@ fn reusing_an_async_sequence_clears_its_previous_completion() {
     assert_eq!(transport.last_published_sequence(), Some(1));
     assert_eq!(transport.retired_async_status(1), None);
     model.surface[(LPQ_OFFSET + COMMAND_ELEMENT + REQUEST_OFFSET + 5) as usize] = 2;
-    inject_reply(&mut model, 1, 3);
+    inject_reply(&mut model, 1, 2);
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert_eq!(transport.retired_async_status(1), Some(2));
 }
@@ -5560,7 +5598,7 @@ fn reusing_a_sequence_for_a_sync_request_clears_its_previous_async_completion() 
     first[0] = 2;
     assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
     model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert_eq!(transport.retired_async_status(1), Some(0));

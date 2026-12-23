@@ -1346,7 +1346,7 @@ impl Transport {
                         continue;
                     }
                     if let Some(slot) = self.async_record(sequence) {
-                        self.retire_async(io, sequence, slot)?;
+                        self.retire_async(io, sequence, slot, frame_irregular)?;
                         continue;
                     }
                     return Err(NOT_SUPPORTED);
@@ -1938,18 +1938,21 @@ impl Transport {
     /// The message was already consumed (`MSGQ_TAIL` advanced), so the
     /// command memory, ring element and async entry are released even when
     /// the status read or the command-head read fails; the first I/O error
-    /// is reported.
+    /// is reported. An irregular frame (wrong message number or bad checksum)
+    /// still releases the request but never records its status as a valid
+    /// completion.
     fn retire_async<S: Io>(
         &mut self,
         io: &mut S,
         sequence: u8,
         record: Slot,
+        frame_irregular: bool,
     ) -> Result<(), NvStatus> {
         let source = record.queue.offset() + record.index * COMMAND_ELEMENT + REQUEST_OFFSET;
         let mut status = [0u8; 4];
         let read = io.surface_read(source + 4, &mut status);
         let retired = self.retire(io, record);
-        if read.is_ok() {
+        if read.is_ok() && !frame_irregular {
             self.last_async_status = status[1];
             self.async_retired = self.async_retired.wrapping_add(1);
             if let Some(bit) = Self::sequence_bit(sequence) {

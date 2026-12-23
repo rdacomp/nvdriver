@@ -54,6 +54,24 @@ impl From<NvStatus> for Error {
     }
 }
 
+/// A failed scrubber run and whether NVDEC is confirmed stopped. Retirement is confirmed
+/// after a completed boot (the falcon halted) or when a failed boot's cleanup reset was
+/// written; it is unconfirmed when both failed, because the falcon may still be running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub error: Error,
+    pub retirement_confirmed: bool,
+}
+
+impl Failure {
+    const fn confirmed(error: Error) -> Self {
+        Self {
+            error,
+            retirement_confirmed: true,
+        }
+    }
+}
+
 /// gp102_fb_vpr_scrub_required (fb/gp102.c:35-41). Unlike Nouveau, a readback that is a PRI
 /// error word or all ones is an error: such a word can have bit 4 clear, which would read as
 /// "not locked" and skip the scrubber (or pass the check after it).
@@ -74,7 +92,7 @@ pub struct Engine {
 pub fn top_engine<I: RegisterIo>(io: &mut I, kind: u32) -> Result<Option<Engine>, NvStatus> {
     let (mut base, mut reset, mut found) = (0, None, None);
     for index in 0..64 {
-        let data = io.read32(TOP + index * 4)?;
+        let data = read_checked(io, TOP + index * 4)?;
         match data & 3 {
             0 => continue,
             1 => base = data & 0x00ff_f000,
@@ -226,11 +244,21 @@ fn enable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
 }
 
 /// gm200_flcn_disable (falcon/gm200.c:183-215, nv04_mc_device_disable mc/nv04.c:33-37).
-fn disable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
+/// Attempts every step and reports the first error; the bool is whether the PMC enable
+/// reset bit clear (the write that holds the falcon in reset) succeeded.
+fn disable_steps<I: Io>(io: &mut I, engine: Engine) -> (Result<(), Error>, bool) {
     let interrupts = mask(io, engine.base + 0x048, 3, 0);
     let clear = io.write32(engine.base + 0x014, u32::MAX);
     let reset = mask(io, PMC_ENABLE, engine.reset, 0);
-    super::level_guard::first_error([interrupts, clear, reset]).map_err(Error::from)
+    let reset_written = reset.is_ok();
+    (
+        super::level_guard::first_error([interrupts, clear, reset]).map_err(Error::from),
+        reset_written,
+    )
+}
+
+fn disable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
+    disable_steps(io, engine).0
 }
 
 /// Bits of the IMEM control word beside the address (gm200_flcn_pio_imem_wr_init,
@@ -351,18 +379,30 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
 /// Nouveau leaves it. After a failed boot it is put back into reset, which Nouveau does not do
 /// (nvkm_falcon_fw_boot only drops its claim): a scrubber that never halted, or halted with an
 /// error, is not left out of reset in an unknown state. The boot error is what is reported.
-pub fn scrub<I: Io>(io: &mut I, blob: &[u8]) -> Result<(), Error> {
-    let scrubber = Scrubber::parse(blob).ok_or(Error::Image)?;
-    let engine = top_engine(io, TOP_NVDEC)?.ok_or(Error::NoEngine)?;
+pub fn scrub<I: Io>(io: &mut I, blob: &[u8]) -> Result<(), Failure> {
+    let scrubber = Scrubber::parse(blob).ok_or(Failure::confirmed(Error::Image))?;
+    let engine = top_engine(io, TOP_NVDEC)
+        .map_err(|status| Failure::confirmed(Error::Register(status)))?
+        .ok_or(Failure::confirmed(Error::NoEngine))?;
     let boot_result = boot(io, &scrubber, engine);
-    let reset_result = if boot_result.is_err() {
-        disable(io, engine)
+    let (reset_written, reset_result) = if boot_result.is_err() {
+        let (result, reset_written) = disable_steps(io, engine);
+        (reset_written, result)
     } else {
-        Ok(())
+        (true, Ok(()))
     };
-    super::level_guard::first_error([boot_result, reset_result])?;
-    if scrub_required(io)? {
-        return Err(Error::StillLocked);
+    let retirement_confirmed = boot_result.is_ok() || reset_written;
+    if let Err(error) = super::level_guard::first_error([boot_result, reset_result]) {
+        return Err(Failure {
+            error,
+            retirement_confirmed,
+        });
+    }
+    let locked = scrub_required(io)
+        .map_err(Error::Register)
+        .map_err(Failure::confirmed)?;
+    if locked {
+        return Err(Failure::confirmed(Error::StillLocked));
     }
     Ok(())
 }
@@ -591,6 +631,20 @@ mod tests {
         out
     }
 
+    fn confirmed(error: Error) -> Result<(), Failure> {
+        Err(Failure {
+            error,
+            retirement_confirmed: true,
+        })
+    }
+
+    fn unconfirmed(error: Error) -> Result<(), Failure> {
+        Err(Failure {
+            error,
+            retirement_confirmed: false,
+        })
+    }
+
     #[test]
     fn scrub_is_required_only_while_index_two_has_bit_four() {
         let mut device = Device::new();
@@ -617,7 +671,7 @@ mod tests {
         device.vpr_fault_after_start = Some(0xbadf_1100);
         assert_eq!(
             scrub(&mut device, &blob(0x100)),
-            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+            confirmed(Error::Register(crate::rmapi::status::INVALID_STATE))
         );
     }
 
@@ -627,9 +681,17 @@ mod tests {
             for word in [0xbad0_0200, u32::MAX] {
                 let mut device = Device::new();
                 device.control_fault = Some((register, word));
+                let error = Error::Register(crate::rmapi::status::INVALID_STATE);
+                let expected = if register == PMC_ENABLE {
+                    // The PMC reset state cannot be read or written, so retirement
+                    // cannot be confirmed.
+                    unconfirmed(error)
+                } else {
+                    confirmed(error)
+                };
                 assert_eq!(
                     scrub(&mut device, &blob(0x100)),
-                    Err(Error::Register(crate::rmapi::status::INVALID_STATE)),
+                    expected,
                     "register {register:#x}, word {word:#x}"
                 );
                 if register == PMC_ENABLE {
@@ -658,8 +720,23 @@ mod tests {
         // An engine without a reset bit is not one this loader can reset.
         device.top[5] = 0x0020_0012;
         assert_eq!(top_engine(&mut device, TOP_NVDEC), Ok(None));
-        assert_eq!(scrub(&mut device, &blob(0x200)), Err(Error::NoEngine));
+        assert_eq!(scrub(&mut device, &blob(0x200)), confirmed(Error::NoEngine));
         assert!(device.writes.is_empty());
+    }
+
+    /// A TOP entry that reads back as a PRI error or all ones is refused as a
+    /// failed readback rather than decoded as an engine type.
+    #[test]
+    fn top_table_refuses_a_failed_readback() {
+        for word in [u32::MAX, 0xbadf_1100] {
+            let mut device = Device::new();
+            device.control_fault = Some((TOP, word));
+            assert_eq!(
+                top_engine(&mut device, TOP_NVDEC),
+                Err(crate::rmapi::status::INVALID_STATE),
+                "{word:#x}"
+            );
+        }
     }
 
     #[test]
@@ -803,8 +880,33 @@ mod tests {
             .write_faults
             .push((NVDEC + 0x014, crate::rmapi::status::INVALID_STATE));
         device.write_faults_after_start = true;
-        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Mailbox(0x1d)));
+        assert_eq!(
+            scrub(&mut device, &blob(0x100)),
+            confirmed(Error::Mailbox(0x1d))
+        );
         assert_falcon_back_in_reset(&device);
+    }
+
+    /// A failed boot whose cleanup PMC reset write also fails leaves NVDEC's
+    /// retirement unconfirmed: the caller must not treat this error as proof
+    /// the falcon stopped.
+    #[test]
+    fn scrub_reports_unconfirmed_retirement_when_cleanup_reset_write_fails() {
+        let mut device = Device::new();
+        device.mailbox = 0x1d;
+        device
+            .write_faults
+            .push((PMC_ENABLE, crate::rmapi::status::INVALID_STATE));
+        device.write_faults_after_start = true;
+        assert_eq!(
+            scrub(&mut device, &blob(0x100)),
+            unconfirmed(Error::Mailbox(0x1d))
+        );
+        assert_ne!(
+            device.pmc & (1 << 15),
+            0,
+            "the PMC reset bit was not cleared"
+        );
     }
 
     #[test]
@@ -815,7 +917,7 @@ mod tests {
             .push((NVDEC + 0x014, crate::rmapi::status::INVALID_STATE));
         assert_eq!(
             scrub(&mut device, &blob(0x100)),
-            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+            confirmed(Error::Register(crate::rmapi::status::INVALID_STATE))
         );
         assert!(!device.started);
         assert_falcon_back_in_reset(&device);
@@ -848,20 +950,26 @@ mod tests {
     #[test]
     fn failures_are_reported_and_nothing_is_written_for_a_bad_image() {
         let mut device = Device::new();
-        assert_eq!(scrub(&mut device, &[0u8; 64]), Err(Error::Image));
+        assert_eq!(scrub(&mut device, &[0u8; 64]), confirmed(Error::Image));
         assert!(device.writes.is_empty());
 
         device.mailbox = 0x1d;
-        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Mailbox(0x1d)));
+        assert_eq!(
+            scrub(&mut device, &blob(0x100)),
+            confirmed(Error::Mailbox(0x1d))
+        );
         assert_falcon_back_in_reset(&device);
 
         let mut device = Device::new();
         device.releases = false;
-        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::StillLocked));
+        assert_eq!(
+            scrub(&mut device, &blob(0x100)),
+            confirmed(Error::StillLocked)
+        );
 
         let mut device = Device::new();
         device.halts = false;
-        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        assert_eq!(scrub(&mut device, &blob(0x100)), confirmed(Error::Timeout));
         assert_falcon_back_in_reset(&device);
     }
 
@@ -875,7 +983,7 @@ mod tests {
 
         let mut device = Device::new();
         device.halts = false;
-        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        assert_eq!(scrub(&mut device, &blob(0x100)), confirmed(Error::Timeout));
         assert_eq!((device.busy_us, device.slept_ms), (1000, 1999));
     }
 
@@ -884,7 +992,7 @@ mod tests {
         let mut device = Device::new();
         device.halts = false;
         device.sleep_tick_ms = 4;
-        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        assert_eq!(scrub(&mut device, &blob(0x100)), confirmed(Error::Timeout));
         assert_eq!(device.busy_us, 1000);
         assert_eq!(device.slept_ms, 2000);
         assert_falcon_back_in_reset(&device);

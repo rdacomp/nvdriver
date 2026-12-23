@@ -207,10 +207,12 @@ What `./install.sh` does automatically:
 The installer requires a readable, permissive module signature and lockdown
 policy and an unsigned image with a matching loaded-module build ID
 before replacing a loaded companion it might need to restore. The build ID
-does not verify an appended module signature. If the policy is unreadable, make
-the running kernel's policy available, including lockdown status in securityfs.
-If rollback still cannot be verified, use a maintenance boot with the
-affected modules unloaded.
+does not verify an appended module signature, so an indexed companion that is
+correctly signed cannot be accepted from a matching build ID under an enforced
+policy either; finish that upgrade from a maintenance boot with the affected
+modules unloaded. If the policy is unreadable, make the running kernel's policy
+available, including lockdown status in securityfs. If rollback still cannot be
+verified, use a maintenance boot with the affected modules unloaded.
 
 The installer also checks that it can recreate any existing device aliases
 before it starts teardown. If a stock NVIDIA UVM or DRM module conflicts

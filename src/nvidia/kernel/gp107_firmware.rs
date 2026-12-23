@@ -1005,11 +1005,32 @@ impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
     }
 }
 
+/// Why the startup VPR scrub failed, and whether NVDEC is confirmed stopped.
+/// Startup restores the GDDR5X baseline only when retirement is confirmed: an
+/// unconfirmed scrubber may still be an active memory user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrubFailure {
+    pub(crate) code: i32,
+    pub(crate) retirement_confirmed: bool,
+}
+
+impl From<i32> for ScrubFailure {
+    fn from(code: i32) -> Self {
+        Self {
+            code,
+            retirement_confirmed: true,
+        }
+    }
+}
+
 /// Runs the NVDEC scrubber when the VBIOS left the video protected region locked, before the
 /// ACR cycle reads the WPR bounds. Nothing is touched when it is not locked. Unlike Nouveau,
 /// a locked region without the scrubber file is an error: the ACR cycle cannot run under it.
 #[inline(never)]
-pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease, chip: ChipId) -> Result<(), i32> {
+pub(crate) unsafe fn scrub_protected_video(
+    lease: &GpuLease,
+    chip: ChipId,
+) -> Result<(), ScrubFailure> {
     use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
     // SAFETY: the lease owns the live GPU reference and the register lock
     // excludes concurrent BAR0 users.
@@ -1029,20 +1050,33 @@ pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease, chip: ChipId) -> Re
     let mut guard = unsafe { lease.lock_register_io()? };
     let mut io = ScrubIo { guard: &mut guard, error: -5 };
     let result = scrub::scrub(&mut io, blob.bytes());
-    let (code, error) = match result {
-        Ok(()) => (0, 0),
-        Err(Error::Register(_)) => (1, io.error),
-        Err(Error::Image) => (2, -22),
-        Err(Error::NoEngine) => (3, -19),
-        Err(Error::Timeout) => (4, -110),
-        Err(Error::Mailbox(mailbox)) => {
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_0231, mailbox) };
-            (5, -5)
+    let (code, error, retirement_confirmed) = match result {
+        Ok(()) => (0, 0, true),
+        Err(failure) => {
+            let retirement_confirmed = failure.retirement_confirmed;
+            let (code, error) = match failure.error {
+                Error::Register(_) => (1, io.error),
+                Error::Image => (2, -22),
+                Error::NoEngine => (3, -19),
+                Error::Timeout => (4, -110),
+                Error::Mailbox(mailbox) => {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0231, mailbox) };
+                    (5, -5)
+                }
+                Error::StillLocked => (6, -5),
+            };
+            (code, error, retirement_confirmed)
         }
-        Err(Error::StillLocked) => (6, -5),
     };
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0230, code) };
-    if error == 0 { Ok(()) } else { Err(error) }
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(ScrubFailure {
+            code: error,
+            retirement_confirmed,
+        })
+    }
 }
 
 

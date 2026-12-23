@@ -726,6 +726,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
 static bool gsp_regs_on;
+static bool irq_write_fail;
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -733,8 +734,13 @@ static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    irq_write_fail = false;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
+}
+void fixture_irq_write_fail(bool fail)
+{
+    irq_write_fail = fail;
 }
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
@@ -782,6 +788,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (pci)
         abort();
     if (gsp_regs_on) {
+        if (irq_write_fail)
+            return -5;
         if (offset == 0x00070000u)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)
