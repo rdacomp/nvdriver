@@ -1166,6 +1166,8 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     if (nv_rs_turing_bar1_straps(pdev)) {
         pci_clear_master(pdev);
+        if (pci_is_enabled(pdev))
+            pci_disable_device(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
     }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
