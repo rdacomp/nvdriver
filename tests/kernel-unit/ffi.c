@@ -97,6 +97,13 @@ int nv_rs_pci_bar1_wc_read64(void *pci, u64 at, u64 *value)
     *value = 0;
     return test_wc_read_rc;
 }
+int nv_rs_pci_bar1_wc_fill32(void *pci, u64 at, u32 value, u32 count)
+{
+    (void)pci, (void)at, (void)value, (void)count;
+    if (!test_regs_on)
+        abort();
+    return 0;
+}
 u32 nv_rs_test_fb_flushes(void) { return test_fb_flushes; }
 u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
 u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
@@ -647,7 +654,6 @@ UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)

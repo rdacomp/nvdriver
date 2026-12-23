@@ -1097,7 +1097,9 @@ impl Ga10xMem {
                 self.int_used += 0x1000;
                 self.int_peak = self.int_peak.max(self.int_used);
                 let pa = self.int_floor + ((i as u64) << 12);
-                if self.fill(pa, 0, 0x1000).is_err() || self.flush_vram_writes().is_err() {
+                // Only the read back: the flush of the map that uses the table follows, and a sysmembar here would
+                // cost its full limit for each table of a map while it is stuck.
+                if self.fill(pa, 0, 0x1000).is_err() || self.drain_bar1_wc().is_err() {
                     self.free(pa, 0x1000);
                     return None;
                 }
@@ -3496,16 +3498,24 @@ mod zero_fb_tests {
         }
         assert_eq!(mem.alloc_pt(), None);
         mem.free(top - 0x5000, 0x1000);
-        // a zeroing that cannot be flushed hands out no page and keeps none
+        // a zeroing that was not read back hands out no page and keeps none; a stuck sysmembar is not waited for
         let used = mem.int_used;
-        mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
         let pci = core::mem::replace(&mut mem.regs.0, core::ptr::null_mut());
+        mem.zero_fb = false;
+        mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
         super::test_regs::with_regs(|| {
             super::test_regs::set_stuck(fw::UFLUSH_FB_FLUSH);
+            super::test_regs::set_read_fail(0, PRAMIN);
             assert_eq!(mem.alloc_pt(), None);
+            assert_eq!(mem.int_used, used);
+            super::test_regs::set_read_fail(0, 0);
+            assert_eq!(mem.alloc_pt(), Some(top - 0x5000));
+            assert_eq!(super::test_regs::fb_flushes(), 0);
         });
-        mem.regs.0 = pci;
+        mem.free(top - 0x5000, 0x1000);
         mem.flush_mode = fw::SysmembarFlush::GspControl;
+        mem.zero_fb = true;
+        mem.regs.0 = pci;
         assert_eq!(mem.int_used, used);
         assert_eq!(mem.alloc_pt(), Some(top - 0x5000));
         mem.free(top - (70 << 12), 70 << 12);
