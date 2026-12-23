@@ -120,7 +120,13 @@ static void sg_free_table(struct sg_table *sgt) { assert(sgt); sg_free_calls++; 
 static void put_device(struct device *dev) { assert(dev == &mock_dev && dev->refs > 0); dev->refs--; put_device_calls++; }
 static void put_page(struct page *p) { assert(p); put_page_calls++; }
 static void kvfree(void *p) { assert(p); kvfree_calls++; free(p); }
-static void kfree(void *p) { free(p); }
+static void *watched[2]; /* records that kfree must get exactly once */
+static unsigned int watched_frees;
+static void kfree(void *p)
+{
+    watched_frees += p && (p == watched[0] || p == watched[1]);
+    free(p);
+}
 static void nv_rs_rmapi_os_release_kms_pages(u64 token)
 {
     assert(token && released_pin_count < 16);
@@ -347,15 +353,19 @@ int main(void)
         s->core_pb.os_handle = s->win_pb[1].os_handle = s->crc_notifier_buf[0].os_handle = s;
         s->lut_vram_token = lut ? 0x9008 : 0;
         INIT_LIST_HEAD(&s->retained_mem_list);
-        make_entry(&s->retained_mem_list, 1, 0x81, false, false);
-        parked_bufs = 0;
+        watched[0] = s;
+        watched[1] = make_entry(&s->retained_mem_list, 1, 0x81, false, false);
+        watched_frees = parked_bufs = 0;
         kms_park_retained_session(s);
         assert(parked_bufs == 3 && vram_frees == frees);
+        assert(watched_frees == !lut); /* the LUT record is part of the session */
         assert(list_count(&nv_rs_retained_sysmem_list) == 1U + lut);
         assert(nv_rs_modeset_dma_reclaim(gpu_a) == 0 && vram_frees == frees); /* still refused */
         nv_rs_modeset_dma_release_client(gpu_a, 0xc8);
         assert(list_empty(&nv_rs_retained_sysmem_list) && vram_frees == frees + lut);
         assert(!lut || (vram_gpu == gpu_a && vram_token == 0x9008));
+        assert(watched_frees == 2);
+        watched[0] = watched[1] = NULL;
     }
     op_calls = 5;
     vram_frees = 1;
