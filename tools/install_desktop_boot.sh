@@ -288,7 +288,7 @@ cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
 # covers boot, install-time refresh, reload, and subsequent PCI rebinds.
 ACTION!="add", GOTO="nv_rs_devnode_policy_end"
 SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*", GOTO="nv_rs_devnode_policy_apply"
-SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset|nvidia-modeset", GOTO="nv_rs_devnode_policy_apply"
+SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-uvm|nvidia-rs-modeset|nvidia-modeset", GOTO="nv_rs_devnode_policy_apply"
 GOTO="nv_rs_devnode_policy_end"
 LABEL="nv_rs_devnode_policy_apply"
 ENV{NV_RS_DEVFILE_APPLY}="", ENV{NV_RS_DEVFILE_UID}="", ENV{NV_RS_DEVFILE_GID}="", ENV{NV_RS_DEVFILE_MODE}=""
@@ -315,6 +315,7 @@ if [ -d /sys/module/nvidia_rs ]; then
         --sysname-match='nvidia-rs-rmapi-ctl' \
         --sysname-match='nvidia-rs-rmapi-gpu[0-9]*' \
         --sysname-match='nvidia-rs-uvm' \
+        --sysname-match='nvidia-uvm' \
         --sysname-match='nvidia-rs-modeset' \
         --sysname-match='nvidia-modeset' || true
     udevadm settle --timeout=10 || true
@@ -486,6 +487,9 @@ fi
 # Wait for udev (72-nvidia-rs.rules + admin rules) to process newly registered nvidia_rs nodes.
 if command -v udevadm >/dev/null 2>&1; then
     udevadm settle --timeout=10 || true
+elif [ -c /dev/nvidia-uvm ] && [ -e /sys/class/misc/nvidia-uvm ]; then
+    nv_rs_load_devnode_policy
+    nv_rs_apply_devnode_policy /dev/nvidia-uvm
 fi
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm

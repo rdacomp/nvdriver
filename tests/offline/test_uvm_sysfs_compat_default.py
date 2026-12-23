@@ -7,13 +7,12 @@ the user to pass uvm_sysfs_compat=1; the parameter stays as an opt-out (=0).
 The fixture compiles the nv_rs_uvm_node_init() code as written from kernel-open/nvidia/uvm_node.c
 against mock kobject/miscdevice/sysfs helpers and checks the link decision.
 """
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "kernel-open/nvidia/uvm_node.c"
@@ -36,6 +35,7 @@ static struct module fixture_module;
 static struct kobject fixture_parent;
 #define THIS_MODULE (&fixture_module)
 static struct miscdevice nv_rs_uvm_device;
+static struct miscdevice nv_rs_uvm_compat_device;
 #define module_param(name, type, perm)
 #define MODULE_PARM_DESC(name, desc)
 
@@ -43,12 +43,20 @@ static int fixture_owns;
 static int fixture_link_result;
 static int fixture_link_calls;
 static int fixture_misc_register_result;
+static int fixture_compat_register_calls;
 
 static int nv_rs_rmapi_owns_standard_nodes(void) { return fixture_owns; }
 static u16 nv_rs_device_file_initial_mode(void) { return 0600; }
 static void nv_rs_uvm_set_module_config(u32 bits) { (void)bits; }
 #define pr_notice(...) ((void)0)
-static int misc_register(struct miscdevice *dev) { (void)dev; return fixture_misc_register_result; }
+static int misc_register(struct miscdevice *dev)
+{
+    if (dev == &nv_rs_uvm_compat_device) {
+        fixture_compat_register_calls++;
+        return 0;
+    }
+    return fixture_misc_register_result;
+}
 static int sysfs_create_link_nowarn(struct kobject *parent, struct kobject *target, const char *name)
 {
     (void)parent; (void)target;
@@ -72,9 +80,11 @@ int main(int argc, char **argv)
         uvm_sysfs_compat = false;
     fixture_module.mkobj.kobj.parent = &fixture_parent;
     int rc = nv_rs_uvm_node_init();
-    printf("rc=%%d linked=%%d calls=%%d param=%%d mode=0o%%o\n", rc,
-           (int)nv_rs_sysfs_nvidia_uvm_linked, fixture_link_calls, (int)uvm_sysfs_compat,
-           (unsigned int)nv_rs_uvm_device.mode);
+    printf("rc=%%d linked=%%d calls=%%d compat=%%d compat_calls=%%d param=%%d mode=0o%%o compat_mode=0o%%o\n",
+           rc, (int)nv_rs_sysfs_nvidia_uvm_linked, fixture_link_calls,
+           (int)nv_rs_uvm_compat_registered, fixture_compat_register_calls,
+           (int)uvm_sysfs_compat, (unsigned int)nv_rs_uvm_device.mode,
+           (unsigned int)nv_rs_uvm_compat_device.mode);
     return 0;
 }
 """
@@ -115,23 +125,83 @@ class UvmSysfsCompatDefault(unittest.TestCase):
 
     def test_default_links_nvidia_uvm_when_nvdriver_owns_major_195(self):
         state = self.run_init(owns=1)
-        self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600})
+        self.assertEqual(
+            state,
+            {
+                "rc": 0,
+                "linked": 1,
+                "calls": 1,
+                "compat": 1,
+                "compat_calls": 1,
+                "param": 1,
+                "mode": 0o600,
+                "compat_mode": 0o600,
+            },
+        )
 
     def test_explicit_disable_keeps_link_off(self):
         state = self.run_init(owns=1, disable=True)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 0, "mode": 0o600})
+        self.assertEqual(
+            state,
+            {
+                "rc": 0,
+                "linked": 0,
+                "calls": 0,
+                "compat": 0,
+                "compat_calls": 0,
+                "param": 0,
+                "mode": 0o600,
+                "compat_mode": 0,
+            },
+        )
 
     def test_link_stays_off_when_stock_owns_major_195(self):
         state = self.run_init(owns=0)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600})
+        self.assertEqual(
+            state,
+            {
+                "rc": 0,
+                "linked": 0,
+                "calls": 0,
+                "compat": 0,
+                "compat_calls": 0,
+                "param": 1,
+                "mode": 0o600,
+                "compat_mode": 0,
+            },
+        )
 
     def test_failed_link_leaves_state_unlinked(self):
         state = self.run_init(owns=1, link_result=-17)
-        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 1, "param": 1, "mode": 0o600})
+        self.assertEqual(
+            state,
+            {
+                "rc": 0,
+                "linked": 0,
+                "calls": 1,
+                "compat": 1,
+                "compat_calls": 1,
+                "param": 1,
+                "mode": 0o600,
+                "compat_mode": 0o600,
+            },
+        )
 
     def test_misc_register_failure_skips_link(self):
         state = self.run_init(owns=1, misc_result=-16)
-        self.assertEqual(state, {"rc": -16, "linked": 0, "calls": 0, "param": 1, "mode": 0o600})
+        self.assertEqual(
+            state,
+            {
+                "rc": -16,
+                "linked": 0,
+                "calls": 0,
+                "compat": 0,
+                "compat_calls": 0,
+                "param": 1,
+                "mode": 0o600,
+                "compat_mode": 0,
+            },
+        )
 
     def test_param_description_documents_default_enabled(self):
         match = re.search(r"MODULE_PARM_DESC\(uvm_sysfs_compat,\s*\"([^\"]*)\"\);", self.source)
