@@ -80,6 +80,13 @@
 
 #ifdef NV_RS_HAVE_DRM_FBDEV_TTM_H
 #include <drm/drm_fbdev_ttm.h>
+#include <drm/drm_fb_helper.h>
+#if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) && \
+    defined(NV_RS_HAVE_DRM_IOSYS_MAP) && \
+    defined(NV_RS_HAVE_LINUX_IOSYS_MAP_H)
+#include <drm/drm_client.h>
+#define NV_RS_DRM_FBDEV_FULL_DIRTY 1
+#endif
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>
 #endif
@@ -857,10 +864,38 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 
 		if (mem->is_vidmem && mem->bar1_phys) {
 			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
-			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
-			 * to prevent unrevocable ioremap pointers from outliving GPU removal
-			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops. */
-			return -EOPNOTSUPP;
+			 * GSP-RM devices disallow direct BAR1 kernel vmaps for both static
+			 * and dynamic BAR1 (#1525). Pre-GSP devices (Kepler etc.) must
+			 * scan out static BAR1 VRAM through the kernel fbdev mapping and
+			 * have no GSP sysmem scanout path; allow only their static BAR1
+			 * (no dynamic cookie) and serialize against synchronous revocation
+			 * in kms_zap_mem_bar1_revokers(). Userspace mmap remains on
+			 * nv_rs_gem_bar1_vm_ops for all devices. */
+			if (nv_gem->nv_dev->caps.is_gsp_rm || mem->bar1_cookie)
+				return -EOPNOTSUPP;
+			mutex_lock(&mem->bar1_lock);
+			if (mem->bar1_revoked || !mem->bar1_phys) {
+				mutex_unlock(&mem->bar1_lock);
+				return -EOPNOTSUPP;
+			}
+			if (!mem->kmap_addr) {
+				void __iomem *io = ioremap_wc(mem->bar1_phys, mem->size);
+
+				if (!io) {
+					mutex_unlock(&mem->bar1_lock);
+					return -ENOMEM;
+				}
+				mem->kmap_addr = (void __force *)io;
+			}
+			if (mem->bar1_vmap_count == U32_MAX) {
+				mutex_unlock(&mem->bar1_lock);
+				return -EBUSY;
+			}
+			mem->bar1_vmap_count++;
+			iosys_map_set_vaddr_iomem(
+				map, (void __iomem __force *)mem->kmap_addr);
+			mutex_unlock(&mem->bar1_lock);
+			return 0;
 		}
 		if (mem->pages) {
 			if (!mem->kmap_addr) {
@@ -880,8 +915,24 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 
 static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
-	(void)obj;
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
 	iosys_map_clear(map);
+	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem &&
+	    nv_gem->kms_mem->is_vidmem && !nv_gem->kms_mem->bar1_cookie) {
+		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
+		bool wake = false;
+
+		mutex_lock(&mem->bar1_lock);
+		if (mem->bar1_vmap_count > 0) {
+			mem->bar1_vmap_count--;
+			if (mem->bar1_vmap_count == 0)
+				wake = true;
+		}
+		mutex_unlock(&mem->bar1_lock);
+		if (wake)
+			wake_up_all(&mem->bar1_vmap_wq);
+	}
 }
 #endif
 
@@ -1222,9 +1273,14 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *
 
 	mem = nv_kms.alloc_memory(kms, size, block_linear, compressible, flags);
 	if (!mem) {
+		pr_info_ratelimited("nvidia_rs_drm: alloc_memory(%llu, bl=%u, comp=%u, flags=%#x) returned NULL\n",
+				    size, block_linear, compressible, flags);
 		nv_gem = ERR_PTR(-ENOMEM);
 		goto out;
 	}
+	pr_debug("nvidia_rs_drm: alloc_memory(%llu) -> size %llu vidmem %u bar1 %#llx\n",
+		 size, mem->size, mem->is_vidmem,
+		 (unsigned long long)mem->bar1_phys);
 
 	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
 	if (!nv_gem) {
@@ -1240,6 +1296,8 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *
 
 	ret = drm_gem_object_init(nv_dev->dev, &nv_gem->base, mem->size);
 	if (ret) {
+		pr_info_ratelimited("nvidia_rs_drm: drm_gem_object_init(%llu) failed %d\n",
+				    mem->size, ret);
 		nv_kms.free_memory(kms, mem);
 		kfree(nv_gem);
 		nv_gem = ERR_PTR(ret);
@@ -3426,6 +3484,57 @@ static const struct drm_framebuffer_funcs nv_rs_fb_funcs = {
 	.create_handle = nv_rs_fb_create_handle,
 };
 
+static int nv_rs_fb_plane_size(const struct drm_mode_fb_cmd2 *mode_cmd,
+				unsigned int plane,
+				const struct nv_rs_gem_object *gem,
+				unsigned int height, u64 min_pitch, u64 *out_size)
+{
+	u64 pitch = mode_cmd->pitches[plane];
+	u64 offset = mode_cmd->offsets[plane];
+	u64 mod = DRM_FORMAT_MOD_INVALID;
+	bool block_linear = false;
+	u32 blockh = 0;
+	u64 footprint;
+
+	/* Match the layout selected by the Kepler commit path: an explicit
+	 * block-linear modifier selects tiled fetch with blockh from the modifier;
+	 * an explicit linear modifier forces pitch fetch; without an explicit
+	 * modifier, follow the GEM allocation (blockh 4 for block-linear client
+	 * allocations).  Validate the backing footprint for that programmed layout,
+	 * not just the linear pitch-and-height extent. */
+	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS)
+		mod = mode_cmd->modifier[plane];
+	if ((mod >> 56) == 0x03ULL) {
+		block_linear = true;
+		blockh = (u32)(mod & 0xfU);
+	} else if (mod == 0ULL) {
+		block_linear = false;
+	} else if (gem && gem->kind == NV_RS_GEM_NVKMS && gem->kms_mem) {
+		block_linear = gem->kms_mem->block_linear != 0;
+		blockh = block_linear ? 4U : 0U;
+	}
+
+	if (block_linear) {
+		u64 rows_per_block = 8ULL << blockh;
+		u64 cols = (pitch + 63ULL) / 64ULL;
+		u64 rows = ((u64)height + rows_per_block - 1ULL) / rows_per_block;
+		u64 blocks;
+
+		if (check_mul_overflow(cols, rows, &blocks) ||
+		    check_mul_overflow(blocks, (u64)1ULL << blockh, &blocks) ||
+		    check_mul_overflow(blocks, 512ULL, &footprint))
+			return -EINVAL;
+	} else {
+		if (check_mul_overflow((u64)(height - 1U), pitch, &footprint) ||
+		    check_add_overflow(footprint, min_pitch, &footprint))
+			return -EINVAL;
+	}
+	if (check_add_overflow(footprint, offset, &footprint))
+		return -EINVAL;
+	*out_size = footprint;
+	return 0;
+}
+
 static struct drm_framebuffer *nv_rs_fb_create(
 	struct drm_device *dev, struct drm_file *file_priv,
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -3490,11 +3599,9 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			ret = -ENOENT;
 			goto err_put_objs;
 		}
-		if (check_mul_overflow((u64)(height - 1U),
-				       (u64)mode_cmd->pitches[i], &min_size) ||
-		    check_add_overflow(min_size, min_pitch, &min_size) ||
-		    check_add_overflow(min_size, (u64)mode_cmd->offsets[i], &min_size) ||
-		    min_size > objs[i]->size) {
+		ret = nv_rs_fb_plane_size(mode_cmd, i, to_nv_gem(objs[i]),
+					  height, min_pitch, &min_size);
+		if (ret || min_size > objs[i]->size) {
 			ret = -EINVAL;
 			goto err_put_objs;
 		}
@@ -3557,6 +3664,9 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	return &nv_fb->base;
 
 err_put_objs:
+	pr_info_ratelimited("nvidia_rs_drm: fb_create %ux%u fmt %#x pitch %u failed %d\n",
+			    mode_cmd->width, mode_cmd->height, mode_cmd->pixel_format,
+			    mode_cmd->pitches[0], ret);
 	for (i = 0; i < num_planes; i++) {
 		if (objs[i])
 			drm_gem_object_put(objs[i]);
@@ -3578,19 +3688,47 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	pitch = ALIGN((u64)args->width * DIV_ROUND_UP(args->bpp, 8), 256);
 	size = PAGE_ALIGN(pitch * args->height);
 
-	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
-	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
-	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
+	/* Stock nouveau dumb buffers are plain pitch-linear VRAM (tile_flags=0
+	 * -> page kind 0): DRM_IOCTL_MODE_CREATE_DUMB has no modifier, so the
+	 * client expects a linear surface, and the fbdev console built from it
+	 * scans out with MEMORY_LAYOUT_PITCH and the kind-0 ctxdma (0xfb000000).
+	 * Clients that want block-linear memory allocate it through the nvkms
+	 * GEM allocation ioctl with block_linear=1 and create their FB with the
+	 * matching block-linear modifier.
+	 *
+	 * In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
+	 * file_priv->filp == NULL) require kernel vmap(). GSP-RM-backed devices
+	 * back them with scannable page-backed sysmem since direct BAR1 kernel
+	 * vmaps return -EOPNOTSUPP (#1525). Pre-GSP devices (Kepler etc.) keep
+	 * the stock static BAR1 VRAM scanout path: their display engine does not
+	 * have the GSP sysmem ctxdma registration path, and their static BAR1
+	 * kernel vmap is revoked synchronously on GPU removal (#1525). */
 	nv_gem = nv_rs_gem_create_nvkms(
 		nv_dev, size, 0, 0,
-		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
-	if (IS_ERR(nv_gem))
+		((!file_priv || !file_priv->filp) &&
+		 nv_dev->caps.is_gsp_rm) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	if (IS_ERR(nv_gem)) {
+		pr_info_ratelimited("nvidia_rs_drm: dumb_create %ux%u bpp %u (%llu bytes) failed %ld\n",
+				    args->width, args->height, args->bpp, size,
+				    PTR_ERR(nv_gem));
 		return PTR_ERR(nv_gem);
+	}
+	if (!nv_dev->caps.is_gsp_rm && (!file_priv || !file_priv->filp) &&
+	    nv_gem->kms_mem && !nv_gem->kms_mem->is_vidmem) {
+		pr_info_ratelimited("nvidia_rs_drm: dumb_create %ux%u bpp %u: Kepler fbdev requires VRAM scanout backing\n",
+				    args->width, args->height, args->bpp);
+		drm_gem_object_put(&nv_gem->base);
+		return -EOPNOTSUPP;
+	}
+	pr_debug("nvidia_rs_drm: dumb_create %ux%u bpp %u pitch %llu size %llu gem %zu\n",
+		 args->width, args->height, args->bpp, pitch, size, nv_gem->base.size);
 
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &args->handle);
 	drm_gem_object_put(&nv_gem->base);
-	if (ret)
+	if (ret) {
+		pr_info_ratelimited("nvidia_rs_drm: dumb_create handle_create failed %d\n", ret);
 		return ret;
+	}
 
 	args->pitch = (u32)pitch;
 	args->size = size;
@@ -5027,6 +5165,57 @@ static void nv_rs_drm_release(struct drm_device *dev)
 
 DEFINE_DRM_GEM_FOPS(nv_rs_drm_fops);
 
+#ifdef NV_RS_DRM_FBDEV_FULL_DIRTY
+/* The generic drm_fbdev_ttm blitter copies only xres*cpp bytes per row and
+ * clamps to fb height, while the fbdev shadow is sized to the whole GEM
+ * object.  Its pitch tail and trailing bytes stay stale in GEM that way; flush
+ * the whole shadow byte-for-byte instead so the scanned-out surface is exactly
+ * the linear image applications draw into the fbdev console (Kepler's base
+ * surface is fetched MEMORY_LAYOUT_PITCH with the kind-0 ctxdma and page SP). */
+static int nv_rs_drm_fbdev_fb_dirty(struct drm_fb_helper *helper,
+				    struct drm_clip_rect *clip)
+{
+	struct drm_client_buffer *buffer = helper->buffer;
+	struct fb_info *info = helper->info;
+	struct iosys_map dst;
+	size_t size;
+	int ret;
+
+	if (!(clip->x1 < clip->x2 && clip->y1 < clip->y2))
+		return 0;
+	if (!buffer || !info || !info->screen_buffer)
+		return 0;
+
+	size = buffer->gem->size;
+	if (size > info->fix.smem_len)
+		size = info->fix.smem_len;
+
+	mutex_lock(&helper->lock);
+	ret = drm_client_buffer_vmap_local(buffer, &dst);
+	if (!ret) {
+		iosys_map_memcpy_to(&dst, 0, info->screen_buffer, size);
+		drm_client_buffer_vunmap_local(buffer);
+	}
+	mutex_unlock(&helper->lock);
+	return ret;
+}
+
+static const struct drm_fb_helper_funcs nv_rs_drm_fbdev_helper_funcs = {
+	.fb_dirty = nv_rs_drm_fbdev_fb_dirty,
+};
+
+static int nv_rs_drm_fbdev_probe(struct drm_fb_helper *fb_helper,
+				 struct drm_fb_helper_surface_size *sizes)
+{
+	int ret = drm_fbdev_ttm_driver_fbdev_probe(fb_helper, sizes);
+
+	if (ret)
+		return ret;
+	fb_helper->funcs = &nv_rs_drm_fbdev_helper_funcs;
+	return 0;
+}
+#endif
+
 static struct drm_driver nv_rs_drm_driver = {
 	.driver_features           = DRIVER_GEM | DRIVER_RENDER |
 				     DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
@@ -5050,7 +5239,9 @@ static struct drm_driver nv_rs_drm_driver = {
 	.major                     = 1,
 	.minor                     = 0,
 	.patchlevel                = 0,
-#if defined(DRM_FBDEV_TTM_DRIVER_OPS)
+#if defined(NV_RS_DRM_FBDEV_FULL_DIRTY)
+	.fbdev_probe                = nv_rs_drm_fbdev_probe,
+#elif defined(DRM_FBDEV_TTM_DRIVER_OPS)
 	DRM_FBDEV_TTM_DRIVER_OPS,
 #endif
 };

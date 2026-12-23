@@ -19,6 +19,8 @@
 #include <linux/types.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
+#include "pci_adapter.h"
+#include "rmapi_node.h"
 
 struct nv_rs_retained_dma;
 
@@ -49,6 +51,8 @@ extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
+extern int nv_rs_modeset_query_gpu_caps_v2(u32 gpu_id,
+					   struct nv_rs_kms_gpu_caps *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
                                                u32 rg_line_num,
@@ -65,6 +69,9 @@ extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
                                   u64 *out_bar1_phys, u64 *out_cookie);
 extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
+extern int nv_rs_kepler_publish_vram(u32 gpu_id,
+                                     int (*read32)(void *cookie, u32 offset, u32 *value),
+                                     void *cookie, u64 *vram_user_last);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
@@ -738,6 +745,11 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
 		if (r->gpu_id != gpu_id)
 			continue;
+		/* A buffer parked without a client handle (module unload while a Kepler B1
+		 * quarantine stayed unresolved) has no client to free; only a confirmed GPU
+		 * quiesce can settle it. */
+		if (r->h_client == 0U)
+			continue;
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
 	}
@@ -946,6 +958,19 @@ EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 EXPORT_SYMBOL(nv_rs_modeset_sysmem_park);
 
+int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable);
+
+/* Kepler pre-GSP display (B1) fetches its pushbuffer / instance by host DMA and
+ * therefore needs PCI bus mastering, but the Kepler RM open is a pure refusal that
+ * never reaches the legacy bus-master enable (adapter_start.rs returns -95 before
+ * it). The modeset module holds a gpu_id, not an nv_rs_pci lease, so it asks the
+ * main module -- which owns the lease -- to toggle bus master here. The lease path
+ * applies the removed/suspend-revoked guards and serializes with p->access. */
+int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable)
+{
+	return nv_rs_rmapi_gpu_bus_master(gpu_id, enable);
+}
+
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops_form);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
@@ -959,6 +984,7 @@ EXPORT_SYMBOL(nv_rs_modeset_interface);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
+EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps_v2);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);
@@ -967,11 +993,13 @@ EXPORT_SYMBOL(nv_rs_modeset_vram_free);
 EXPORT_SYMBOL(nv_rs_modeset_vram_bar1_info);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
+EXPORT_SYMBOL(nv_rs_kepler_publish_vram);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
+EXPORT_SYMBOL(nv_rs_modeset_set_bus_master);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);

@@ -18,6 +18,9 @@ typedef uint64_t u64;
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
 #define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define pr_info_ratelimited(...) ((void)0)
+#define pr_debug(...) ((void)0)
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
 #define check_mul_overflow __builtin_mul_overflow
@@ -30,13 +33,13 @@ typedef uint64_t u64;
 #define NV_RS_GEM_NVKMS 0
 #define NV_RS_GEM_DMABUF 2
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
-struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
+struct drm_mode_fb_cmd2 { u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { int prepared; };
+struct nv_rs_kms_memory { int prepared; unsigned int block_linear, is_vidmem; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
 struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; u64 modifiers[8]; };
 struct drm_device { struct nv_rs_drm_device nv; };
@@ -157,12 +160,96 @@ class ImportedFramebufferTest(unittest.TestCase):
     def test_registration_and_plane_eligibility(self):
         source = DRIVER.read_text()
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
+                     definition(source, "static int nv_rs_fb_plane_size(", "\n}"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
+            subprocess.run([probe], cwd=directory, check=True)
+
+PLANE_SIZE_MOCK = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define DRM_MODE_FB_MODIFIERS 2
+#define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define check_mul_overflow __builtin_mul_overflow
+#define check_add_overflow __builtin_add_overflow
+#define NV_RS_GEM_NVKMS 0
+struct drm_mode_fb_cmd2 { u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
+struct nv_rs_kms_memory { unsigned int block_linear, is_vidmem; };
+struct nv_rs_gem_object { int kind; struct nv_rs_kms_memory *kms_mem; };
+'''
+PLANE_SIZE_CASES = r'''
+static void expect_size(const struct drm_mode_fb_cmd2 *cmd, unsigned int plane,
+                        const struct nv_rs_gem_object *gem, unsigned int height,
+                        u64 min_pitch, int want_rc, u64 want_size) {
+    u64 size = 0;
+    int rc = nv_rs_fb_plane_size(cmd, plane, gem, height, min_pitch, &size);
+    assert(rc == want_rc);
+    if (!rc)
+        assert(size == want_size);
+}
+int main(void) {
+    struct nv_rs_kms_memory linear_mem = { .block_linear = 0 };
+    struct nv_rs_kms_memory tiled_mem = { .block_linear = 1 };
+    struct nv_rs_gem_object linear_gem = { .kind = NV_RS_GEM_NVKMS, .kms_mem = &linear_mem };
+    struct nv_rs_gem_object tiled_gem = { .kind = NV_RS_GEM_NVKMS, .kms_mem = &tiled_mem };
+    struct drm_mode_fb_cmd2 cmd = { .height = 32, .pitches = {256}, .offsets = {0} };
+
+    cmd.flags = 0;
+    expect_size(&cmd, 0, &linear_gem, 32, 256, 0, 8192);
+
+    cmd.offsets[0] = 1024;
+    expect_size(&cmd, 0, &linear_gem, 32, 256, 0, 9216);
+    cmd.offsets[0] = 0;
+
+    /* Explicit linear modifier overrides a block-linear GEM allocation. */
+    cmd.flags = DRM_MODE_FB_MODIFIERS;
+    cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
+    expect_size(&cmd, 0, &tiled_gem, 32, 256, 0, 8192);
+
+    /* No modifier flag: follow the GEM allocation, h=4 (128 rows/block). */
+    cmd.flags = 0;
+    expect_size(&cmd, 0, &tiled_gem, 32, 256, 0, 32768);
+    expect_size(&cmd, 0, &tiled_gem, 129, 256, 0, 65536);
+
+    /* Explicit block-linear modifier selects tiled layout and blockh. */
+    cmd.flags = DRM_MODE_FB_MODIFIERS;
+    cmd.modifier[0] = 0x0300000000000004ULL;
+    cmd.offsets[0] = 512;
+    expect_size(&cmd, 0, &linear_gem, 32, 256, 0, 33280);
+    cmd.offsets[0] = 0;
+
+    /* blockh=0: 8 rows/block, so 129 rows needs 17 blocks of 4 columns. */
+    cmd.modifier[0] = 0x0300000000000000ULL;
+    expect_size(&cmd, 0, &linear_gem, 129, 256, 0, 34816);
+
+    /* Pitch is rounded up to whole 64-byte GOB columns. */
+    cmd.pitches[0] = 257;
+    expect_size(&cmd, 0, &linear_gem, 1, 257, 0, 2560);
+    cmd.modifier[0] = 0x0300000000000004ULL;
+    expect_size(&cmd, 0, &linear_gem, 1, 257, 0, 40960);
+    return 0;
+}
+'''
+
+
+class FramebufferPlaneSizeTest(unittest.TestCase):
+    def test_tiled_and_linear_footprints_with_offsets(self):
+        source = DRIVER.read_text()
+        plane_size = definition(source, "static int nv_rs_fb_plane_size(", "\n}")
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                           input="\n".join([PLANE_SIZE_MOCK, plane_size, PLANE_SIZE_CASES]),
+                           text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
 
 
