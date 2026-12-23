@@ -206,6 +206,61 @@ class Drain(unittest.TestCase):
                     self.assertEqual(got, packed.written[before:])
                     gpu.close()
 
+    def test_reboot_right_after_the_header_past_the_old_put_loses_nothing(self):
+        # the old `put` is in the middle of a record of the new log
+        packed, _ = self.rings()
+        gpu = self.gpu()
+        packed.record(0x1000, [])
+        packed.record(0x1000, [])
+        write_stream(self.path, [packed])
+        before, read, booted = len(packed.written), gpu.pread, []
+
+        def pread(n, off, exact=True):
+            if n == 8 and not booted:  # the first read after the header
+                booted.append(off)
+                packed.restart()
+                packed.record(0x2000, [1])
+                packed.record(0x2000, [2])
+                write_stream(self.path, [packed])
+            return read(n, off, exact)
+        gpu.pread = pread
+        self.assertEqual(gpu.poll(), [])
+        gpu.save_state()
+        self.assertFalse(os.path.exists(gpu.state_path))
+        recs, notes = parsed(gpu.poll())
+        self.assertEqual(([(ts, s, a) for _, ts, s, a in recs], notes), (packed.written[before:], []))
+        self.assertEqual(gpu.poll(), [])
+        gpu.close()
+
+    def test_a_lost_tail_is_read_once_more_and_nothing_is_logged_twice(self):
+        for more in (False, True):  # GSP-RM logs again before the second poll, or not
+            for packed in (True, False):
+                with self.subTest(more=more, packed=packed):
+                    ring = self.rings()[0 if packed else 1]
+                    site = ring.sites[0]
+                    gpu = self.gpu()
+                    gpu.saved = {}
+                    ring.record(site, [])
+                    write_stream(self.path, [ring])
+                    self.assertEqual(len(gpu.poll()), 1)
+                    ring.record(site, [])
+                    lo = ring.put
+                    ring.record(site, [])
+                    ring.poison(lo, ring.put)
+                    write_stream(self.path, [ring])
+                    self.assertEqual(gpu.poll(), [])
+                    want = [ring.written[1]]
+                    if more:
+                        ring.record(site, [])
+                        ring.record(site, [])
+                        want += ring.written[3 if packed else 4:]  # LibOS2: its predecessor is lost
+                        write_stream(self.path, [ring])
+                    recs, notes = parsed(gpu.poll())
+                    self.assertEqual([(ts, s, a) for _, ts, s, a in recs], want)
+                    self.assertEqual(len(notes), 1, notes)
+                    self.assertEqual(gpu.poll(), [])
+                    gpu.close()
+
     def test_slots_lapped_while_reading_are_skipped(self):
         packed, _ = self.rings()
         gpu = self.gpu()
@@ -546,6 +601,24 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual(e.exception.errno, errno.ELOOP)
             self.assertEqual(os.stat(target).st_mode & 0o777, 0o644)
 
+    def test_a_segment_is_not_compressed_through_a_link(self):
+        for zstd in {d.ZSTD, None}:
+            with self.subTest(zstd=zstd), tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch.object(d, "ZSTD", zstd):
+                root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "outside")
+                os.mkdir(root)
+                src = os.path.join(root, "gsp-1.log")
+                for path, text in ((src, "hello\n"), (outside, "keep\n")):
+                    with open(path, "w") as f:
+                        f.write(text)
+                ext = ".zst" if zstd else ".gz"
+                os.symlink(outside, d.compress_tmp(src, ext))
+                d.finish_leftovers(root)
+                with open(outside) as f:
+                    self.assertEqual(f.read(), "keep\n")
+                self.assertFalse(os.path.islink(src + ext))
+                self.assertEqual(list(tl.open_text(src + ext)), ["hello"])
+
     def test_symlinks_in_the_archive_are_neither_counted_nor_compressed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "outside")
@@ -586,6 +659,36 @@ class RotationBudget(unittest.TestCase):
                 left.kill()
                 left.wait()
             os.close(d.lock_root(root))
+
+    def test_a_gpu_whose_log_cannot_be_opened_does_not_stop_the_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, logs = os.path.join(tmp, "root"), []
+            for bdf in ("0000:01:00.0", "0000:02:00.0"):
+                os.makedirs(os.path.join(tmp, "debugfs", bdf))
+                write_stream(os.path.join(tmp, "debugfs", bdf, "gsp_logs"), [])
+                os.makedirs(os.path.join(root, "gsp", bdf))
+                logs.append(os.path.join(root, "gsp", bdf, "current.log"))
+            os.symlink(os.path.join(tmp, "outside"), logs[0])
+
+            def followed(path):
+                end = time.monotonic() + 20
+                while time.monotonic() < end and daemon.poll() is None:
+                    if os.path.exists(path) and os.path.getsize(path):
+                        return True
+                    time.sleep(0.01)
+                return False
+
+            daemon = subprocess.Popen([sys.executable, d.__file__, "--debugfs", os.path.join(tmp, "debugfs"), "--root", root,
+                                       "--fw", "", "--interval", "0.01"], stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertTrue(followed(logs[1]))
+                self.assertFalse(os.path.exists(os.path.join(tmp, "outside")))
+                os.unlink(logs[0])  # cleared by the operator
+                self.assertTrue(followed(logs[0]))
+            finally:
+                daemon.terminate()
+                err = daemon.communicate(timeout=20)[1]
+            self.assertEqual((daemon.returncode, err.count("0000:01:00.0: not followed")), (0, 1), err)
 
     def test_a_file_replaced_between_scans_is_a_new_gpu(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -213,6 +213,7 @@ class RingCursor:
 
     def __init__(self, seen=0):
         self.seen = seen
+        self.tail_lost = False  # the last `advance` could not decode the newest record
         self.by_site = collections.defaultdict(collections.Counter)
 
     def advance(self, q, put, floor, lost=None):
@@ -220,17 +221,18 @@ class RingCursor:
         them; `lost` is the stream header's count (0: a ring that never wrapped starts with a record at qword 0).
         A walk that stops early, at slots the driver filled with LOG_LOST_POISON for records GSP-RM overwrote
         before it copied them, resumes below the poison (their lower edge was an earlier `put`, so a record
-        boundary); the (lo, hi) qword spans it could not decode are returned, except the ring's oldest edge
-        when no record is known to begin there (its overwritten tail, or a start after losses)."""
+        boundary) and below a packed record that lost arguments; the (lo, hi) qword spans it could not decode are
+        returned, except the ring's oldest edge when no record is known to begin there (its overwritten tail, or a start after losses)."""
         if put < self.seen:  # the ring started over (GSP-RM booted again)
             self.seen = 0
         stop = max(self.seen, floor)
         skipped = stop - self.seen
         start = stop if stop == self.seen > 0 else 0 if stop == 0 and lost == 0 else None
-        self.seen = put
+        self.seen, self.tail_lost = put, False
         if put <= stop:
             return [], skipped, []
         recs, end, packed = walk(q, put, floor, stop, start)
+        self.tail_lost = end == put
         spans, hi = [], end
         while end > stop:
             lo = _poison_floor(q, end, stop)

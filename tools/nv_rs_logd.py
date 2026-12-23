@@ -23,8 +23,10 @@ of the mirror before we read them are reported. A live DMA ring (header size 64 
 host mirror) also drops the kernel's in-flight record allowance, because firmware can overwrite slots
 before it publishes `put`. The last `put` and the timestamp before it are checked every
 poll: a changed timestamp, or `put` going backwards, means GSP-RM booted again and the ring is read from its
-oldest record. They are kept in <root>/gsp/<bdf>/state.json, so a daemon restart resumes where it stopped
-instead of logging the mirror again (after a module reload or FLR it starts over the same way).
+oldest record. If the newest record cannot be decoded, the `put` may be that of the log before a boot: the ring
+is left for the next poll, once, since lost slots stay lost. The last `put` and timestamp are kept in
+<root>/gsp/<bdf>/state.json, so a daemon restart resumes where it stopped instead of logging the mirror
+again (after a module reload or FLR it starts over the same way).
 
 current.log rotates at --rotate-bytes to gsp-<UTC>.log.zst (zstd CLI) or .log.gz (gzip module). The
 compressed segments under --root are deleted oldest first while the root exceeds --budget-bytes; current
@@ -172,6 +174,8 @@ def compress(path):
     ext = ".zst" if ZSTD else ".gz"
     tmp, final = compress_tmp(path, ext), path + ext
     try:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)  # a link there would be written through
         if ZSTD:
             subprocess.run([ZSTD, "-q", "-f", path, "-o", tmp], check=True)
         else:
@@ -283,6 +287,7 @@ class Gpu:
             self.saved = {}
         self.fd = None
         self.cursors, self.lost, self.state = {}, {}, {}
+        self.held = set()  # rings whose newest record the last poll could not decode
 
     def close(self):
         self.segs.close()
@@ -371,16 +376,21 @@ class Gpu:
             if put_after < put or (lap < put and self.pread(8, last) != anchor):
                 continue  # GSP-RM booted again while we read; the next poll starts over
             q = lambda i: struct.unpack_from("<Q", data, 8 * (i - lo))[0] if lo <= i < put else 0
-            self.state[name] = [put, q(put - 1)]
+            done = [put, q(put - 1)]
             try:
                 # `lap` is at most the `put` this poll is committing: a later lap is charged on the next poll.
                 batch, skipped, spans = cur.advance(q, put, max(lo, lap), lost)
             except Exception as e:
                 log(f"{self.path}: decode error in ring {name} (stream offset {ring_off}, qwords {seen}..{put}): {e!r}")
                 traceback.print_exc(file=sys.stderr)
-                cur.seen = put
+                self.state[name] = done
                 notes.append(f"{name} # decode error over qwords {seen}..{put}: {e!r}")
                 continue
+            if cur.tail_lost and name not in self.held:
+                self.held.add(name)
+                continue  # nothing of it was logged or saved, so the next poll reads the same qwords again
+            self.held.discard(name)
+            self.state[name] = done
             if skipped:
                 notes.append(f"{name} # {skipped} qwords overwritten in the host mirror before this daemon read them")
             for a, b in spans:
@@ -514,7 +524,7 @@ def main():
     finish_leftovers(a.root)
     budget()
     trace = TraceRecorder(os.path.join(a.root, "trace"), a.trace_split_bytes, budget, (lock,)) if a.trace else None
-    gpus = {}
+    gpus, refused = {}, {}
     debugfs_ok = None
     try:
         while not stop:
@@ -542,7 +552,15 @@ def main():
                 if bdf in gpus:
                     continue
                 out = os.path.join(a.root, "gsp", bdf)
-                gpus[bdf] = Gpu(bdf, path, out, Segments(out, "gsp", a.rotate_bytes, budget, budget), show, guess, ino)
+                try:
+                    segs = Segments(out, "gsp", a.rotate_bytes, budget, budget)
+                except OSError as e:  # the other GPUs go on; tried again at each scan
+                    if refused.get(bdf) != str(e):
+                        log(f"{bdf}: not followed: {e}")
+                    refused[bdf] = str(e)
+                    continue
+                refused.pop(bdf, None)
+                gpus[bdf] = Gpu(bdf, path, out, segs, show, guess, ino)
                 log(f"{bdf}: following {path}")
                 gpus[bdf].segs.write([f"{iso_ns(time.time_ns())} {time.monotonic_ns()} - - # following {path}"])
                 appeared = True
