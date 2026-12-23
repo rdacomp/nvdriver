@@ -2750,8 +2750,7 @@ impl<T: PartialEq + 'static> PartialEq for VbiosTableRef<T> {
                     with_table: fb,
                 },
             ) => a == b && core::ptr::fn_addr_eq(*fa, *fb),
-            (live @ Self::Live { .. }, Self::Static(s))
-            | (Self::Static(s), live @ Self::Live { .. }) => live.with_table(|t| t == Some(*s)),
+            _ => false,
         }
     }
 }
@@ -2911,11 +2910,7 @@ pub fn read_prom_vbios_thermal_channel_into(
 
         // Provider min/max bounds (`_nv016161rm`); `offset_sw_fxp` comes from BAR0
         // (`0x2_04a0` / `0x2_06f8`, `_nv058977rm`) rather than VBIOS.
-        let (min_temp_fxp, max_temp_fxp) = if dev_prov_idx == 0 {
-            (-40 << 8, 135 << 8)
-        } else {
-            (-256 << 8, 0xfff8)
-        };
+        let (min_temp_fxp, max_temp_fxp) = raw_provider_temp_bounds(dev_prov_idx);
 
         out.channel_mask |= 1u32 << idx;
         let e = &mut out.entries[idx];
@@ -2982,11 +2977,12 @@ pub fn read_prom_vbios_thermal_channel_into(
                     0,
                 ) as i16;
                 let e = &mut out.entries[ch_idx];
+                let (raw_min, raw_max) = raw_provider_temp_bounds(e.therm_dev_prov_idx);
                 e.scaling_supported = 1;
                 e.scaling = scaling;
                 e.offset_hw_fxp = i32::from(offset_hw);
-                e.min_temp_fxp = apply_channel_hw_scaling(e.min_temp_fxp, scaling, offset_hw);
-                e.max_temp_fxp = apply_channel_hw_scaling(e.max_temp_fxp, scaling, offset_hw);
+                e.min_temp_fxp = apply_channel_hw_scaling(raw_min, scaling, offset_hw);
+                e.max_temp_fxp = apply_channel_hw_scaling(raw_max, scaling, offset_hw);
             }
         }
     }
@@ -2998,6 +2994,15 @@ pub fn read_prom_vbios_thermal_channel_into(
         }
     }
     true
+}
+
+/// Provider raw min/max FXP bounds (`_nv016161rm`) before any `0x4c` adjustment scaling.
+const fn raw_provider_temp_bounds(dev_prov_idx: u8) -> (i32, i32) {
+    if dev_prov_idx == 0 {
+        (-40 << 8, 135 << 8)
+    } else {
+        (-256 << 8, 0xfff8)
+    }
 }
 
 /// 0x20808536 `_nv058643rm` (`NV2080_CTRL_CMD_THERMAL_DEVICE_GET_INFO`, 1812 bytes) served from
@@ -10478,5 +10483,63 @@ mod tests {
         .expect("readable nonzero offset must be retained");
         assert_eq!(nonzero_offset_only.channel_offset_sw_fxp(1), Some(0x0b00));
         assert!(ThermalEventRegs::read_with(|_| None).is_none());
+
+        // Duplicate `0x4c` adjustment rows for the same `ch_idx` overwrite `(scaling, offset_hw)`
+        // and apply the final scaling once to raw provider bounds rather than compounding them.
+        let mut dup_adj = c_fail;
+        dup_adj[0x1ec] = 1;
+        dup_adj[0x1ed] = 0;
+        dup_adj[0x1ee..0x1f4].copy_from_slice(&[b'P', 0x02, 0x50, 0x00, 0xee, 0x02]);
+        let mut dup_csum = 0u8;
+        for b in &dup_adj[0x1e2..0x1ee] {
+            dup_csum = dup_csum.wrapping_add(*b);
+        }
+        dup_adj[0x1ed] = dup_csum.wrapping_neg();
+        dup_adj[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0x0000_0480u32.to_le_bytes());
+        dup_adj[0x480..0x484].copy_from_slice(&[0x10, 0x04, 0x05, 0x02]);
+        dup_adj[0x484..0x489].copy_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x00]); // scale=0x200
+        dup_adj[0x489..0x48e].copy_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x01]); // offset_hw=+0x100
+        let mut dup_ch = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            |addr| {
+                let idx = usize::try_from(addr.saturating_sub(PROM_BASE)).unwrap_or(usize::MAX);
+                if idx + 4 <= dup_adj.len() {
+                    u32::from_le_bytes([
+                        dup_adj[idx],
+                        dup_adj[idx + 1],
+                        dup_adj[idx + 2],
+                        dup_adj[idx + 3],
+                    ])
+                } else {
+                    0
+                }
+            },
+            &mut dup_ch
+        ));
+        assert_eq!(dup_ch.entries[0].scaling, 0x0200);
+        assert_eq!(dup_ch.entries[0].offset_hw_fxp, 0x0100);
+        assert_eq!(dup_ch.entries[0].min_temp_fxp, (-40 * 2 + 1) << 8);
+        assert_eq!(dup_ch.entries[0].max_temp_fxp, (135 * 2 + 1) << 8);
+
+        // Mixed Static/Live VbiosTableRef comparisons stay consistently non-equal for Eq transitivity.
+        fn live_provider_a(_: u32, cb: &mut dyn FnMut(Option<&VbiosThermalChannel>)) {
+            cb(Some(&VbiosThermalChannel::EMPTY));
+        }
+        fn live_provider_b(_: u32, cb: &mut dyn FnMut(Option<&VbiosThermalChannel>)) {
+            cb(Some(&VbiosThermalChannel::EMPTY));
+        }
+        let static_ref = VbiosTableRef::Static(&VbiosThermalChannel::EMPTY);
+        let live_a = VbiosTableRef::Live {
+            gpu_id: 0,
+            with_table: live_provider_a,
+        };
+        let live_b = VbiosTableRef::Live {
+            gpu_id: 1,
+            with_table: live_provider_b,
+        };
+        assert_ne!(live_a, static_ref);
+        assert_ne!(static_ref, live_b);
+        assert_ne!(live_a, live_b);
+        assert_eq!(live_a, live_a);
     }
 }
