@@ -914,7 +914,7 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
-MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397; also parks a GP102 Boost 3.0 runtime at the VBIOS P8 minimum clocks: 139 MHz core (278 MHz GPC2CLK), 1088 MHz XBAR/SYS, 405 MHz MCLK, stock P8 host-divider step and 650 mV rail when the evaluated V/F guard accepts it (693.75 mV boot rail floor), GP102 BLCG/SLCG clock gating loaded, with idle_pcie_gen=1 the PCIe link at Gen1, ~17.1-17.4 W on GTX 1080 Ti, with or without a held CUDA boost owner)");
+MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397; also parks a GP102 Boost 3.0 runtime at the VBIOS P8 minimum clocks: 139 MHz core (278 MHz GPC2CLK), 1088 MHz XBAR/SYS, 405 MHz MCLK, stock P8 host-divider step and 650 mV rail only when the evaluated V/F guard accepts it (the nominal-video guard refuses that step on GTX 1080 Ti, which keeps its 693.75 mV boot rail and reaches ~17.8 W idle), GP102 BLCG/SLCG clock gating loaded, with idle_pcie_gen=1 the PCIe link at Gen1, with or without a held CUDA boost owner)");
 bool nv_rs_idle_pstate(void) { return READ_ONCE(idle_pstate); }
 static unsigned int idle_pstate_delay_s = 5;
 module_param(idle_pstate_delay_s, uint, 0644);
@@ -3365,7 +3365,10 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
-        if (p0_rc)
+        if (p0_rc == -121)
+            pr_err("nvidia_rs: idle PCIe link-speed restore incomplete (%d) during removal; per-GPU target dropped without a durable recovery record\n",
+                   p0_rc);
+        else if (p0_rc)
             pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until the same die rebinds and restores, completes a verified cold reset, or host reboot\n",
                    p0_rc);
     }

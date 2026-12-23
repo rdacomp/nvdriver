@@ -2598,10 +2598,12 @@ impl LiveEngine {
     }
 
     /// Clears `mask & !self.hbm_sched_held()` in `NV_PFIFO_SCHED_DISABLE` (`0x2630`) during
-    /// engine deactivation. Any runlist bits in `mask` that cannot be cleared only because of
-    /// HBM's unknown-clock guard (not yet in HBM's `sched_pause_mask`, and not genuinely
-    /// pre-disabled in RC's `pending_sched_orig_mask`) are handed off to HBM's
-    /// `sched_pause_mask` so HBM baseline recovery restores them after this engine retires.
+    /// engine deactivation and confirms the cleared bits with a bus flush and readback. Any
+    /// runlist bits in `mask` that cannot be cleared only because of HBM's unknown-clock guard
+    /// (not yet in HBM's `sched_pause_mask`, and not genuinely pre-disabled in RC's
+    /// `pending_sched_orig_mask`) are handed off to HBM's `sched_pause_mask` so HBM baseline
+    /// recovery restores them after this engine retires. A failed write, flush or readback
+    /// returns false so callers keep their restoration hold.
     fn clear_sched_disable_mask(&self, mask: u32) -> bool {
         let hbm_held = self.hbm_sched_held();
         let hbm_owned = self.hbm_sched_pause_owned();
@@ -2620,9 +2622,18 @@ impl LiveEngine {
             return true;
         }
         match self.pci_read32_checked(SCHED_DISABLE_REG) {
-            Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => self
-                .pci_write32_checked(SCHED_DISABLE_REG, sched & !clear_mask)
-                .is_ok(),
+            Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => {
+                if self
+                    .pci_write32_checked(SCHED_DISABLE_REG, sched & !clear_mask)
+                    .is_err()
+                {
+                    return false;
+                }
+                self.flush_bus_checked().is_ok()
+                    && self
+                        .read_pri_register(SCHED_DISABLE_REG as u32)
+                        .is_some_and(|after| after & clear_mask == 0)
+            }
             _ => false,
         }
     }
@@ -28906,6 +28917,30 @@ mod tests {
         Engine::channel_retired(&mut eng, 74, 12);
         assert_eq!(eng.encoder_sched_hold_mask, 0);
         assert_eq!(mock.with(|m| m.sched_disabled), 0);
+    }
+
+    #[test]
+    fn failed_sched_disable_clear_readback_keeps_the_encoder_hold() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        let rl_bit = 1 << 2;
+        mock.with(|m| m.sched_disabled = rl_bit);
+        eng.record_encoder_sched_hold(9, rl_bit);
+        // The SCHED_DISABLE write succeeds but the readback still shows the bit
+        // set, so the hold must remain recorded for a later retry.
+        mock.with(|m| {
+            m.read_seq
+                .insert(SCHED_DISABLE_REG, [rl_bit, rl_bit].into());
+        });
+        Engine::channel_retired(&mut eng, 74, 9);
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+
+        Engine::channel_retired(&mut eng, 74, 9);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+        eng.clear_and_free();
     }
 
     #[test]

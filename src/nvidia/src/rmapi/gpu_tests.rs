@@ -13504,10 +13504,10 @@ fn p106_power_limit_request_survives_fallback_and_reset_clears_override() {
     );
 }
 
-/// GTX 1080 Ti (GP102, 10de:1b06) power policy envelope: min 125 W, default and enforced max
-/// 250 W. Out-of-range `-pl` requests (< 125 W or > 250 W) are rejected cleanly and
-/// `power.limit` (0x2080a61d), `enforced.power.limit` (0x2080a61f), and control (0x2080a61a)
-/// stay truthful and in sync.
+/// GTX 1080 Ti (GP102, 10de:1b06) power policy envelope: min 125 W, default 250 W,
+/// and VBIOS table max 300 W. Out-of-range `-pl` requests (< 125 W or > 300 W) are rejected
+/// cleanly and `power.limit` (0x2080a61d), `enforced.power.limit` (0x2080a61f), and
+/// control (0x2080a61a) stay truthful and in sync.
 #[test]
 fn gp102_gtx1080ti_power_limits_are_125_to_300_w_and_reject_out_of_range() {
     let limits = |sub: &mut Gp100Subdevice| {

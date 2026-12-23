@@ -47,7 +47,6 @@ const RETAINED_GSP_CLOSE_OWNER: u64 = u64::MAX - 1;
 // (AGENTS.md section 4). New callers use these; do not re-declare them inside a function.
 #[cfg(not(test))]
 unsafe extern "C" {
-    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_hwmon_update_gp10x_telemetry(gpu_id: u32, power_mw: u32, volt_uv: u32, gpc_mhz: u32);
     fn nv_rs_hwmon_invalidate_gp10x_volt(gpu_id: u32);
 }

@@ -1798,7 +1798,7 @@ static void test_fan_pwm_and_rpm_channels(void)
     mock_set_hwmon_poll_ms(500);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     nv_rs_hwmon_unregister_dev(&mock_dev_other);
-
+}
 
 static void test_fan_curve_summary(void)
 {

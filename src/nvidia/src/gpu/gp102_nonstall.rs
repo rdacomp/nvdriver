@@ -419,6 +419,11 @@ pub fn rearm_stall(
             owned_nonstall
         };
         clear_owned(io, nonstall, owned_stall);
+        if io.failed() {
+            // The compensating clear did not reach BAR0: keep the rearm
+            // obligation so the caller restores the parked state and retries.
+            return false;
+        }
     }
     true
 }

@@ -98,6 +98,16 @@ a new entry starts at SD-26.
 
 ---
 
+### SD-74 — At most four asynchronous PMU requests are outstanding at once
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv052461rm`, `_nv028648rm`, `_nv028644rm`) keeps a request-table entry per sequence id (64 slots): an asynchronous post reserves its request memory until the matching reply retires it, and another request can use any free sequence id.
+- **nvdriver**: `Transport` (`pmu_fbq`) tracks outstanding asynchronous requests (`request[0] & 3` 2 or 3) in a compact four-entry `async_slots` table. When all four slots are in use, a fifth asynchronous request returns `NO_MEMORY` (`0x1a`) before allocating a sequence or publishing a doorbell, so no command memory or sequence is held. Synchronous requests and the retired-reply record (`async_status`/`async_status_valid`) still cover all 64 sequence ids.
+- **Why**: a fixed four-entry table avoids a second 64-entry per-sequence slot array (and its in-place initializer) in the kernel transport while covering every current caller; the LPWR load and the video-client clock updates keep at most a few requests in flight before the next synchronous handshake.
+- **Stock's likely reason**: guess: stock's single per-sequence request table is shared by the synchronous and asynchronous command paths, so it needs no separate outstanding-request limit.
+- **Suspect it when**: a fifth asynchronous PMU request is attempted before an earlier async reply retires and `Transport::execute*` returns `NO_MEMORY` (`0x1a`) with no command published (`last_execute_published` false). Retire earlier async replies or keep at most four asynchronous requests in flight.
+- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`ASYNC_SLOTS`, comment `stock divergence SD-74`).
+- **Status**: Open.
+
 ### SD-67: the GV100 memory idle counter also counts PCIe activity
 
 - **Stock:** the memory counter has mask `0x80` (FB) in a V100 trace of stock (`0x10a544`).
@@ -168,10 +178,10 @@ a new entry starts at SD-26.
 ### SD-57 — The GP102 P8 host-divider/650 mV step is gated by the nominal-video V/F guard
 
 - **Stock**: 580.95.05 (and 580.178.04) P8 transition writes host divider `0x137270` `0x87100003` -> `0x87100006` and selects the stock 650.0 mV logic rail (VID duty `0x38`); a stock P8 BAR0 capture has both `[A]`/`[O]` (`docs/FIELD-REPORT-gtx-1080ti-gp102.md`, 2026-12-21 follow-up). Stock's P8 also updates the video/display domain through its PMU/PERF VFE state.
-- **nvdriver**: `p8_host_divider_operating_point` evaluates the V/F guard with the video domain at its **nominal** P8 clock (not an assumed halved clock), and accepts the stock 650 mV rail only when the combined GPC/non-GPC floor fits under it. `enter_deep_idle` then writes `0x137270` and applies the rail with the VOLT `0x0e` fn `0x05`/`0x02` requests. On the GTX 1080 Ti the video 1080 MHz V/F point equals the boot rail (693.75 mV), so the guard refuses the 650 mV step and the deep park stays at 693.75 mV; boards whose nominal-video point fits the stock rail still apply it.
+- **nvdriver**: `p8_host_divider_operating_point` evaluates the V/F guard with the video domain at its **nominal** P8 clock (not an assumed halved clock), and accepts the stock 650 mV rail only when the combined GPC/non-GPC floor fits under it. `enter_deep_idle` then writes `0x137270` and applies the rail with the VOLT `0x0e` fn `0x05`/`0x02` requests. The divider guard and host-divider step run only on GP102 (`deep_idle_divider` is initialized only for GP102; GP107 does not evaluate it on this path). On the GTX 1080 Ti the video 1080 MHz V/F point equals the boot rail (693.75 mV), so the guard refuses the 650 mV step and the deep park stays at 693.75 mV; boards whose nominal-video point fits the stock rail still apply it.
 - **Why**: The divider register is internal clock domain 8 (`_nv020462rm`) while the VBIOS video V/F program is domain 7 (`0x13726c`), and the physical routing is not measurable on this board (NVD NAFLL `0x136658` reads as a PRI error). Stock reaches 650 mV because its P8 transition also lowers video through the PMU/PERF VFE path the signed runtime does not carry; lowering our rail on the unproven assumption that the divider halves the video clock could run the video domain below its V/F requirement.
 - **Stock's likely reason**: Guess: stock's P8 PERF/VFE state lowers the video/display domain before selecting the `+0x154c` 650 mV rail record.
-- **Suspect it when**: GP102/GP107 deep idle stays at the boot rail and notes `4c4702e6`/`02e7` are absent while a stock P8 BAR0 dump has `0x137270 = 0x87100006` and VID duty `0x38`; or a board whose nominal-video V/F point is below the stock rail should apply the step but does not.
+- **Suspect it when**: GP102 deep idle stays at the boot rail and notes `4c4702e6`/`02e7` are absent while a stock P8 BAR0 dump has `0x137270 = 0x87100006` and VID duty `0x38`; or a GP102 board whose nominal-video V/F point is below the stock rail should apply the step but does not. GP107 does not run this divider guard (its idle path has no `deep_idle_divider`), so the absence of these notes there is expected.
 - **Code**: `src/nvidia/src/gpu/gp107_clock_transition.rs` (`p8_host_divider_operating_point`, comment `stock divergence SD-57`), `src/nvidia/kernel/gp107_pmu.rs` (`deep_idle_divider`, `enter_deep_idle`, `restore_gp102`).
 - **Status**: Open. A future REA-verified video-clock path that proves the divider lowers the video domain could re-enable the stock 650 mV step.
 
@@ -491,7 +501,7 @@ a new entry starts at SD-26.
 ### SD-64 — The compact PEX link-speed helper omits the `_nv017105` XV_0 force/restore and `gpu_4de5` write
 
 - **Stock**: 580.178.04 `_nv017105` link-speed sequence forces and restores the `NV_XVE_PRIV_XV_0` bits 7/8 controls around the link change and writes `0x137450 = 3` when `gpu_4de5` is present.
-- **nvdriver**: `PcieBifState::force_link_speed_with_pex` drives `NV_XVE_LINK_SPEED_CONTROL` bit 2 (hold) and the `NV_XVE_PEX_LINK_CONTROL` training protocol, and restores the control word on every path, but omits the `NV_XVE_PRIV_XV_0` bits 7/8 force/restore and the `0x137450 = 3` write.
+- **nvdriver**: `PcieBifState::force_link_speed_with_pex` drives `NV_XVE_LINK_SPEED_CONTROL` bit 2 (hold) and the `NV_XVE_PEX_LINK_CONTROL` training protocol and attempts to restore the control word on every path, but omits the `NV_XVE_PRIV_XV_0` bits 7/8 force/restore and the `0x137450 = 3` write. Restoration is not a guarantee: a failed restore write returns its error and leaves bit 2 set, the override caller retries clearing it once, and a retry that still fails is reported as `PcieOverrideError::LinkSpeedControl` with the hold pending for the next call to clear before touching the link.
 - **Why**: The XV_0 controls are already at the required setting on the target board and this compact helper has no BIF policy callbacks to restore them; `gpu_4de5` is absent on the path that calls it.
 - **Stock's likely reason**: The full load-time `_nv017105` sequence owns BIF policy callbacks and the `pGPU->gpu_4de5` gate, while a standalone link override has neither.
 - **Suspect it when**: A link-speed override fails to train or leaves the link at the previous generation on a board whose XV_0 controls are not already set or whose `gpu_4de5` state differs; bring-up note `0x4c47028c` reports `before/target/after`.

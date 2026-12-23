@@ -125,6 +125,8 @@ pub const STATUS_PRESET: u8 = 0x1b;
 /// Outstanding asynchronous requests tracked at once.  Stock's request table
 /// has one entry per sequence; the LPWR load and the clock-client updates
 /// keep at most a few in flight before the next synchronous handshake.
+/// A fifth outstanding async request is refused with `NO_MEMORY` before
+/// publication (stock divergence SD-74).
 const ASYNC_SLOTS: usize = 4;
 /// Packing of an `async_slots` entry: bits 25..32 hold `sequence + 1`
 /// (zero marks a free slot), bit 24 selects the low-priority queue, bits

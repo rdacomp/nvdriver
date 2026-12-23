@@ -93,6 +93,39 @@ impl<F: FnOnce(&mut Mock)> Bar0 for RacingBar0<F> {
     }
 }
 
+struct ClearFailBar0<'a> {
+    mock: Mock,
+    state: &'a core::cell::Cell<RearmState>,
+    failed: bool,
+}
+
+impl Bar0 for ClearFailBar0<'_> {
+    fn rd(&mut self, a: u32) -> u32 {
+        if self.failed {
+            u32::MAX
+        } else {
+            self.mock.rd(a)
+        }
+    }
+    fn wr(&mut self, a: u32, v: u32) {
+        if a == PMC_INTR_EN_SET_STALL {
+            let mut state = self.state.get();
+            state.tripped = true;
+            self.state.set(state);
+            self.mock.wr(a, v);
+            return;
+        }
+        if a == PMC_INTR_EN_CLEAR_NONSTALL || a == PMC_INTR_EN_CLEAR_STALL {
+            self.failed = true;
+            return;
+        }
+        self.mock.wr(a, v);
+    }
+    fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
 fn routing() -> Routing {
     let t = ptop();
     Routing::from_ptop(|i| t[i as usize], GP102_CE_PRESENT)
@@ -568,6 +601,91 @@ fn rearm_stall_clears_owned_enables_when_tripped_flips_before_write() {
     assert_eq!(
         io.mock.writes.last().copied(),
         Some((PMC_INTR_EN_CLEAR_STALL, owned_stall))
+    );
+}
+
+#[test]
+fn rearm_stall_keeps_the_parked_obligation_when_the_compensating_clear_fails() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+        stall_off: false,
+    });
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
+    mock.set(PMC_INTR_EN_STALL, owned_stall);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = ClearFailBar0 {
+        mock,
+        state: &state,
+        failed: false,
+    };
+    let mut unparked = false;
+    assert!(!rearm_stall(
+        &mut io,
+        owned_nonstall,
+        owned_stall,
+        || state.get(),
+        || unparked = true,
+    ));
+    assert!(
+        unparked,
+        "the enable write was issued before the trip was observed"
+    );
+    assert!(io.failed(), "the compensating clear did not reach BAR0");
+    assert_eq!(
+        io.mock.rd(PMC_INTR_EN_STALL) & owned_stall,
+        owned_stall,
+        "the owned stall enable is still set"
+    );
+}
+
+#[test]
+fn recheck_parked_stall_restores_parked_when_the_compensating_clear_fails() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+        stall_off: false,
+    });
+    let parked = core::cell::Cell::new(true);
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
+    mock.set(PMC_INTR_EN_STALL, 0);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = ClearFailBar0 {
+        mock,
+        state: &state,
+        failed: false,
+    };
+    let mut last = None;
+    assert_eq!(
+        recheck_parked_stall(
+            &mut io,
+            owned_nonstall,
+            owned_stall,
+            &mut last,
+            5_000_000_000,
+            || ParkedStallState {
+                rearm: state.get(),
+                parked: parked.get(),
+                deferred: false,
+                pending: false,
+            },
+            |value| parked.set(value),
+        ),
+        ParkedRecheck::StillPending
+    );
+    assert!(
+        parked.get(),
+        "a failed compensating clear keeps the stall parked"
     );
 }
 

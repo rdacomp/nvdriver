@@ -1003,9 +1003,20 @@ impl EffectiveCurve {
 /// is still rising there is sampled through [`stock_sample_limit_c`].
 const MAX_SAMPLE_C: i32 = 120;
 
-/// First integer °C at or above [`MAX_SAMPLE_C`] where VBIOS PWM and RPM both do not
-/// rise over the next degree. `None` when they are still rising at the last integer
-/// degree the policy temperature field can encode.
+/// Whether both VBIOS upper slopes have stopped rising, either because the
+/// upper slope is zero or because the evaluated curve reached its cooler
+/// maximum. Adjacent integer evaluations can tie on a slowly rising fixed-point
+/// slope long before the curve actually saturates.
+fn stock_curve_saturated(vbios: &EffectiveCurve, temp_24_8: i32) -> bool {
+    (vbios.pwm_slope1_8_24 == 0
+        || vbios.eval_pwm_16_16(temp_24_8) >= pct_to_ufxp16_16(vbios.pwm_max_pct))
+        && (vbios.rpm_slope1_24_8 == 0 || vbios.eval_rpm(temp_24_8) >= u32::from(vbios.rpm_max))
+}
+
+/// First integer °C at or above [`MAX_SAMPLE_C`] where VBIOS PWM and RPM have
+/// both saturated (upper slope zero or cooler maximum reached). `None` when a
+/// curve is still rising at the last integer degree the policy temperature
+/// field can encode.
 fn stock_sample_limit_c(vbios: &EffectiveCurve) -> Option<i32> {
     let max_c = sfxp11_5_to_24_8(i16::MAX) >> 8;
     let mut c = MAX_SAMPLE_C;
@@ -1013,11 +1024,7 @@ fn stock_sample_limit_c(vbios: &EffectiveCurve) -> Option<i32> {
         if c >= max_c {
             return None;
         }
-        let t = c << 8;
-        let next = (c + 1) << 8;
-        if vbios.eval_pwm_16_16(next) <= vbios.eval_pwm_16_16(t)
-            && vbios.eval_rpm(next) <= vbios.eval_rpm(t)
-        {
+        if stock_curve_saturated(vbios, c << 8) {
             return Some(c);
         }
         c += 1;
@@ -2473,14 +2480,7 @@ mod tests {
         // slope keeps climbing past the last knot.
         let mut limit_c = MAX_SAMPLE_C;
         let temp_encode_max_c = sfxp11_5_to_24_8(i16::MAX) >> 8;
-        loop {
-            let t = limit_c << 8;
-            let next = (limit_c + 1) << 8;
-            if vbios.eval_pwm_16_16(next) <= vbios.eval_pwm_16_16(t)
-                && vbios.eval_rpm(next) <= vbios.eval_rpm(t)
-            {
-                break;
-            }
+        while !stock_curve_saturated(&vbios, limit_c << 8) {
             limit_c += 1;
             assert!(
                 limit_c < temp_encode_max_c,
@@ -2954,6 +2954,63 @@ mod tests {
         let mut covered = tables;
         assert!(covered.apply_custom_curve(&covers));
         assert_dominates_vbios_and_user(&tables, &covers);
+    }
+
+    #[test]
+    fn rounded_rpm_plateau_does_not_end_the_stock_fit_horizon() {
+        // Accepted stock knots 50/60/70 °C with PWM 50/50/50 % and RPM
+        // 1505/1505/1506, cooler 1000..=2000 RPM: the upper RPM slope is 26,
+        // so adjacent integer evaluations tie at 1511 RPM for 120 and 121 °C
+        // while the curve is still rising (1512 at 129 °C). The fit horizon
+        // must stay open rather than truncating at 120 °C and returning a
+        // constant 1511 RPM that undercuts stock at 129 °C.
+        let mut cooler_tbl = std::vec::Vec::from(OUR_VBIOS_COOLER_TABLE);
+        cooler_tbl[4 + 0x0e..4 + 0x10].copy_from_slice(&1000u16.to_le_bytes());
+        cooler_tbl[4 + 0x10..4 + 0x12].copy_from_slice(&2000u16.to_le_bytes());
+        let mut policy_tbl = std::vec::Vec::from(OUR_VBIOS_POLICY_TABLE);
+        policy_tbl[5 + 0x11..5 + 0x14].copy_from_slice(&[50, 50, 50]);
+        for (off, rpm) in [(0x17, 1505u16), (0x1b, 1505), (0x1f, 1506)] {
+            policy_tbl[5 + off..5 + off + 2].copy_from_slice(&rpm.to_le_bytes());
+        }
+        for (off, c) in [(0x15, 50i16), (0x19, 60i16), (0x1d, 70i16)] {
+            policy_tbl[5 + off..5 + off + 2].copy_from_slice(&(c * 32).to_le_bytes());
+        }
+        let rom = build_synthetic_rom(&cooler_tbl, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let mut tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        let vbios = tables.vbios_curve();
+        assert_eq!(vbios.eval_rpm(120 << 8), 1511);
+        assert_eq!(vbios.eval_rpm(121 << 8), 1511);
+        assert_eq!(vbios.eval_rpm(129 << 8), 1512);
+        assert_eq!(stock_sample_limit_c(&vbios), None);
+
+        let curve = FanCurve::parse("0:51,105:51").unwrap();
+        assert!(
+            !tables.apply_custom_curve(&curve),
+            "the fit refuses instead of truncating on a still-rising plateau"
+        );
+        assert!(!tables.effective_curve().is_custom);
+
+        // Zero upper RPM slope saturates at the horizon even below the cooler
+        // maximum; only the clamp still rises past it.
+        policy_tbl[5 + 0x1f..5 + 0x21].copy_from_slice(&1505u16.to_le_bytes());
+        let rom = build_synthetic_rom(&cooler_tbl, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let flat = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        assert_eq!(
+            stock_sample_limit_c(&flat.vbios_curve()),
+            Some(MAX_SAMPLE_C)
+        );
     }
 
     #[test]
