@@ -578,14 +578,25 @@ pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<
     }
 
     let pptr = adjust_prom_ptr(pp_raw, image0_end, expansion_delta)?;
-    if pptr + 38 > PROM_BYTES {
+    if pptr.checked_add(4)? > PROM_BYTES {
         return None;
     }
     let ver = prom_u8(&mut rd32, pptr);
     let hsz = u32::from(prom_u8(&mut rd32, pptr + 1));
     let esz = u32::from(prom_u8(&mut rd32, pptr + 2));
     let cnt = u32::from(prom_u8(&mut rd32, pptr + 3));
-    if ver != 0x30 || hsz < 38 || esz < 46 || cnt == 0 {
+    // Match the shared Power Policy 3.x decoder used by the Boost 3.0 governor:
+    // the header must cover `tgpPolicyIdx` (+0x0a) and each entry must hold the
+    // 14-byte TGP limit prefix. Shorter tables (e.g. 32-byte headers on other
+    // boards) are valid and must not make reported limits diverge from those
+    // enforced by the governor.
+    if ver != 0x30
+        || hsz <= 0x0a
+        || esz < 14
+        || cnt == 0
+        || cnt > 32
+        || pptr.checked_add(hsz)? > PROM_BYTES
+    {
         return None;
     }
     let entries_end = pptr.checked_add(hsz)?.checked_add(cnt.checked_mul(esz)?)?;
@@ -7249,47 +7260,48 @@ mod tests {
 
     #[test]
     fn read_prom_vbios_power_limits_parses_gp102_table_with_table_max() {
-        let build_rom = |min_mw: u32, rated_mw: u32, max_mw: u32, ver: u8| -> [u8; 0x3000] {
-            let mut rom = [0u8; 0x3000];
-            // Image 0 (0x1000) + UEFI Image 1 (0x0800) to exercise expansion-ROM pointer adjustment.
-            rom[0] = 0x55;
-            rom[1] = 0xaa;
-            rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
-            rom[0x40..0x44].copy_from_slice(b"PCIR");
-            rom[0x50..0x52].copy_from_slice(&8u16.to_le_bytes());
-            rom[0x1000] = 0x55;
-            rom[0x1001] = 0xaa;
-            rom[0x1018..0x101a].copy_from_slice(&0x0040u16.to_le_bytes());
-            rom[0x1040..0x1044].copy_from_slice(b"PCIR");
-            rom[0x1050..0x1052].copy_from_slice(&4u16.to_le_bytes());
-            rom[0x1054] = 0x03;
-            rom[0x1055] = 0x80;
+        let build_rom =
+            |min_mw: u32, rated_mw: u32, max_mw: u32, ver: u8, hsz: u8, esz: u8| -> [u8; 0x3000] {
+                let mut rom = [0u8; 0x3000];
+                // Image 0 (0x1000) + UEFI Image 1 (0x0800) to exercise expansion-ROM pointer adjustment.
+                rom[0] = 0x55;
+                rom[1] = 0xaa;
+                rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+                rom[0x40..0x44].copy_from_slice(b"PCIR");
+                rom[0x50..0x52].copy_from_slice(&8u16.to_le_bytes());
+                rom[0x1000] = 0x55;
+                rom[0x1001] = 0xaa;
+                rom[0x1018..0x101a].copy_from_slice(&0x0040u16.to_le_bytes());
+                rom[0x1040..0x1044].copy_from_slice(b"PCIR");
+                rom[0x1050..0x1052].copy_from_slice(&4u16.to_le_bytes());
+                rom[0x1054] = 0x03;
+                rom[0x1055] = 0x80;
 
-            rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
-            rom[0x108] = 12;
-            rom[0x109] = 6;
-            rom[0x10a] = 1;
-            let cksum = rom[0x100..0x10b]
-                .iter()
-                .fold(0u8, |acc, &b| acc.wrapping_add(b));
-            rom[0x10b] = 0u8.wrapping_sub(cksum);
-            // Token 'P' v2, size 0x40, dptr 0x220
-            rom[0x10c] = 0x50;
-            rom[0x10d] = 2;
-            rom[0x10e..0x110].copy_from_slice(&0x0040u16.to_le_bytes());
-            rom[0x110..0x112].copy_from_slice(&0x0220u16.to_le_bytes());
-            // BIT 'P' +0x2c -> Power Policy v3.0 at raw 0x1200 -> actual 0x1a00
-            rom[0x220 + 0x2c..0x220 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
-            let pp = 0x1a00usize;
-            rom[pp..pp + 4].copy_from_slice(&[ver, 38, 46, 1]);
-            let e = pp + 38;
-            rom[e] = 0x21;
-            rom[e + 1] = 0;
-            rom[e + 2..e + 6].copy_from_slice(&min_mw.to_le_bytes());
-            rom[e + 6..e + 10].copy_from_slice(&rated_mw.to_le_bytes());
-            rom[e + 10..e + 14].copy_from_slice(&max_mw.to_le_bytes());
-            rom
-        };
+                rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+                rom[0x108] = 12;
+                rom[0x109] = 6;
+                rom[0x10a] = 1;
+                let cksum = rom[0x100..0x10b]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                rom[0x10b] = 0u8.wrapping_sub(cksum);
+                // Token 'P' v2, size 0x40, dptr 0x220
+                rom[0x10c] = 0x50;
+                rom[0x10d] = 2;
+                rom[0x10e..0x110].copy_from_slice(&0x0040u16.to_le_bytes());
+                rom[0x110..0x112].copy_from_slice(&0x0220u16.to_le_bytes());
+                // BIT 'P' +0x2c -> Power Policy v3.0 at raw 0x1200 -> actual 0x1a00
+                rom[0x220 + 0x2c..0x220 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+                let pp = 0x1a00usize;
+                rom[pp..pp + 4].copy_from_slice(&[ver, hsz, esz, 1]);
+                let e = pp + usize::from(hsz);
+                rom[e] = 0x21;
+                rom[e + 1] = 0;
+                rom[e + 2..e + 6].copy_from_slice(&min_mw.to_le_bytes());
+                rom[e + 6..e + 10].copy_from_slice(&rated_mw.to_le_bytes());
+                rom[e + 10..e + 14].copy_from_slice(&max_mw.to_le_bytes());
+                rom
+            };
         let read_rom = |rom: &[u8]| {
             read_prom_vbios_power_limits(|addr| {
                 let off = (addr - PROM_BASE) as usize;
@@ -7302,7 +7314,7 @@ mod tests {
         };
 
         // EVGA GTX 1080 Ti VBIOS table (min 125 W, rated 250 W, max 300 W) -> default 250 W, max 300 W.
-        let evga = build_rom(125_000, 250_000, 300_000, 0x30);
+        let evga = build_rom(125_000, 250_000, 300_000, 0x30, 38, 46);
         assert_eq!(
             read_rom(&evga),
             Some(PwrLimits {
@@ -7312,7 +7324,7 @@ mod tests {
             })
         );
         // Board with lower rated TDP (220 W): default 220 W, table max 260 W.
-        let low_tdp = build_rom(130_000, 220_000, 260_000, 0x30);
+        let low_tdp = build_rom(130_000, 220_000, 260_000, 0x30, 38, 46);
         assert_eq!(
             read_rom(&low_tdp),
             Some(PwrLimits {
@@ -7321,6 +7333,10 @@ mod tests {
                 max_mw: 260_000,
             })
         );
+        // A compact Power Policy 3.x header/entry (still covering +0x0a and the
+        // 14-byte limit prefix) parses the same limits as the shared decoder.
+        let compact = build_rom(130_000, 220_000, 260_000, 0x30, 32, 42);
+        assert_eq!(read_rom(&compact), read_rom(&low_tdp));
         // -pl bounds on the 1080 Ti envelope: 125..=300 W accepted, outside rejected.
         let mut slot = GP102_GTX_1080_TI_PWR_LIMITS.default_mw;
         assert_eq!(slot, 250_000);
@@ -7350,10 +7366,32 @@ mod tests {
             }
         }
         // Corrupt/out-of-range tables are rejected cleanly.
-        assert_eq!(read_rom(&build_rom(100_000, 250_000, 300_000, 0x30)), None);
-        assert_eq!(read_rom(&build_rom(260_000, 280_000, 300_000, 0x30)), None);
-        assert_eq!(read_rom(&build_rom(125_000, 250_000, 400_001, 0x30)), None);
-        assert_eq!(read_rom(&build_rom(125_000, 250_000, 300_000, 0x20)), None);
+        assert_eq!(
+            read_rom(&build_rom(100_000, 250_000, 300_000, 0x30, 38, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(260_000, 280_000, 300_000, 0x30, 38, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 400_001, 0x30, 38, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 300_000, 0x20, 38, 46)),
+            None
+        );
+        // A header that does not cover +0x0a or an entry without the 14-byte
+        // TGP prefix is refused.
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 300_000, 0x30, 0x0a, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 300_000, 0x30, 32, 13)),
+            None
+        );
         assert_eq!(read_prom_vbios_power_limits(|_| 0xffff_ffff), None);
     }
 

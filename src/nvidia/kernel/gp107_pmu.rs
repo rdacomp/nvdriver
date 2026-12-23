@@ -99,7 +99,10 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> R
         pair[1] = read(guard, base + 0x58)?;
     }
     if gp102 {
-        for (pair, &(_, _, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..6]) {
+        for (pair, &(_, id, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..6]) {
+            if !gp107_clock_fll::controller_present(id, disabled_gpcs) {
+                continue;
+            }
             pair[0] = read(guard, base)? & lock_mask;
             pair[1] = read(guard, base + 0x58)?;
         }
@@ -127,6 +130,9 @@ pub(super) fn verify_clock_state(
             actual == *expected
         };
         if !matches {
+            // SAFETY: the caller holds the live register guard across this call,
+            // so `pci` remains a valid `struct nv_rs_pci` token; the notes only
+            // log through the device and retain nothing.
             unsafe {
                 nv_rs_bringup_note(pci, 0x4c47_02b0, index as u32);
                 nv_rs_bringup_note(pci, 0x4c47_02b1, actual);
@@ -135,6 +141,8 @@ pub(super) fn verify_clock_state(
             return Err(INVALID_STATE);
         }
         if actual != *expected {
+            // SAFETY: the live register guard keeps `pci` valid for this call;
+            // the note only logs through the device and retains nothing.
             unsafe { nv_rs_bringup_note(pci, 0x4c47_02b3, 1) };
         }
     }
@@ -524,6 +532,9 @@ impl Drop for Boost3Box {
 /// Takes a one-shot fault-injection mode: true only if the parameter still held `mode`
 /// and this call cleared it. A mode written in between is left for the next tick.
 fn consume_inject_fault(mode: gp10x_boost3::Boost3InjectFault) -> bool {
+    // SAFETY: the C helper is a lock-free `cmpxchg` on the module's fault-
+    // injection parameter; it takes no pointer or lock and is sound in any
+    // context.
     unsafe { nv_rs_gp10x_boost3_consume_inject_fault(mode as u32) }
 }
 
@@ -864,6 +875,9 @@ impl Boost3State {
                 if self.last_invalid_power_limit_mw != bad_mw {
                     self.last_invalid_power_limit_mw = bad_mw;
                     io.note(0x4c47_0277, bad_mw);
+                    // SAFETY: the live register guard keeps `pci` valid for this
+                    // call; the helper only logs through the device and retains
+                    // nothing.
                     unsafe {
                         nv_rs_gp10x_boost3_power_invalid_log(
                             pci,
@@ -897,6 +911,8 @@ impl Boost3State {
                     if self.last_applied_thermal_target_c != eff_c {
                         self.last_applied_thermal_target_c = eff_c;
                         io.note(0x4c47_027b, eff_c);
+                        // SAFETY: the live register guard keeps `pci` valid for
+                        // this call; the helper only logs through the device.
                         unsafe { nv_rs_gp10x_thermal_target_applied_log(pci, eff_c, vbios_c) };
                     }
                 } else {
@@ -909,6 +925,8 @@ impl Boost3State {
                 if self.last_invalid_thermal_target_c != raw_c {
                     self.last_invalid_thermal_target_c = raw_c;
                     io.note(0x4c47_027a, raw_c);
+                    // SAFETY: the live register guard keeps `pci` valid for this
+                    // call; the helper only logs through the device.
                     unsafe {
                         nv_rs_gp10x_thermal_target_invalid_log(
                             pci,
@@ -991,6 +1009,8 @@ impl Boost3State {
                         let cap_idx = self.ladder().cap_index_for_voltage(eff_uv);
                         let top = self.ladder().get(cap_idx).unwrap_or(rated);
                         io.note(0x4c47_027d, eff_uv);
+                        // SAFETY: the live register guard keeps `pci` valid for
+                        // this call; the helper only logs through the device.
                         unsafe {
                             nv_rs_gp10x_boost3_max_mv_applied_log(
                                 pci,
@@ -1010,6 +1030,8 @@ impl Boost3State {
                 if self.last_invalid_max_mv != raw_mv {
                     self.last_invalid_max_mv = raw_mv;
                     io.note(0x4c47_027c, raw_mv);
+                    // SAFETY: the live register guard keeps `pci` valid for this
+                    // call; the helper only logs through the device.
                     unsafe {
                         nv_rs_gp10x_boost3_max_mv_invalid_log(
                             pci,
@@ -1129,6 +1151,9 @@ impl BoardGroups {
         gp102: bool,
         disabled_gpcs: u32,
     ) -> Result<Self, i32> {
+        // SAFETY: this unsafe function's caller guarantees `pci` is a live
+        // `struct nv_rs_pci` token for the duration of the call; the ROM reader
+        // only queries it and copies into freshly owned buffers.
         unsafe {
             let image = Self::acquire_board_rom(pci)?;
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
@@ -1734,6 +1759,10 @@ impl BoardGroups {
                     Err(status) => Err(status),
                 };
             }
+            // SAFETY: `verify_fll` runs from the PMU runtime service in
+            // sleepable process/kthread context, never from an IRQ or atomic
+            // section; `nv_rs_os_schedule_tick` only yields the current task
+            // for one tick.
             unsafe { nv_rs_os_schedule_tick() };
         }
     }
@@ -1879,6 +1908,9 @@ impl BoardGroups {
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
                 return Err(pmu_ls_start::TIMEOUT);
             }
+            // SAFETY: the voltage wait runs from the PMU runtime service in
+            // sleepable process/kthread context, never from an IRQ or atomic
+            // section; `nv_rs_os_schedule_tick` yields one tick.
             unsafe { nv_rs_os_schedule_tick() };
         }
     }
@@ -2492,6 +2524,9 @@ impl Session {
         let sm_offset_mhz = match gp10x_boost3::resolve_sm_offset_mhz(offset_raw) {
             Ok(mhz) => mhz,
             Err(bad_mhz) => {
+                // SAFETY: `pci` comes from the live `LockedGpuRegisters` guard
+                // held across this call, so the token stays valid; the helper
+                // only logs through the device and retains nothing.
                 unsafe {
                     nv_rs_gp10x_boost3_sm_offset_invalid_log(
                         pci,
@@ -3632,6 +3667,17 @@ fn clear_deep_park_after_verified_boost(
     *upward_restore_pending = false;
 }
 
+/// Clears the pending voltage-restore flag after a deep-park attempt verified
+/// a rail below the baseline. The verified park owns the rail restore on wake
+/// (`restore_gp102` forces both restore flags from `deep_idle`). A successful
+/// fallback at the baseline rail leaves the flag unchanged because an earlier
+/// failed attempt may have moved the rail.
+fn clear_verified_deep_park_voltage(voltage_changed: &mut bool, rail_changed: bool) {
+    if rail_changed {
+        *voltage_changed = false;
+    }
+}
+
 /// True when the park lowered the video client clock and no deep-idle park
 /// still owns it: the restore path must put the nominal video clock back.
 const fn pending_video_restore(video_lowered: bool, deep_idle: bool) -> bool {
@@ -4378,6 +4424,7 @@ impl ClockHardware {
         })();
         match step {
             Ok(()) => {
+                clear_verified_deep_park_voltage(&mut self.voltage_changed, rail_changed);
                 self.video_lowered = video.is_some();
                 // The lower FLL clocks are verified: record the applied
                 // deep-idle state before the host-divider transaction so an
@@ -4452,6 +4499,10 @@ impl ClockHardware {
                         Ok(())
                     })();
                     if retried.is_ok() {
+                        clear_verified_deep_park_voltage(
+                            &mut self.voltage_changed,
+                            fallback_rail_changed,
+                        );
                         io.note(0x4c47_02e4, fallback.rail.target_uv);
                         if fallback_clears_video_client(video.is_some(), video_moved) {
                             // The video client is not in use at a lowered clock:
@@ -7708,6 +7759,63 @@ mod tests {
         let apply = &apply[..apply.find("\n    }").expect("function end")];
         assert!(apply.contains("io.aperture.guard.retained_idle_pcie_gen()"));
         assert!(apply.contains("restore_pcie_gen(io)"));
+    }
+
+    #[test]
+    fn verified_lower_rail_deep_park_clears_the_pending_voltage_restore() {
+        let mut voltage_changed = true;
+        clear_verified_deep_park_voltage(&mut voltage_changed, true);
+        assert!(!voltage_changed, "a verified lower rail is owned by deep_idle");
+        let mut voltage_changed = true;
+        clear_verified_deep_park_voltage(&mut voltage_changed, false);
+        assert!(
+            voltage_changed,
+            "a baseline-rail fallback keeps an earlier failed attempt's obligation"
+        );
+    }
+
+    #[test]
+    fn deep_park_success_paths_clear_verified_lower_rail_voltage_flag() {
+        let source = include_str!("gp107_pmu.rs");
+        let start = source
+            .find("fn enter_deep_idle(")
+            .expect("deep idle entry");
+        let body = &source[start..];
+        let end = body
+            .find("\n    fn park_host_divider(")
+            .expect("next function");
+        let body = &body[..end];
+        assert_eq!(
+            body.matches("clear_verified_deep_park_voltage(").count(),
+            2,
+            "both success paths clear the flag only through the verified lower-rail helper"
+        );
+    }
+
+    #[test]
+    fn clock_snapshot_reads_only_present_gpc_controllers() {
+        assert!(!fll_controller_active(true, 8, 1 << 5));
+        assert!(fll_controller_active(true, 7, 1 << 5));
+        assert!(!fll_controller_active(false, 5, 0));
+        assert!(fll_controller_active(false, 3, 0));
+        assert!(!fll_controller_active(false, 4, 1 << 1));
+    }
+
+    #[test]
+    fn gp102_clock_snapshot_skips_fused_off_gpc_controllers() {
+        let source = include_str!("gp107_pmu.rs");
+        let start = source
+            .find("pub(super) fn read_clock_state(")
+            .expect("snapshot function");
+        let body = &source[start..];
+        let end = body.find("\n}\n").expect("function end");
+        let body = &body[..end];
+        assert_eq!(
+            body.matches("gp107_clock_fll::controller_present(id, disabled_gpcs)")
+                .count(),
+            2,
+            "both the common and GP102 loops skip a fused-off GPC controller"
+        );
     }
 
     #[test]

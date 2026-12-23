@@ -31,11 +31,11 @@
       456
     ],
     [
-      "nv_rs_codegen_audit::native_program::constants",
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
       408
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      "nv_rs_codegen_audit::native_program::constants",
       408
     ],
     [
@@ -67,11 +67,11 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::ga10x_kchan::channel",
+      "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "nv_rs_codegen_audit::ga10x_kchan::channel",
       312
     ],
     [
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "5f135322bb875dce0d5a2e42e0e44e8bdab8b6d0a9295ed037589ebd020af053",
+  "object_sha256": "07a9cfeced2d2bf56dd0f306905f00c27de5970b88ce7836bc1e8770cccc1fdf",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -267,6 +267,8 @@
     "                 U nv_rs_laptop_tgp_schedule_retry",
     "                 U nv_rs_laptop_tgp_snapshot",
     "                 U nv_rs_legacy_fw_log",
+    "                 U nv_rs_live_fan_lock_acquire",
+    "                 U nv_rs_live_fan_lock_release",
     "                 U nv_rs_live_pci_irq",
     "                 U nv_rs_nvlink_boot_log",
     "                 U nv_rs_nvlink_enabled",
@@ -395,6 +397,7 @@
     "                 U nv_rs_rmapi_os_alloc_pages",
     "                 U nv_rs_rmapi_os_alloc_rusd",
     "                 U nv_rs_rmapi_os_ctl_fd_owner",
+    "                 U nv_rs_rmapi_os_dma_single_seg",
     "                 U nv_rs_rmapi_os_flush_gpu_cache",
     "                 U nv_rs_rmapi_os_free_pages",
     "                 U nv_rs_rmapi_os_kernel_address",

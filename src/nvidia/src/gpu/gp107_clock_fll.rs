@@ -21,11 +21,12 @@ pub const GPC_DISABLE_FUSE: u32 = 0x2_1c1c;
 /// GP107 has two physical GPCs.
 pub const GPC_MASK: u32 = 0b11;
 
-/// Whether the controller exists on this board. Controllers 3 and 4 belong to
-/// physical GPC0 and GPC1; a fused-off GPC answers reads with a PRI error.
+/// Whether the controller exists on this board. Controllers 3..=8 belong to
+/// physical GPC0..GPC5 (GP107 exposes 3 and 4, GP102 all six); a fused-off GPC
+/// answers reads with a PRI error.
 pub const fn controller_present(id: u8, disabled_gpcs: u32) -> bool {
     match id {
-        3 | 4 => disabled_gpcs & (1 << (id - 3)) == 0,
+        3..=8 => disabled_gpcs & (1 << (id - 3)) == 0,
         _ => true,
     }
 }
@@ -241,8 +242,15 @@ mod tests {
     #[test]
     fn only_controllers_of_fused_off_gpcs_are_absent() {
         // (OPT_GPC fuse, absent controller IDs). 0b01 is a Quadro P400.
-        for (fuse, absent) in [(0b00, &[][..]), (0b01, &[3][..]), (0b10, &[4][..])] {
-            for id in [3, 4, 2, 0] {
+        // GP102 has six physical GPCs mapped to controllers 3..=8.
+        for (fuse, absent) in [
+            (0b00, &[][..]),
+            (0b01, &[3][..]),
+            (0b10, &[4][..]),
+            (1 << 5, &[8][..]),
+            (0b0010_0011, &[3, 4, 8][..]),
+        ] {
+            for id in [3, 4, 5, 6, 7, 8, 2, 0] {
                 assert_eq!(
                     controller_present(id, fuse),
                     !absent.contains(&id),

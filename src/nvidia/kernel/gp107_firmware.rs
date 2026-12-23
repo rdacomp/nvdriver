@@ -1095,16 +1095,19 @@ fn select_wpr(guard: &mut LockedGpuRegisters, selector: u32) -> Result<u32, i32>
     Ok(raw)
 }
 
-fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
-    wpr_bounds_with_restore(guard, &mut None)
+/// Resolves the WPR selector a bounds read must restore. The first saved
+/// selector stays the restoration target until a restore is verified, even if
+/// a later call reads a selector left active by the failed attempt.
+fn first_saved_wpr_selector(saved_selector: &mut Option<u32>, current: u32) -> u32 {
+    *saved_selector.get_or_insert(current)
 }
 
 fn wpr_bounds_with_restore(
     guard: &mut LockedGpuRegisters,
     saved_selector: &mut Option<u32>,
 ) -> Result<[(u64, u64); 2], i32> {
-    let original = read_pri_status(guard, WPR_INDEX)? & 0xf;
-    *saved_selector = Some(original);
+    let current = read_pri_status(guard, WPR_INDEX)? & 0xf;
+    let original = first_saved_wpr_selector(saved_selector, current);
     let result = (|| {
         let mut bounds = [(0, 0); 2];
         for (offset, (lo, hi)) in bounds.iter_mut().enumerate() {
@@ -2170,7 +2173,11 @@ impl FirmwareReservation {
     }
 
     fn retain_wpr_selector(&self, original: u32) {
-        with_reservations(|slots| slots[self.0].original_wpr_selector = Some(original));
+        // Keep the first saved selector: a later call may read a selector
+        // left active by the failed restoration instead of the original one.
+        with_reservations(|slots| {
+            slots[self.0].original_wpr_selector.get_or_insert(original);
+        });
     }
 
     fn retain(&self, allocation: ImageBuffer) {
@@ -2464,13 +2471,20 @@ impl PreparedFirmware {
             ),
             Err(pmu::StartError::Stop(error)) => Some(Err(Fatal(error))),
         };
+        let pending_wpr_selector = aperture.original_wpr_selector;
         if let Err(error) = aperture.close() {
+            if let Some(selector) = pending_wpr_selector {
+                reservation.retain_wpr_selector(selector);
+            }
             reservation.retain(allocation);
             return Err(Fatal(error));
         }
         drop(guard);
 
         if let Some(result) = early_failure {
+            if let Some(selector) = pending_wpr_selector {
+                reservation.retain_wpr_selector(selector);
+            }
             if matches!(result, Err(Fatal(_))) {
                 reservation.retain(allocation);
             } else {
@@ -2501,11 +2515,17 @@ impl PreparedFirmware {
             });
         cycle.restore_selector = aperture_to_restore;
         if let Err(Gp107RuntimeError::Uncertain(error)) = result {
+            if let Some(selector) = pending_wpr_selector {
+                reservation.retain_wpr_selector(selector);
+            }
             reservation.retain(allocation);
             return Err(Fatal(error));
         }
         if let Err(error) = cycle.stop(lease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
+            if let Some(selector) = cycle.original_wpr_selector {
+                reservation.retain_wpr_selector(selector);
+            }
             reservation.retain(allocation);
             return Err(Fatal(error));
         }
@@ -2550,6 +2570,36 @@ fn acr_framebuffer_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wpr_restoration_preserves_the_first_saved_selector() {
+        let mut saved = None;
+        assert_eq!(first_saved_wpr_selector(&mut saved, 0), 0);
+        assert_eq!(saved, Some(0));
+        // A later call reads selector 5 left active by a failed restore; the
+        // original 0 remains the restoration target until that restore succeeds.
+        assert_eq!(first_saved_wpr_selector(&mut saved, 5), 0);
+        assert_eq!(saved, Some(0));
+        saved = None;
+        assert_eq!(first_saved_wpr_selector(&mut saved, 2), 2);
+        assert_eq!(saved, Some(2));
+    }
+
+    #[test]
+    fn wpr_launch_callers_keep_the_saved_selector_in_the_aperture() {
+        const CALL: &str = concat!(
+            "wpr_bounds_with_restore(",
+            "aperture.guard, &mut aperture.original_wpr_selector)"
+        );
+        let source = include_str!("gp107_firmware.rs");
+        assert_eq!(
+            source.matches(CALL).count(),
+            4,
+            "prepare, avoid_protected and both launch paths keep the obligation on the aperture"
+        );
+        assert!(source.contains("self.original_wpr_selector = aperture.original_wpr_selector;"));
+        assert!(source.contains("if let Some(selector) = cycle.original_wpr_selector"));
+    }
 
     #[test]
     fn gr_fifo_readback_is_classified_not_trusted() {
@@ -2627,6 +2677,7 @@ struct ActiveAcrCycle {
     clock: Option<pmu::RuntimeClock>,
     pmu_baseline: Option<pmu::ClockState>,
     restore_selector: Option<u32>,
+    original_wpr_selector: Option<u32>,
     _owner_lease: GpuLease,
 }
 
@@ -2781,6 +2832,7 @@ impl ActiveAcrCycle {
             clock: None,
             pmu_baseline,
             restore_selector: None,
+            original_wpr_selector: None,
             _owner_lease: owner_lease,
         })
     }
@@ -2924,6 +2976,7 @@ impl ActiveAcrCycle {
         let mut aperture = Aperture::open(&mut guard)?;
         self.restore_selector = Some(aperture.original);
         let restored = self.restore(&mut aperture);
+        self.original_wpr_selector = aperture.original_wpr_selector;
         let closed = aperture.close();
         if closed.is_ok() {
             self.restore_selector = None;
@@ -3106,7 +3159,8 @@ fn start_acr_transaction(
     state.started = true;
     run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0)?;
 
-    let [(lo, hi), _] = wpr_bounds(aperture.guard)?;
+    let [(lo, hi), _] =
+        wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)?;
     let expected = shadow + wpr_image.size as u64;
     if lo != expected || hi + 0x20000 != code {
         return Err(-5);
@@ -3306,7 +3360,7 @@ fn restore_acr_transaction(
     }
 
     let pci = aperture.guard.pci_token();
-    if wpr_bounds(aperture.guard)? != before {
+    if wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)? != before {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
         return Err(-5);
     }

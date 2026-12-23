@@ -1868,6 +1868,11 @@ static RETAINED_GV100_LOCK: AtomicBool = AtomicBool::new(false);
 static RETAINED_GV100_RECOVERY: RetainedGv100Table =
     RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
 
+/// `nv_rs_gpu_retry_gv100_p0_restore` status when only a per-GPU (non-GV100)
+/// idle PCIe link restore remained unconfirmed. There is no durable record for
+/// that target, so removal must not report a retained GV100 recovery slot.
+const PCIE_RESTORE_INCOMPLETE: i32 = -121;
+
 fn real_gv100_module_get() -> bool {
     // Refuse GV100 tuning/recovery pins until nvidia_rs_init has committed past its
     // final fallible step so an init-error unwind cannot discard an unrestored baseline.
@@ -2381,10 +2386,12 @@ unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
 /// stale state after a re-probe) or frees the reservation when completely clean.
 ///
 /// Returns:
-/// - `0` when no GV100 P0 or PMU VOLT recovery remains pending;
+/// - `0` when no GV100 P0, PMU VOLT, or idle PCIe recovery remains pending;
 /// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` (baseline handed off);
 /// - `-11` (`-EAGAIN`) when P0 clocks are restored but a raised PMU VOLT override still
-///   awaits a live PMU session to step voltage back down (rollback record handed off).
+///   awaits a live PMU session to step voltage back down (rollback record handed off);
+/// - `-121` (`-EREMOTEIO`) when only a per-GPU idle PCIe link restore remained
+///   unconfirmed on a non-GV100 chip; the target is not retained after removal.
 /// # Safety
 /// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
 /// before `nv_rs_pci_mark_removed` tears down register access.
@@ -2405,6 +2412,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 (*storage).retained_gv100_p0.set(None);
             }
         }
+        let mut pcie_pending = false;
         if let Some(orig_speed) = (*storage).retained_idle_pcie_gen.get() {
             let mut io = DirectPciRegIo((*storage).pci.as_ptr());
             let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
@@ -2429,12 +2437,22 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
             }
             if restored {
                 (*storage).retained_idle_pcie_gen.set(None);
+            } else {
+                pcie_pending = true;
             }
         }
         let rem_p0 = (*storage).retained_gv100_p0.take();
         let rem_volt = (*storage).retained_gv100_pmu_volt.take();
-        let rem_pcie = (*storage).retained_idle_pcie_gen.take();
-        if (*storage).gv100_slot_owned.replace(false) {
+        let slot_owned = (*storage).gv100_slot_owned.replace(false);
+        // Only a GV100 recovery slot can hand its pending target off to the
+        // durable table; a per-GPU target stays on the storage until removal
+        // releases it and is reported separately below.
+        let rem_pcie = if slot_owned {
+            (*storage).retained_idle_pcie_gen.take()
+        } else {
+            None
+        };
+        if slot_owned {
             handoff_gv100_recovery_at_removal(
                 (*storage).gv100_owner_gen,
                 rem_p0,
@@ -2446,6 +2464,8 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
             -5
         } else if rem_volt.is_some() {
             -11
+        } else if pcie_pending {
+            PCIE_RESTORE_INCOMPLETE
         } else {
             0
         }
@@ -2847,6 +2867,70 @@ const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 #[cfg(test)]
 mod pm_tests {
     use super::*;
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp102_removal_keeps_the_idle_pcie_target_until_restore_is_confirmed() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+        }
+        // SAFETY: the fixture owns a fresh PCI object and this test owns the
+        // pinned GPU storage, enabling and disabling its isolated MMIO map
+        // around the fixture GPU preparation/close lifecycle.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_mmio_enable();
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (1 << 16),
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_SPEED_CONTROL),
+                0x0064_0003,
+            );
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1b06,
+                subvendor: 0x10de,
+                subdevice: 0,
+                boot0: 0x1340_00a1,
+                boot1: 0,
+                boot42: 0x1340_0000,
+            };
+            let storage = Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(nv_rs_gpu_prepare(pci, &info, storage.cast()), 0);
+            let raw = storage.cast::<KernelGpu>();
+            (*raw)
+                .retained_idle_pcie_gen
+                .set(Some(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3));
+
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), PCIE_RESTORE_INCOMPLETE);
+            assert_eq!(
+                (*raw).retained_idle_pcie_gen.get(),
+                Some(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3),
+                "an unconfirmed restore keeps the per-GPU target for a retry"
+            );
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), PCIE_RESTORE_INCOMPLETE);
+
+            // Once the link reads back at the saved target, the retry clears it.
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (3 << 16),
+            );
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), 0);
+            assert_eq!((*raw).retained_idle_pcie_gen.get(), None);
+
+            assert_eq!(nv_rs_gpu_close(raw), 0);
+            drop(Box::from_raw(storage));
+            fixture_mmio_disable();
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
 
     #[test]
     fn s3_standby_resume_and_nested_count() {
