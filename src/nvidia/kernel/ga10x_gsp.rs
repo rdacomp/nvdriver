@@ -453,7 +453,8 @@ fn log_commit_lost(mirror: &mut [u8], seen: u64, from: u64, put: u64, put_after:
 /// One drain of `ring`, whose cursor reads `put`, into `mirror`. `put_after` reads the cursor again once the slots are
 /// copied; if it cannot (`None`), all that was copied counts as overwritten. When GSP-RM booted again the mirror
 /// starts over, its loss count too. If that shows only after the copy, slots below the mirror's published `put` may
-/// hold the new boot's qwords, so nothing in it is offered until the next drain.
+/// hold the new boot's qwords, so nothing in it is offered until the next drain. A new log may already have passed
+/// `seen`: then the last qword drained before, a timestamp, is another one in the ring.
 fn drain_log_ring(
     mirror: &mut [u8],
     ring: &[u8],
@@ -468,9 +469,14 @@ fn drain_log_ring(
     }
     let cap = (ring.len() / 8 - 1) as u64;
     let from = (*seen).max(put.saturating_sub(cap));
+    let word = |r: &[u8], i: u64| nv_rs_core::le::idx::u64(r, (8 + i % (r.len() / 8 - 1) as u64 * 8) as usize);
+    let last = seen.saturating_sub(1);
+    let drained = word(mirror, last);
     mirror_span(mirror, Some(ring), from, put);
+    let changed = *seen > 0 && drained != LOG_LOST_POISON && word(ring, last) != drained;
     let after = put_after().unwrap_or(u64::MAX);
-    let published = if after < put {
+    // a slot that GSP-RM lapped, or may have, changes without a boot
+    let published = if after < put || (changed && last >= log_intact_from(0, put, after, cap)) {
         *lost = 0;
         0
     } else {
@@ -1619,13 +1625,21 @@ impl Ga10xGsp {
             let (ring, mirror) = unsafe {
                 (core::slice::from_raw_parts(cpu.cast_const(), bytes), core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES))
             };
-            let put = read_put();
-            if put == self.log_seen[i] || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err() {
-                continue;
+            // twice when GSP-RM turns out to have booted again: the drain before a teardown has no next one
+            for _ in 0..2 {
+                let put = read_put();
+                if put == self.log_seen[i]
+                    || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err()
+                {
+                    break;
+                }
+                // `put` again, ordered after the copy: GSP-RM may have lapped part of what was copied
+                let put_after = || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_ok().then(read_put);
+                drain_log_ring(mirror, ring, put, &mut self.log_seen[i], &mut self.log_lost[i], put_after);
+                if self.log_seen[i] != 0 {
+                    break;
+                }
             }
-            // `put` again, ordered after the copy: GSP-RM may have lapped part of what was copied
-            let put_after = || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_ok().then(read_put);
-            drain_log_ring(mirror, ring, put, &mut self.log_seen[i], &mut self.log_lost[i], put_after);
         }
     }
 
@@ -8610,6 +8624,18 @@ mod log_mirror_tests {
             drain_log_ring(&mut m, &new, 2, &mut seen, &mut lost, || Some(2));
             assert_eq!((seen, lost, m[0], word(&m, 0), word(&m, 1)), (2, 0, 2, 0xb0, 0xb1));
         }
+        // the new log is already past the old position
+        let (mut m, mut seen, mut lost) = drained(7);
+        let new = ring(100, &[(0, 0xb0), (59, 0xb9), (69, 0xba)]);
+        drain_log_ring(&mut m, &new, 70, &mut seen, &mut lost, || Some(70));
+        assert_eq!((seen, lost, m[0]), (0, 0, 0));
+        drain_log_ring(&mut m, &new, 70, &mut seen, &mut lost, || Some(70));
+        assert_eq!((seen, lost, m[0], word(&m, 59), word(&m, 69)), (70, 0, 70, 0xb9, 0xba));
+        // the same slot that GSP-RM may have lapped with a record in flight is no boot
+        let (mut m, mut seen, mut lost) = drained(0);
+        let lapped = ring(100, &[(59, 0xc9), (139, 0xca)]);
+        drain_log_ring(&mut m, &lapped, 140, &mut seen, &mut lost, || Some(140));
+        assert_eq!((seen, lost, word(&m, 139)), (140, 2, 0xca));
         // not known: only the new qwords are lost, the older ones stay
         let (mut m, mut seen, mut lost) = drained(7);
         drain_log_ring(&mut m, &old, 70, &mut seen, &mut lost, || None);

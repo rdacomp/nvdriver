@@ -13,7 +13,9 @@ word (`LIBOS_LOG_METADATA_TOTAL_ARGS`, the walk of `gsp_boot::LibosLogCursor::dr
 TU10x) writes the bare metadata VA and keeps the argument count in the stripped metadata
 (`gsp_log_*.bin`, not shipped). For that format the walk finds the previous record's
 (metadata VA, timestamp) pair: timestamps are monotonic ns and metadata VAs lie in the image's logging
-range. A call site always has the same argument count, so each site takes its most frequent count.
+range. Two arguments can look like such a pair; of several pairs in reach the newest one counts, since an
+argument is hardly ever a time between the two records. A call site always has the same argument count, so
+each site takes its most frequent count.
 
 Without `gsp_log_*.bin` a record prints as its call site and raw arguments; `--sites` groups them.
 
@@ -65,8 +67,9 @@ def _read_all(f):
 def capture(path):
     """The stream in `path`. debugfs serves it in chunks and the driver goes on copying between them, so it is read
     twice: a slot that differs the second time is marked lost, which also finds a GSP-RM boot between two chunks of the
-    first read, and so are the slots refilled since each ring's `put` was read. A saved capture does not change and
-    comes back as it is, and so does a pipe, which cannot be read twice.
+    first read, and so are the slots refilled since each ring's `put` was read. The marked slots are added to the
+    header's lost count. A saved capture does not change and comes back as it is, and so does a pipe, which cannot be
+    read twice.
 
     When GSP-RM is torn down between the two reads, a ring can be gone, have another size (the kept mirror instead of
     the live ring) or not be readable any more. Such a ring is kept as first read, with a warning."""
@@ -74,8 +77,8 @@ def capture(path):
         data = bytearray(_read_all(f))
         if not f.seekable():
             return bytes(data)
-        f.seek(0)
         try:
+            f.seek(0)
             after = _read_all(f)
         except OSError:
             after = b""
@@ -89,7 +92,7 @@ def capture(path):
     off, unchecked = 0, []
     while off + 32 <= len(data):
         name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
-        size, _, put = struct.unpack_from("<QQQ", data, off + 8)
+        size, lost, put = struct.unpack_from("<QQQ", data, off + 8)
         ring, cap = off + 24, (size >> 3) - 1
         off = ring + size
         if cap <= 0 or not put or off > len(data):
@@ -101,12 +104,15 @@ def capture(path):
         if data[ring:off] == again:
             continue
         now = struct.unpack_from("<Q", again)[0]
-        # below this the slots were refilled; one more record may be half written before `put` moves
-        refilled = put if now < put else now + MAX_ARGS + 2 - cap if now > put else 0
+        # below this the slots were refilled
+        refilled = put if now < put else log_intact_from(size, put, now)
         for i in range(max(0, put - cap), put):
             slot = 8 * (1 + i % cap)
-            if i < refilled or data[ring + slot:ring + slot + 8] != again[slot:slot + 8]:
+            old = data[ring + slot:ring + slot + 8]
+            if (i < refilled or old != again[slot:slot + 8]) and old != LOG_LOST_POISON.to_bytes(8, "little"):
                 struct.pack_into("<Q", data, ring + slot, LOG_LOST_POISON)
+                lost += 1
+        struct.pack_into("<Q", data, ring - 8, lost)
     if unchecked:
         print(f"gsp_log_decode: {', '.join(unchecked)}: gone or replaced before the second read (GSP-RM torn down?); "
               "a record may hold newer arguments", file=sys.stderr)
@@ -117,6 +123,16 @@ def capture(path):
 # 0x5d93000); string and code pointers passed as arguments fall below it.
 META_LO, META_HI = 0x5c0_0000, 0x680_0000
 MAX_ARGS = 20  # LIBOS_LOG_MAX_ARGS
+RECORD_MAX_QWORDS = MAX_ARGS + 2
+# Ring sizes GSP-RM writes itself, served when there is no host mirror (SD-13). A mirror is 128 rings long.
+LIVE_RING_BYTES = (0x1_0000, 0x1000)
+
+
+def log_intact_from(size, put, put_after):
+    """Oldest qword below `put` that was still in a ring of `size` bytes when `put_after` was read. In a live ring
+    GSP-RM may also have overwritten one record's worth before it publishes `put`; a mirror's `put` moves with its slots."""
+    in_flight = RECORD_MAX_QWORDS if size in LIVE_RING_BYTES else 0
+    return min(put, max(0, put_after + in_flight - (size // 8 - 1)))
 
 
 def _ring_reader(ring):
@@ -174,38 +190,42 @@ def records(ring, lost=0):
 
 def _poison_floor(q, end, stop):
     """Absolute index of the oldest qword in the nearest poison run below `end` (not below `stop`), or None.
-    The walk resumes with `put` at that index, so records below the gap are still decoded."""
+    The walk resumes with `put` at that index, so records below the gap are still decoded. A packed record that ends
+    at `end` says where it starts: the walk never resumes among its arguments."""
+    n = (q(end - 2) >> 48) & 0xFF if end >= stop + 2 else 0
     i = end - 1
     while i >= stop:
         if q(i) == LOG_LOST_POISON:
             while i > stop and q(i - 1) == LOG_LOST_POISON:
                 i -= 1
-            return i
+            if 2 <= n <= RECORD_MAX_QWORDS:
+                i = min(i, end - n)
+            return i if i >= stop else None
         i -= 1
     return None
 
 
 def _unpacked_len(q, cur, floor, ts, start=None):
-    """Record qwords ending at `cur`: the nearest earlier (metadata VA, older timestamp) pair ends the
-    previous record, as does `start`, a qword known to begin one. None when neither is in reach (the ring's
-    oldest, overwritten edge)."""
-    for nargs in range(MAX_ARGS + 1):
-        end = cur - 2 - nargs
+    """Record qwords ending at `cur`: the newest earlier (metadata VA, timestamp) pair in reach ends the previous
+    record (the nearest one can be two arguments), or `start`, a qword known to begin a record. None when neither is
+    in reach (the ring's oldest, overwritten edge)."""
+    found, newest = None, 0
+    for n in range(2, RECORD_MAX_QWORDS + 1):
+        end = cur - n
+        pts, pmeta = (q(end - 1), q(end - 2)) if end - 2 >= floor else (0, 0)
+        is_site = META_LO <= pmeta < META_HI
+        if is_site and newest < pts <= ts:
+            found, newest = n, pts
         if end == start:
-            return nargs + 2
+            return found or n
         if end - 2 < floor:
             if start is not None and end > start:
                 continue  # no room for a pair, but the known start is further down
-            return None
-        pts, pmeta = q(end - 1), q(end - 2)
+            break
         # a newer predecessor: oldest slots were refilled during the capture
-        if META_LO <= pmeta < META_HI and pts > ts:
-            return None
-        if pmeta == LOG_LOST_POISON or pts == LOG_LOST_POISON:
-            return None
-        if META_LO <= pmeta < META_HI and 0 < pts <= ts:
-            return nargs + 2
-    return None
+        if LOG_LOST_POISON in (pmeta, pts) or is_site and pts > ts:
+            break
+    return found
 
 
 def _vote(recs):
@@ -299,7 +319,7 @@ def main():
         recs = records(ring, lost)
         if a.last:
             recs = recs[-a.last:]
-        print(f"== {name}: {len(recs)} records" + (f", {lost} qwords lost before the driver copied them" if lost else ""))
+        print(f"== {name}: {len(recs)} records" + (f", {lost} qwords lost" if lost else ""))
         if a.sites:
             for site, counts in sorted(_counts(recs).items(), key=lambda kv: -sum(kv[1].values())):
                 shape = ", ".join(f"{n} args x{c}" for n, c in counts.most_common())

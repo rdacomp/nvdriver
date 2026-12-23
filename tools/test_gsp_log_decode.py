@@ -36,6 +36,10 @@ class LibOS2Split(unittest.TestCase):
         recs = g.records(ring(16, [SITE, 1_000, SITE + 8, 1_000 + 2 * hour]))
         self.assertEqual([r[0] for r in recs], [1_000, 1_000 + 2 * hour])
 
+    def test_arguments_that_look_like_a_pair_do_not_end_the_previous_record(self):
+        older = [SITE, 1_000, SITE, 2_000]
+        recs = g.records(ring(16, older + [SITE + 8, 7, SITE + 16, 3_000]))
+        self.assertEqual([(r[0], r[3]) for r in recs], [(1_000, []), (2_000, []), (3_000, [SITE + 8, 7])])
 
     def test_first_record_with_a_lost_argument_is_dropped(self):
         self.assertEqual([r[0] for r in g.records(ring(16, [g.LOG_LOST_POISON, SITE, 1_000, SITE, 2_000]))], [2_000])
@@ -74,8 +78,10 @@ class Capture(unittest.TestCase):
     def test_slots_refilled_during_the_read_are_lost(self):
         same, got = self.capture(lambda q: q + [SITE, 41, SITE, 42])
         self.assertFalse(same)
-        # qwords 16..42 are gone (84 written, one record of 22 in flight, 64 slots); 42 and 43 lack a predecessor
-        self.assertEqual(got, list(range(23, 41)))
+        # qwords 16..20 are gone (84 written, 64 slots); 20 and 21 lack a predecessor
+        self.assertEqual(got, list(range(12, 41)))
+        with unittest.mock.patch.object(g, "LIVE_RING_BYTES", (65 * 8,)):  # 22 more: one record in flight
+            self.assertEqual(self.capture(lambda q: q + [SITE, 41, SITE, 42])[1], list(range(23, 41)))
 
     def test_a_pipe_is_read_once(self):
         r, w = os.pipe()
@@ -100,6 +106,11 @@ class Capture(unittest.TestCase):
         mixed = [666] + new[1:]
         same, got = self.capture(lambda _: new, qwords=mixed)
         self.assertEqual((same, got), (False, list(range(2, 21))))
+
+    def test_slots_that_a_boot_left_equal_make_no_record(self):
+        m2, m5 = 3 << 56 | 2 << 48 | 0x1000, 3 << 56 | 5 << 48 | 0x2000
+        for old, new in (([SITE, 5, 7, 10], [SITE, 5, 8, 20]), ([m2, 10, 7, m5, 30], [m2, 10, 8, m5, 40])):
+            self.assertEqual(self.capture(lambda _: new, qwords=old), (False, []))
 
 
 class CaptureAcrossTeardown(unittest.TestCase):
@@ -135,6 +146,26 @@ class CaptureAcrossTeardown(unittest.TestCase):
         body = {name: b for name, b, _ in g.rings(got)}
         self.assertEqual(body["LOGINIT"], init)
         self.assertEqual([r[0] for r in g.records(body["LOGRM"])], [30])  # 20 lacks its predecessor
+
+    def test_marked_slots_are_counted_as_lost(self):
+        old = [g.LOG_LOST_POISON, SITE, 1, SITE, 2]
+        first, second = (self.stream((b"LOGRM", ring(8, q))) for q in (old, old + [SITE, 3, SITE, 4, 5]))
+        ((_, _, lost),) = g.rings(self.capture(first, second)[0])
+        self.assertEqual(lost, 1)  # the slot the driver marked is not counted twice
+
+    def test_the_first_read_is_kept_when_the_file_cannot_be_rewound(self):
+        first = self.stream((b"LOGRM", ring(64, [SITE, 10, SITE, 20])))
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(first)
+            f.flush()
+            raw = open(f.name, "rb", buffering=0)
+            gone = unittest.mock.MagicMock(wraps=raw)
+            gone.__enter__.return_value = gone
+            gone.seek.side_effect = OSError(5, "Input/output error")
+            err = io.StringIO()
+            with raw, unittest.mock.patch.object(g, "open", lambda *a, **k: gone, create=True), contextlib.redirect_stderr(err):
+                self.assertEqual(g.capture(f.name), first)
+            self.assertIn("LOGRM: gone or replaced", err.getvalue())
 
     def test_the_first_read_is_kept_when_there_is_no_second(self):
         first = self.stream((b"LOGRM", ring(64, [SITE, 10, SITE, 20])))
@@ -211,6 +242,11 @@ class LibOS3Poison(unittest.TestCase):
         recs = g.records(ring(16, [older, 10, poison, 7, newer, 30]), lost=2)
         self.assertEqual([r[0] for r in recs], [10])
         self.assertEqual(recs[0][3], [])
+
+    def test_a_rejected_record_s_arguments_are_no_records(self):
+        older = self.packed(2)
+        qwords = [older, 10, older, 20, g.LOG_LOST_POISON, self.packed(5), 30]
+        self.assertEqual([r[0] for r in g.records(ring(16, qwords), lost=1)], [10])
 
     def test_poisoned_tail_does_not_hide_packed_records(self):
         poison = g.LOG_LOST_POISON

@@ -637,7 +637,8 @@ a new entry starts at SD-26.
   4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten (slots lost during the read are marked in
   the data), and nothing is left once GSP-RM is torn down.
 - **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
-  `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`).
+  `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`). It starts
+  over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now.
 - **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
 - **Status:** open.
