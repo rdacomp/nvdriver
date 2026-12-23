@@ -449,6 +449,29 @@ fn top_irq_keeps_acknowledged_slots_when_a_later_servicing_write_fails() {
 }
 
 #[test]
+fn top_irq_does_not_commit_a_refused_nonstall_mask_write() {
+    let r = routing();
+    let mut m = Mock::default();
+    // GR acknowledges its source; CE reports no status and becomes stuck, but the
+    // PMC enable clear for the stuck bit fails.
+    m.set(PMC_INTR_NONSTALL, 1 << 12 | 1 << 10);
+    m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+    let mut io = FailingBar0::from_mock(m);
+    io.fail_on_write = Some(PMC_INTR_EN_CLEAR_NONSTALL);
+    let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), r.gr_stall_mask(), false);
+    assert_eq!(t.slots, 1 << SLOT_GR0);
+    assert_eq!(
+        t.stuck, 0,
+        "a refused enable clear leaves the CE bit out of the committed mask"
+    );
+    assert!(t.claimed);
+    assert_eq!(action, IrqResult::WakeThread);
+    assert_eq!(io.mock.wrote(GR_NONSTALL_STATUS), [NONSTALL_BIT]);
+    assert!(io.mock.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
+    assert!(io.mock.wrote(MSI_REARM).is_empty());
+}
+
+#[test]
 fn storm_guard_trips_only_above_the_limit_inside_one_window() {
     let (mut s, mut c) = (0u64, 0u32);
     let t0 = 5_000_000_000u64;

@@ -3569,12 +3569,16 @@ pub(crate) unsafe fn stop_channel_context(
                     let _ = node.classes.channels.mark_stopped(client, handle);
                     // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
                     if engine.active
-                        && live_stop_unconfirmed(engine.evict_ctx_checked(
-                            info.gpu,
-                            info.group_id,
-                            info.id,
-                            info.instance,
-                        ))
+                        && live_stop_unconfirmed(
+                            engine
+                                .evict_ctx_checked(
+                                    info.gpu,
+                                    info.group_id,
+                                    info.id,
+                                    info.instance,
+                                )
+                                .status,
+                        )
                     {
                         return ChannelStop::Unconfirmed;
                     }
@@ -3992,6 +3996,34 @@ mod recovery_tests {
         assert!(!live_stop_unconfirmed(status::OK));
         assert!(!live_stop_unconfirmed(NvStatus(0x65)));
         assert!(live_stop_unconfirmed(status::INVALID_STATE));
+    }
+
+    #[test]
+    fn gp102_power_limit_selection_replaces_the_generic_envelope() {
+        use nv_rs_core::rmapi::nvml_ctrl::PwrLimits;
+        let generic = PwrLimits {
+            min_mw: 150_000,
+            default_mw: 275_000,
+            max_mw: 300_000,
+        };
+        let normalized = PwrLimits {
+            min_mw: 150_000,
+            default_mw: 250_000,
+            max_mw: 300_000,
+        };
+        let mut selection = Some((Some(generic), [0x130, 2, 0], 0x1b06_10de));
+        super::select_gp102_power_limits(
+            &mut selection,
+            normalized,
+            [0x130, 2, 0],
+            0x1b06_10de,
+        );
+        assert_eq!(selection, Some((Some(normalized), [0x130, 2, 0], 0x1b06_10de)));
+        assert_eq!(
+            selection.and_then(|(limits, _, _)| limits),
+            Some(normalized),
+            "final publication must use the GP102-normalized default"
+        );
     }
 
     #[test]
@@ -5391,6 +5423,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     if lim.is_ordered() {
                         facts.vbios_pwr_limits = Some(lim);
                         facts.power_limit_mw = lim.resolve_stored(stored);
+                        select_gp102_power_limits(
+                            &mut power_limits,
+                            lim,
+                            facts.arch(),
+                            facts.pci_device_id,
+                        );
                     }
                     #[cfg(not(test))]
                     set_gpu_vbios_power_limits(gpu_id, lim.min_mw, lim.default_mw, lim.max_mw);
@@ -6724,6 +6762,22 @@ fn store_vbios_power_limits(slot: &PowerLimitSlot, min_mw: u32, default_mw: u32,
     slot.vbios_min_mw.store(min_mw, Ordering::Relaxed);
     slot.vbios_default_mw.store(default_mw, Ordering::Relaxed);
     slot.vbios_max_mw.store(max_mw, Ordering::Release);
+}
+
+/// The GP102 per-board reader normalizes the VBIOS envelope (for example a
+/// 275 W rated table defaults to the 250 W driver cap); store that envelope
+/// so the final publication does not overwrite it with the generic reader's.
+fn select_gp102_power_limits(
+    selection: &mut Option<(
+        Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>,
+        [u32; 3],
+        u32,
+    )>,
+    limits: nv_rs_core::rmapi::nvml_ctrl::PwrLimits,
+    arch: [u32; 3],
+    pci_device_id: u32,
+) {
+    *selection = Some((Some(limits), arch, pci_device_id));
 }
 
 /// Records VBIOS `PWR_POLICY` TGP limits `(min_mw, default_mw, max_mw)` for `gpu_id`

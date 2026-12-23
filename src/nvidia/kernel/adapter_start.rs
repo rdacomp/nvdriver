@@ -2985,13 +2985,13 @@ fn park_legacy_runtime(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn serve_gp107_runtime(
-    lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     fb_bytes: u64,
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
     golden: Option<crate::gp107_firmware::ImageBuffer>,
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    restore_gddr5x: &mut bool,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
@@ -3037,23 +3037,11 @@ fn serve_gp107_runtime(
         // stays for the next open, like the legacy path.
         crate::rmapi_node::deactivate_runtime_checked(pci, abandoned)
             .map_err(Gp107RuntimeError::Uncertain)?;
-        let mut restore_err: Option<i32> = None;
-        if !abandoned
+        // Restore the GDDR5X baseline only after the firmware cycle stops
+        // (including its PMU MCLK teardown), never from this callback.
+        *restore_gddr5x = !abandoned
             && profile.id.is_pascal()
-            && load_retained_gddr5x_baseline(pci).is_some()
-        {
-            match lease.lock_register_io() {
-                Ok(mut g) => {
-                    if let Err(err) = restore_retained_gddr5x_baseline(pci, &mut g) {
-                        restore_err = Some(err);
-                    }
-                }
-                Err(err) => restore_err = Some(err),
-            }
-        }
-        if let Some(err) = restore_err {
-            return Err(Gp107RuntimeError::Clean(err));
-        }
+            && load_retained_gddr5x_baseline(pci).is_some();
         stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
     }
 }
@@ -3076,6 +3064,31 @@ fn note_gp107_firmware(
 fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
     let retained = crate::gp107_firmware::is_quarantined(pci);
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, u32::from(!retained)) };
+}
+
+/// Whether the deferred GDDR5X timing restore runs once the firmware cycle has
+/// stopped: only when the callback retired the engines and the cycle is not
+/// quarantined (a quarantined cycle may still own the GPU).
+const fn runtime_gddr5x_restore_allowed(pending: bool, quarantined: bool) -> bool {
+    pending && !quarantined
+}
+
+/// Restores the retained GDDR5X baseline after the signed firmware cycle stopped.
+/// A quarantined cycle leaves the baseline retained for the next open.
+fn restore_gddr5x_after_firmware_stop(lease: &GpuLease, pending: bool) -> Option<i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    let quarantined = crate::gp107_firmware::is_quarantined(lease.pci_token());
+    #[cfg(nv_rs_edu_guest)]
+    let quarantined = false;
+    if !runtime_gddr5x_restore_allowed(pending, quarantined) {
+        return None;
+    }
+    // SAFETY: the lease owns the live GPU reference and the register lock
+    // excludes concurrent BAR0 users; the firmware cycle has already stopped.
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => restore_retained_gddr5x_baseline(lease.pci_token(), &mut guard).err(),
+        Err(err) => Some(err),
+    }
 }
 
 /// Restores a retained GDDR5X timing baseline after a signed-startup failure
@@ -3102,8 +3115,8 @@ fn signed_gddr5x_restore_allowed(callback_ran: bool, quarantined: bool) -> bool 
 /// before its callback ran and the firmware cycle retired cleanly. A
 /// quarantined cycle means firmware may still own the GPU, so restoration
 /// stays pending for the next open. Once `serve_gp107_runtime` has started the
-/// runtime may own the GPU, so a callback error leaves restoration to that
-/// path.
+/// runtime may own the GPU, so a callback error leaves restoration to the
+/// post-teardown path.
 fn restore_signed_gddr5x_before_ownership(
     lease: &GpuLease,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
@@ -3151,6 +3164,7 @@ fn try_gp107_runtime_pmu(
         return Err(error);
     }
     let mut callback_ran = false;
+    let mut restore_gddr5x = false;
     let result = firmware.run_runtime_inner(
         lease,
         shadow,
@@ -3159,19 +3173,31 @@ fn try_gp107_runtime_pmu(
         board.as_ref(),
         |resources, golden, clock| {
             callback_ran = true;
-            serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, golden, clock)
+            serve_gp107_runtime(
+                pci,
+                profile,
+                fb_bytes,
+                resources,
+                golden,
+                clock,
+                &mut restore_gddr5x,
+            )
         },
     );
     note_gp107_retirement(pci);
+    let restore_err = restore_gddr5x_after_firmware_stop(lease, restore_gddr5x);
     match result {
-        Ok(()) => Ok(true),
+        Ok(()) => match restore_err {
+            Some(error) => Err(error),
+            None => Ok(true),
+        },
         Err(Gp107ClockRunError::Fallback(error)) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
             Ok(false)
         }
         Err(Gp107ClockRunError::Fatal(error)) => {
             restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);
-            Err(error)
+            Err(restore_err.unwrap_or(error))
         }
     }
 }
@@ -3319,15 +3345,30 @@ fn try_gp107_signed_runtime(
         return Err(error);
     }
     let mut callback_ran = false;
+    let mut restore_gddr5x = false;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
         callback_ran = true;
-        serve_gp107_runtime(lease, pci, profile, fb_bytes, resources, golden, None)
+        serve_gp107_runtime(
+            pci,
+            profile,
+            fb_bytes,
+            resources,
+            golden,
+            None,
+            &mut restore_gddr5x,
+        )
     });
     if result.is_err() {
         restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);
     }
+    let restore_err = restore_gddr5x_after_firmware_stop(lease, restore_gddr5x);
     note_gp107_retirement(pci);
-    result.map(|()| true)
+    match (result, restore_err) {
+        (Ok(()), Some(error)) => Err(error),
+        (Ok(()), None) => Ok(true),
+        (Err(_), Some(restore_error)) => Err(restore_error),
+        (Err(error), None) => Err(error),
+    }
 }
 
 #[inline(never)]
@@ -4842,24 +4883,65 @@ mod pm_verify_tests {
     #[test]
     fn signed_runtime_restores_gddr5x_only_after_confirmed_engine_retirement() {
         let source = include_str!("adapter_start.rs");
-        let start = source
+        let serve_start = source
             .find("fn serve_gp107_runtime(")
             .expect("signed runtime callback");
-        let body = &source[start..];
-        let end = body
+        let serve = &source[serve_start..];
+        let serve_end = serve
             .find("\n#[cfg(not(nv_rs_edu_guest))]\nfn note_gp107_firmware(")
             .expect("next function");
-        let body = &body[..end];
-        let retire = body
+        let serve = &serve[..serve_end];
+        let retire = serve
             .find("deactivate_runtime_checked(pci, abandoned)")
             .expect("engine retirement");
-        let restore = body
-            .find("restore_retained_gddr5x_baseline")
-            .expect("timing restore");
+        let signal = serve
+            .find("*restore_gddr5x =")
+            .expect("timing restore signal");
         assert!(
-            retire < restore,
-            "GDDR5X timings must not be restored before engine retirement is confirmed"
+            retire < signal,
+            "GDDR5X restore must wait for confirmed engine retirement"
         );
+        assert!(
+            !serve.contains("restore_retained_gddr5x_baseline"),
+            "the runtime callback must not restore timings before the firmware cycle stops"
+        );
+        let helper_start = source
+            .find("fn restore_gddr5x_after_firmware_stop(")
+            .expect("post-teardown timing restore");
+        let helper = &source[helper_start..];
+        let helper_end = helper
+            .find("\nfn restore_signed_gddr5x_timings(")
+            .expect("next function");
+        let helper = &helper[..helper_end];
+        assert!(helper.contains("is_quarantined(lease.pci_token())"));
+        assert!(helper.contains("restore_retained_gddr5x_baseline"));
+        for (entry, run_call) in [
+            ("fn try_gp107_runtime_pmu(", "firmware.run_runtime_inner("),
+            ("fn try_gp107_signed_runtime(", "firmware.run_runtime("),
+        ] {
+            let start = source.find(entry).expect(entry);
+            let end = source[start..]
+                .find("\nfn ")
+                .map(|offset| start + offset)
+                .unwrap_or(source.len());
+            let body = &source[start..end];
+            let run = body.find(run_call).expect("firmware run call");
+            let restore = body
+                .find("restore_gddr5x_after_firmware_stop(lease, restore_gddr5x)")
+                .expect("post-teardown timing restore");
+            assert!(
+                run < restore,
+                "{entry}: GDDR5X timings must be restored after PMU teardown completes"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_gddr5x_restore_requires_clean_firmware_stop() {
+        assert!(super::runtime_gddr5x_restore_allowed(true, false));
+        assert!(!super::runtime_gddr5x_restore_allowed(true, true));
+        assert!(!super::runtime_gddr5x_restore_allowed(false, false));
+        assert!(!super::runtime_gddr5x_restore_allowed(false, true));
     }
 
     #[test]

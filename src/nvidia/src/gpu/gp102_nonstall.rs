@@ -266,6 +266,11 @@ fn top_inner(
     t.stuck &= !cleared;
     if t.stuck != 0 {
         io.wr(PMC_INTR_EN_CLEAR_NONSTALL, t.stuck);
+        if io.failed() {
+            // The enable clear did not reach BAR0: the bit is still enabled in
+            // hardware, so do not commit its removal to the caller's mask.
+            t.stuck = 0;
+        }
     }
     (t, io.failed())
 }

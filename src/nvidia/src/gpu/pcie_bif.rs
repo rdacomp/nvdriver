@@ -608,6 +608,9 @@ impl PcieBifState {
         let saved_lcs2 = io
             .read32(NV_XVE_LINK_CONTROL_STATUS_2)
             .map_err(RetrainFailure::Clean)?;
+        if super::bar0_poll::is_pri_fault_word(saved_lcs2) {
+            return Err(RetrainFailure::Clean(super::stage::GPU_IS_LOST));
+        }
         io.write32(
             NV_XVE_LINK_CONTROL_STATUS_2,
             (saved_lcs2 & !0xf) | (effective as u32),
@@ -616,6 +619,9 @@ impl PcieBifState {
         let mut retrain_triggered = false;
         let result: Result<PcieSpeed, NvStatus> = (|| {
             let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            if super::bar0_poll::is_pri_fault_word(cur1) {
+                return Err(super::stage::GPU_IS_LOST);
+            }
             io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             retrain_triggered = true;
             Self::wait_for_link_training_clear(io, &mut delay_us)?;
@@ -636,9 +642,10 @@ impl PcieBifState {
         // restoring `orig_lcs2` succeeded and a retrain was already kicked off.
         let rollback = match io.write32(NV_XVE_LINK_CONTROL_STATUS_2, saved_lcs2) {
             Ok(()) if retrain_triggered => match io.read32(NV_XVE_LINK_CONTROL_STATUS) {
-                Ok(cur1) => io
+                Ok(cur1) if !super::bar0_poll::is_pri_fault_word(cur1) => io
                     .write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)
                     .err(),
+                Ok(_) => Some(super::stage::GPU_IS_LOST),
                 Err(error) => Some(error),
             },
             Ok(()) => None,
@@ -727,9 +734,14 @@ impl PcieBifState {
         if before == effective {
             // A previous PEX command left busy by a timeout can still complete
             // and move the link after this matching-speed readback: confirm it
-            // is idle before reporting the link already restored.
+            // is idle and re-sample the negotiated speed before reporting the
+            // link already restored.
             confirm_pex_idle(io).map_err(|st| (st, Some(before)))?;
-            return Ok((before, before));
+            let settled = self
+                .read_link_status(io)
+                .map_err(|st| (st, Some(before)))?
+                .speed;
+            return Ok((before, settled));
         }
         self.retrain_to_effective_speed(io, before, effective, delay_us)
             .map(|outcome| (before, outcome.after))
@@ -1706,6 +1718,185 @@ mod tests {
                 |_| {},
             ),
             Ok((PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+    }
+
+    #[test]
+    fn retrain_rejects_pri_fault_lcs2_and_strobe_samples() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // A faulted target word must be rejected before writing a derived value.
+        let mut regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 0xbadf_1100,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((crate::gpu::stage::GPU_IS_LOST, Some(PcieSpeed::Gen1)))
+        );
+        assert_eq!(
+            regs.lcs2, 0xbadf_1100,
+            "faulted target word was not written"
+        );
+        assert_eq!(
+            regs.lcs,
+            (16 << 20) | (1 << 16),
+            "no retrain strobe written"
+        );
+
+        // The LCS sample used for the initial strobe is validated before the write.
+        struct InitialStrobeFault {
+            lcs_reads: u32,
+            lcs: u32,
+            lcs2: u32,
+            lcs_writes: u32,
+        }
+        impl RegisterIo for InitialStrobeFault {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        if self.lcs_reads == 2 {
+                            Ok(0xbadf_1100)
+                        } else {
+                            Ok(self.lcs)
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.lcs_writes += 1;
+                    self.lcs = value;
+                } else if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
+                    self.lcs2 = value;
+                }
+                Ok(())
+            }
+        }
+        let mut regs = InitialStrobeFault {
+            lcs_reads: 0,
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 3,
+            lcs_writes: 0,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((crate::gpu::stage::GPU_IS_LOST, Some(PcieSpeed::Gen1)))
+        );
+        assert_eq!(regs.lcs_writes, 0, "no strobe derived from a PRI fault");
+        assert_eq!(regs.lcs2, 3, "endpoint target restored");
+
+        // The LCS sample used for a rollback strobe is validated as well.
+        struct RollbackStrobeFault {
+            lcs_reads: u32,
+            lcs_writes: u32,
+            lcs2: u32,
+        }
+        impl RegisterIo for RollbackStrobeFault {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        if self.lcs_reads <= 2 {
+                            // Entry and initial-strobe samples are valid Gen1 words.
+                            Ok((16 << 20) | (1 << 16))
+                        } else if self.lcs_reads <= 202 {
+                            // Keep training busy through the retrain poll.
+                            Ok((16 << 20) | (1 << 16) | LINK_STATUS_TRAINING_BIT)
+                        } else {
+                            // The rollback sample reports a PRI fault.
+                            Ok(0xbadf_1100)
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.lcs_writes += 1;
+                } else if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
+                    self.lcs2 = value;
+                }
+                Ok(())
+            }
+        }
+        let mut regs = RollbackStrobeFault {
+            lcs_reads: 0,
+            lcs_writes: 0,
+            lcs2: 3,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((NvStatus(0x65), Some(PcieSpeed::Gen1)))
+        );
+        assert_eq!(
+            regs.lcs_writes, 1,
+            "rollback must not write a strobe derived from a PRI fault"
+        );
+        assert_eq!(regs.lcs2, 3);
+    }
+
+    #[test]
+    fn matching_speed_resamples_after_confirming_pex_idle() {
+        struct PendingGen1Completion {
+            lcs: u32,
+            lcs2: u32,
+            completed: bool,
+        }
+        impl RegisterIo for PendingGen1Completion {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(0),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        if !self.completed {
+                            // A timed-out Gen1 command completes while confirming PEX idle.
+                            self.completed = true;
+                            self.lcs = (self.lcs & !(0xf << 16)) | (1 << 16);
+                        }
+                        Ok(0)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = PendingGen1Completion {
+            lcs: (16 << 20) | (3 << 16),
+            lcs2: 3,
+            completed: false,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen1)),
+            "a pending Gen1 completion between the samples must not report Gen3"
         );
     }
 

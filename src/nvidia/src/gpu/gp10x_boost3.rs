@@ -2107,6 +2107,18 @@ impl Boost3Governor {
         true
     }
 
+    /// Update the governor when a parked GPU wakes to the rated point (`rated_idx`).
+    ///
+    /// An idle park and wake are not a new CUDA session: unlike [`Self::on_raise_at`],
+    /// the failure count and recovery state stay so cumulative faults still latch at
+    /// [`BOOST3_MAX_SESSION_FAILURES`]. The explicit CUDA release boundary
+    /// ([`Self::reset_at`]) resets that history. Returns `true` when the fast governor
+    /// tick should be enabled.
+    pub fn on_wake_at(&mut self, rated_idx: usize) -> bool {
+        self.current_idx = rated_idx;
+        !self.latched_rated
+    }
+
     /// The ladder was rebuilt: `idx` is where the running point now sits. Indices are only
     /// meaningful within one ladder, so the governor's position has to follow a rebuild
     /// or its next step starts from a different point than the hardware is at. The fault
@@ -5241,6 +5253,84 @@ mod tests {
         assert!(gov.is_latched());
         assert_eq!(gov.consecutive_failures(), BOOST3_MAX_CONSECUTIVE_FAILURES);
         assert_eq!(gov.session_failures(), BOOST3_MAX_CONSECUTIVE_FAILURES);
+    }
+
+    #[test]
+    fn wake_preserves_session_failures_and_recovery_across_park_cycles() {
+        let rated_idx = 3;
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(rated_idx);
+        let out = gov.step_with_floor(
+            Some(60),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            10,
+            rated_idx,
+            rated_idx,
+            9,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(out.target_idx, rated_idx);
+        assert!(!out.latched);
+        let failures = gov.session_failures();
+        let consecutive = gov.consecutive_failures();
+        assert_eq!(failures, 1);
+        assert_eq!(consecutive, 1);
+
+        // A wake updates the running index and enables the fast tick without
+        // clearing the fault count or recovery state.
+        assert!(gov.on_wake_at(rated_idx));
+        assert_eq!(gov.current_idx(), rated_idx);
+        assert_eq!(gov.session_failures(), failures);
+        assert_eq!(gov.consecutive_failures(), consecutive);
+
+        // One failure between each park and wake still reaches the cumulative latch;
+        // a clean tick between faults keeps the consecutive-failure counter low.
+        for n in 2..=BOOST3_MAX_SESSION_FAILURES {
+            let _ = gov.step_with_floor(
+                Some(55),
+                Some(120_000),
+                Boost3FaultKind::None,
+                10,
+                rated_idx,
+                rated_idx,
+                9,
+                250_000,
+                84,
+                false,
+            );
+            assert!(!gov.is_latched());
+            let out = gov.step_with_floor(
+                Some(60),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                10,
+                rated_idx,
+                rated_idx,
+                9,
+                250_000,
+                84,
+                false,
+            );
+            assert_eq!(gov.session_failures(), n);
+            assert_eq!(out.latched, n == BOOST3_MAX_SESSION_FAILURES);
+            let _ = gov.on_wake_at(rated_idx);
+        }
+        assert!(gov.is_latched());
+        assert_eq!(gov.session_failures(), BOOST3_MAX_SESSION_FAILURES);
+        assert!(
+            !gov.on_wake_at(rated_idx),
+            "a latched wake keeps the fast tick off until release"
+        );
+        assert!(gov.is_latched());
+
+        // The explicit CUDA release boundary resets the history.
+        gov.reset_at(rated_idx);
+        assert_eq!(gov.session_failures(), 0);
+        assert_eq!(gov.consecutive_failures(), 0);
+        assert!(!gov.is_latched());
     }
 
     #[test]

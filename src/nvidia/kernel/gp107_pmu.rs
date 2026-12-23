@@ -3469,6 +3469,28 @@ fn divider_rollback_point(
     }
 }
 
+/// The lower-rail obligation after a completed deep-park transaction: `Some` with
+/// whether the verified active rail stays below the boot baseline, or `None` when an
+/// unconfirmed divider rollback leaves the hardware rail unverified and the earlier
+/// recorded obligation must be preserved.
+const fn deep_rail_lowered_after_outcome(
+    current_rail: LogicRail,
+    baseline: LogicRail,
+    outcome: DividerParkResult,
+) -> Option<bool> {
+    if matches!(
+        outcome,
+        DividerParkResult::Unconfirmed {
+            rail_verified: false,
+            ..
+        }
+    ) {
+        None
+    } else {
+        Some(current_rail.target_uv < baseline.target_uv)
+    }
+}
+
 /// Deep-idle state applied around the host-divider transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeepIdleRecord {
@@ -3553,15 +3575,17 @@ struct FailedParkState {
     clock_changed: bool,
     voltage_changed: bool,
     upward_restore_pending: bool,
+    deep_rail_lowered: bool,
 }
 
 impl FailedParkState {
-    const fn terminal(video_moved: bool, baseline_recovered: bool) -> Self {
+    const fn terminal(video_moved: bool, baseline_recovered: bool, rail_lowered: bool) -> Self {
         Self {
             video_lowered: video_moved,
             clock_changed: !baseline_recovered,
             voltage_changed: !baseline_recovered,
             upward_restore_pending: !baseline_recovered,
+            deep_rail_lowered: !baseline_recovered && rail_lowered,
         }
     }
 
@@ -3570,6 +3594,7 @@ impl FailedParkState {
         hardware.clock_changed = self.clock_changed;
         hardware.voltage_changed = self.voltage_changed;
         hardware.upward_restore_pending = self.upward_restore_pending;
+        hardware.deep_rail_lowered = self.deep_rail_lowered;
     }
 }
 
@@ -4413,6 +4438,12 @@ impl ClockHardware {
             self.upward_restore_pending = true;
             BoardGroups::request_fll(io, transport, target, false, packet)?;
             if rail_changed {
+                if target.rail.target_uv < baseline.rail.target_uv {
+                    // Record a possible below-baseline rail before the VOLT SET:
+                    // failed recovery must keep the obligation until a sufficient
+                    // voltage is verified.
+                    self.deep_rail_lowered = true;
+                }
                 BoardGroups::set_logic_voltage(
                     io,
                     transport,
@@ -4453,8 +4484,13 @@ impl ClockHardware {
                 };
                 let active = record.finish_divider(target, self.baseline.rail, outcome);
                 record.apply(self);
-                self.deep_rail_lowered =
-                    self.current.rail.target_uv < self.baseline.rail.target_uv;
+                if let Some(lowered) = deep_rail_lowered_after_outcome(
+                    self.current.rail,
+                    self.baseline.rail,
+                    outcome,
+                ) {
+                    self.deep_rail_lowered = lowered;
+                }
                 Ok(Some(active?))
             }
             Err(status) => {
@@ -4491,6 +4527,9 @@ impl ClockHardware {
                         self.upward_restore_pending = true;
                         BoardGroups::request_fll(io, transport, fallback, false, packet)?;
                         if fallback_rail_changed {
+                            if fallback.rail.target_uv < baseline.rail.target_uv {
+                                self.deep_rail_lowered = true;
+                            }
                             BoardGroups::set_logic_voltage(
                                 io,
                                 transport,
@@ -4535,8 +4574,13 @@ impl ClockHardware {
                         let outcome = self.try_park_host_divider(io, transport);
                         let active = record.finish_divider(fallback, self.baseline.rail, outcome);
                         record.apply(self);
-                        self.deep_rail_lowered =
-                            self.current.rail.target_uv < self.baseline.rail.target_uv;
+                        if let Some(lowered) = deep_rail_lowered_after_outcome(
+                            self.current.rail,
+                            self.baseline.rail,
+                            outcome,
+                        ) {
+                            self.deep_rail_lowered = lowered;
+                        }
                         return Ok(Some(active?));
                     }
                 }
@@ -4577,7 +4621,13 @@ impl ClockHardware {
                         .is_ok(),
                         Err(_) => false,
                     };
-                FailedParkState::terminal(video_moved, fallback.is_ok() && rail_verified).apply(self);
+                let keep_lower_rail = self.deep_rail_lowered && !rail_verified;
+                FailedParkState::terminal(
+                    video_moved,
+                    fallback.is_ok() && rail_verified,
+                    keep_lower_rail,
+                )
+                .apply(self);
                 Err(status)
             }
         }
@@ -4628,6 +4678,11 @@ impl ClockHardware {
         let Some(point) = self.deep_idle_divider else {
             return DividerParkResult::Unavailable;
         };
+        if point.rail.target_uv < self.baseline.rail.target_uv {
+            // Record the possible below-baseline rail before the divider step's
+            // VOLT SET; an unconfirmed rollback preserves this obligation.
+            self.deep_rail_lowered = true;
+        }
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             match self.packet.bytes_mut().try_into() {
                 Ok(packet) => packet,
@@ -5014,7 +5069,12 @@ impl ClockHardware {
                 };
                 b3.rated_point = ladder_rated;
                 b3.last_logged_khz = target.clocks.gpc_khz;
-                if b3.gov.on_raise_at(rated_idx) {
+                let fresh_tick = if wake {
+                    b3.gov.on_wake_at(rated_idx)
+                } else {
+                    b3.gov.on_raise_at(rated_idx)
+                };
+                if fresh_tick {
                     if let Some(idx) = wake_idx {
                         b3.gov.rebase(idx);
                     }
@@ -8517,25 +8577,98 @@ mod tests {
     fn failed_park_terminal_state_keeps_the_video_flag_for_wake_and_teardown() {
         for video_moved in [false, true] {
             for baseline_recovered in [false, true] {
-                let state = FailedParkState::terminal(video_moved, baseline_recovered);
-                assert_eq!(
-                    state.video_lowered, video_moved,
-                    "wake and teardown restore a video clock left parked by the failed park"
-                );
-                assert_eq!(state.clock_changed, !baseline_recovered);
-                assert_eq!(state.voltage_changed, !baseline_recovered);
-                assert_eq!(state.upward_restore_pending, !baseline_recovered);
-                assert_eq!(
-                    restore_fll_ascending(false, state.upward_restore_pending),
-                    !baseline_recovered,
-                    "an unrecovered failed park keeps the upward baseline restore order"
-                );
+                for rail_lowered in [false, true] {
+                    let state = FailedParkState::terminal(video_moved, baseline_recovered, rail_lowered);
+                    assert_eq!(
+                        state.video_lowered, video_moved,
+                        "wake and teardown restore a video clock left parked by the failed park"
+                    );
+                    assert_eq!(state.clock_changed, !baseline_recovered);
+                    assert_eq!(state.voltage_changed, !baseline_recovered);
+                    assert_eq!(state.upward_restore_pending, !baseline_recovered);
+                    assert_eq!(
+                        state.deep_rail_lowered,
+                        rail_lowered && !baseline_recovered,
+                        "an unrecovered lower-rail park keeps the rail obligation for retry"
+                    );
+                    assert_eq!(
+                        restore_fll_ascending(false, state.upward_restore_pending),
+                        !baseline_recovered,
+                        "an unrecovered failed park keeps the upward baseline restore order"
+                    );
+                    assert_eq!(
+                        early_baseline_rail_restore(true, false, state.deep_rail_lowered, false),
+                        state.deep_rail_lowered,
+                        "the retry settles the baseline rail before higher baseline FLL clocks"
+                    );
+                }
             }
         }
         // A normal boost-to-baseline restore keeps the descending order.
         assert!(!restore_fll_ascending(false, false));
         assert!(restore_fll_ascending(true, false));
         assert!(restore_fll_ascending(false, true));
+    }
+
+    #[test]
+    fn unconfirmed_divider_rollback_preserves_the_recorded_lower_rail_obligation() {
+        let baseline = LogicRail {
+            target_uv: 693_750,
+            minimum_uv: 693_750,
+        };
+        let lowered = LogicRail {
+            target_uv: 650_000,
+            minimum_uv: 650_000,
+        };
+        let point = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 139_000,
+                xbar_khz: 405_000,
+                sys_khz: 405_000,
+            },
+            rail: lowered,
+        };
+        assert_eq!(
+            deep_rail_lowered_after_outcome(
+                lowered,
+                baseline,
+                DividerParkResult::Parked(point),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            deep_rail_lowered_after_outcome(
+                baseline,
+                baseline,
+                DividerParkResult::RolledBack {
+                    rail_restored: true,
+                },
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            deep_rail_lowered_after_outcome(
+                baseline,
+                baseline,
+                DividerParkResult::Unconfirmed {
+                    status: INVALID_STATE,
+                    rail_verified: true,
+                },
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            deep_rail_lowered_after_outcome(
+                lowered,
+                baseline,
+                DividerParkResult::Unconfirmed {
+                    status: INVALID_STATE,
+                    rail_verified: false,
+                },
+            ),
+            None,
+            "an unverified divider rollback keeps the earlier lower-rail obligation"
+        );
     }
 
     #[test]
@@ -8599,8 +8732,9 @@ mod tests {
             let video_moved = outcome.clock_may_have_moved();
             assert_eq!(video_moved, moved);
             assert_eq!(fallback_clears_video_client(true, video_moved), clears);
-            let state = FailedParkState::terminal(video_moved, true);
+            let state = FailedParkState::terminal(video_moved, true, false);
             assert_eq!(state.video_lowered, moved);
+            assert!(!state.deep_rail_lowered);
         }
     }
 

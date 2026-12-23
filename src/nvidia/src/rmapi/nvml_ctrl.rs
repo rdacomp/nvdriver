@@ -312,6 +312,7 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
 
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
+#[cfg(test)]
 fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
     prom_bit_scan(rd32, true).map(prom_bit_offsets)
 }
@@ -546,35 +547,13 @@ const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_00
 /// VBIOS-declared maximum, matching stock behaviour.
 #[inline(never)]
 pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
-    const TOKEN_PERF: u8 = 0x50;
     const BIT_P_POWER_POLICY_PTR: u32 = 0x2c;
 
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
-    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
-
-    let mut pp_raw = 0u32;
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        let tid = prom_u8(&mut rd32, p);
-        let tver = prom_u8(&mut rd32, p + 1);
-        let tsize = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if tsize > PROM_BYTES - dptr {
-            continue;
-        }
-        if tid == TOKEN_PERF && tver == 2 && tsize >= BIT_P_POWER_POLICY_PTR + 4 {
-            pp_raw = prom_u32(&mut rd32, dptr + BIT_P_POWER_POLICY_PTR);
-            break;
-        }
-    }
+    // The shared resolver picks the last usable BIT 'P' v2 token and keeps its
+    // directory pointer raw; only the table pointer it supplies is remapped.
+    let (dptr, image0_end, expansion_delta) =
+        prom_bit_perf_v2_token(&mut rd32, BIT_P_POWER_POLICY_PTR + 4)?;
+    let pp_raw = prom_u32(&mut rd32, dptr + BIT_P_POWER_POLICY_PTR);
 
     let pptr = adjust_prom_ptr(pp_raw, image0_end, expansion_delta)?;
     if pptr.checked_add(4)? > PROM_BYTES {
@@ -7455,6 +7434,72 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn read_prom_vbios_power_limits_keeps_raw_token_pointer_and_uses_last_p_token() {
+        let mut rom = [0u8; 0x3000];
+        // Image 0 = 0x400, UEFI expansion image 1 = 0x400 (delta 0x400).
+        rom[0] = 0x55;
+        rom[1] = 0xaa;
+        rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x50..0x52].copy_from_slice(&2u16.to_le_bytes());
+        rom[0x400] = 0x55;
+        rom[0x401] = 0xaa;
+        rom[0x418..0x41a].copy_from_slice(&0x0040u16.to_le_bytes());
+        rom[0x440..0x444].copy_from_slice(b"PCIR");
+        rom[0x450..0x452].copy_from_slice(&2u16.to_le_bytes());
+        rom[0x454] = 0x03;
+        rom[0x455] = 0x80;
+
+        rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x108] = 12;
+        rom[0x109] = 6;
+        rom[0x10a] = 2;
+        let cksum = rom[0x100..0x10b]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[0x10b] = 0u8.wrapping_sub(cksum);
+        // Two valid P v2 tokens whose raw directory pointers are above image0_end:
+        // the first points at 0x800, the last at 0x700.
+        for (entry, ptr) in [(0x10cusize, 0x0800u16), (0x112, 0x0700)] {
+            rom[entry] = 0x50;
+            rom[entry + 1] = 2;
+            rom[entry + 2..entry + 4].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[entry + 4..entry + 6].copy_from_slice(&ptr.to_le_bytes());
+        }
+        // First token at raw 0x800 -> raw policy 0x800 -> actual 0xc00 (220 W).
+        rom[0x800 + 0x2c..0x800 + 0x30].copy_from_slice(&0x0800u32.to_le_bytes());
+        // Last token at raw 0x700 -> raw policy 0x1200 -> actual 0x1600 (250 W).
+        rom[0x700 + 0x2c..0x700 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+        let put_policy = |rom: &mut [u8; 0x3000], at: usize, min: u32, rated: u32, max: u32| {
+            rom[at..at + 4].copy_from_slice(&[0x30, 32, 42, 1]);
+            let e = at + 32;
+            rom[e] = 0x21;
+            rom[e + 1] = 0;
+            rom[e + 2..e + 6].copy_from_slice(&min.to_le_bytes());
+            rom[e + 6..e + 10].copy_from_slice(&rated.to_le_bytes());
+            rom[e + 10..e + 14].copy_from_slice(&max.to_le_bytes());
+        };
+        put_policy(&mut rom, 0xc00, 130_000, 220_000, 260_000);
+        put_policy(&mut rom, 0x1600, 150_000, 250_000, 300_000);
+        let rd = |addr: u64| {
+            let off = (addr - PROM_BASE) as usize;
+            if off + 4 <= rom.len() {
+                u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+            } else {
+                0xffff_ffff
+            }
+        };
+        assert_eq!(
+            read_prom_vbios_power_limits(rd),
+            Some(PwrLimits {
+                min_mw: 150_000,
+                default_mw: 250_000,
+                max_mw: 300_000,
+            })
+        );
     }
 
     #[test]
