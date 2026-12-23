@@ -1030,6 +1030,7 @@ struct nv_rs_kms_retained_session {
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
 	u64 lut_vram_token;
+	struct nv_rs_modeset_sysmem_park lut_park;	/* holds lut_vram_token after a module unload */
 	struct list_head retained_mem_list;
 };
 
@@ -14518,6 +14519,37 @@ static int __init nv_rs_modeset_init(void)
 	return 0;
 }
 
+/* A session whose root free never confirmed still owns buffers the firmware may be writing
+ * through.  Upstream leaves them on this module's list, which the unload then destroys while
+ * their retention slots stay consumed in the core module.  Parking hands them to that module
+ * instead: it outlives this unload, retries the free on the next open of the GPU, and keeps
+ * them allocated when the GPU itself is gone.  Consumes the session. */
+static void kms_park_retained_session(struct nv_rs_kms_retained_session *s)
+{
+	int i;
+
+	pr_warn("nvidia_rs_modeset: parking the buffers of retained client 0x%x\n", s->h_client);
+	if (s->core_pb.os_handle)
+		nv_rs_modeset_dma_park(&s->core_pb, s->gpu_id, s->h_client);
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		if (s->crc_notifier_buf[i].os_handle)
+			nv_rs_modeset_dma_park(&s->crc_notifier_buf[i], s->gpu_id, s->h_client);
+		if (s->win_pb[i].os_handle)
+			nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id, s->h_client);
+	}
+	/* The scanout backings the session retained go the same way: freeing the session
+	 * without them would leave their DMA mappings and pages unreachable. */
+	kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client);
+	if (!s->lut_vram_token) {
+		kfree(s);
+		return;
+	}
+	/* So does the LUT, which the display may still read; its record keeps the session allocated. */
+	s->lut_park.vram_token = s->lut_vram_token;
+	s->lut_park.owner = s;
+	nv_rs_modeset_sysmem_park(&s->lut_park, s->gpu_id, s->h_client);
+}
+
 static void __exit nv_rs_modeset_exit(void)
 {
 	nv_rs_modeset_register_bar1_revoke(NULL);
@@ -14529,14 +14561,8 @@ static void __exit nv_rs_modeset_exit(void)
 		nv_rs_sysfs_nvidia_modeset_linked = false;
 	}
 	kms_retire_retained_sessions(0U, false);
-	/* A session whose root free never confirmed still owns buffers the firmware may be writing
-	 * through.  Upstream leaves them on this module's list, which the unload then destroys while
-	 * their retention slots stay consumed in the core module.  Parking hands them to that module
-	 * instead: it outlives this unload, retries the free on the next open of the GPU, and keeps
-	 * them allocated when the GPU itself is gone. */
 	for (;;) {
 		struct nv_rs_kms_retained_session *s;
-		int i;
 
 		mutex_lock(&nv_rs_kms_lock);
 		if (list_empty(&nv_rs_retained_session_list)) {
@@ -14547,28 +14573,7 @@ static void __exit nv_rs_modeset_exit(void)
 				     struct nv_rs_kms_retained_session, link);
 		list_del_init(&s->link);
 		mutex_unlock(&nv_rs_kms_lock);
-		pr_warn("nvidia_rs_modeset: parking the buffers of retained client 0x%x\n",
-			s->h_client);
-		if (s->core_pb.os_handle)
-			nv_rs_modeset_dma_park(&s->core_pb, s->gpu_id, s->h_client);
-		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-			if (s->crc_notifier_buf[i].os_handle)
-				nv_rs_modeset_dma_park(&s->crc_notifier_buf[i],
-						       s->gpu_id, s->h_client);
-			if (s->win_pb[i].os_handle)
-				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
-						       s->h_client);
-		}
-		/* The scanout backings the session retained go the same way: freeing the session
-		 * without them would leave their DMA mappings and pages unreachable. */
-		kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client);
-		/* The core module has no parking slot for VRAM.  The LUT is still described by the
-		 * unfreed RM memory object and bound to its channels, so it is left allocated (a
-		 * deliberate leak) rather than freed into a block a later allocation could reuse. */
-		if (s->lut_vram_token)
-			pr_warn("nvidia_rs_modeset: leaving the LUT VRAM of retained client 0x%x allocated\n",
-				s->h_client);
-		kfree(s);
+		kms_park_retained_session(s);
 	}
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);

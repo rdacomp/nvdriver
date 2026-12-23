@@ -336,6 +336,30 @@ int main(void)
         assert(list_empty(&nv_rs_retained_sysmem_list) && op_calls == 5 && pin_released(0x41));
     }
 
+    /* A whole session: its LUT VRAM is parked like its backings and freed once with the client. */
+    for (int lut = 0; lut < 2; lut++) {
+        struct nv_rs_kms_retained_session *s = calloc(1, sizeof(*s));
+        unsigned int frees = vram_frees;
+
+        assert(s);
+        s->gpu_id = gpu_a;
+        s->h_client = 0xc8;
+        s->core_pb.os_handle = s->win_pb[1].os_handle = s->crc_notifier_buf[0].os_handle = s;
+        s->lut_vram_token = lut ? 0x9008 : 0;
+        INIT_LIST_HEAD(&s->retained_mem_list);
+        make_entry(&s->retained_mem_list, 1, 0x81, false, false);
+        parked_bufs = 0;
+        kms_park_retained_session(s);
+        assert(parked_bufs == 3 && vram_frees == frees);
+        assert(list_count(&nv_rs_retained_sysmem_list) == 1U + lut);
+        assert(nv_rs_modeset_dma_reclaim(gpu_a) == 0 && vram_frees == frees); /* still refused */
+        nv_rs_modeset_dma_release_client(gpu_a, 0xc8);
+        assert(list_empty(&nv_rs_retained_sysmem_list) && vram_frees == frees + lut);
+        assert(!lut || (vram_gpu == gpu_a && vram_token == 0x9008));
+    }
+    op_calls = 5;
+    vram_frees = 1;
+
     /* nvidia_rs exit: a backing of a GPU confirmed stopped is released, its pin left alone because
      * the RM node has already destroyed the allocation; one of an unconfirmed GPU stays allocated. */
     {
@@ -359,6 +383,17 @@ int main(void)
 
     assert(warn_count == 1 && spin_depth == 0);
     return 0;
+}
+"""
+
+
+SESSION_ENV = r"""
+#define NV_RS_KMS_MAX_HEADS 2
+static unsigned int parked_bufs;
+static void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
+{
+    assert(buf->os_handle && gpu_id == 0x0100U && h_client == 0xc8);
+    parked_bufs++;
 }
 """
 
@@ -524,14 +559,14 @@ class UnloadRetainedBackingTests(unittest.TestCase):
             modeset,
             "static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h_client)\n{",
         )
-        # The unload loop must hand the session's list over before it frees the session.
+        session = extract_block(modeset, "struct nv_rs_kms_retained_session {", "\n};\n")
+        park_session = extract_function(modeset, "static void kms_park_retained_session(")
         exit_fn = extract_function(modeset, "static void __exit nv_rs_modeset_exit(void)\n{")
-        handoff = exit_fn.index("kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client);")
-        self.assertLess(handoff, exit_fn.index("kfree(s);", handoff))
+        self.assertIn("kms_park_retained_session(s);", exit_fn)
 
         program = "\n".join(
             (MOCK, dma_buf, park_record, free_cmd, retained_dma, sysmem_list, FREE_OP,
-             exported, ENTRY, park, CASES)
+             exported, ENTRY, park, SESSION_ENV, session, park_session, CASES)
         )
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"

@@ -379,12 +379,6 @@ int main(int argc, char **argv) {
         self.assertIn("u32 head_stride = nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U;", self.src)
         self.assertIn("NVDISP_CORE_HEAD_BASE + req[2] * head_stride, &c);", self.src)
 
-    def test_unload_never_frees_retained_lut_vram(self):
-        start = self.src.index("parking the buffers of retained client")
-        park = self.src[start:self.src.index("kfree(s);", start)]
-        self.assertIn("s->lut_vram_token", park)
-        self.assertNotIn("nv_rs_modeset_vram_free", park)
-
     def test_head_modeset_uses_output_lut_only_with_a_lut_surface(self):
         c = function(self.src, "static int kms_hw_commit_head(")
         self.assertRegex(c, r"if \(lut_ready\) \{\s*kms_hw_push_output_lut_core\(dev, hbase\);"
@@ -508,13 +502,16 @@ void mark_removed(void) { devs[0].gpu_removed = true; }
 u64 token(void) { return devs[0].identity_lut_vram_token; }
 u16 word(u32 i) { return vram[i]; }
 /* Head 0 as a confirmed modeset left it (1920x1080, 8 bpc); olut says whether it read the LUT. */
-int needs_modeset(bool olut) {
-    struct nv_rs_kms_head_commit c = { .dpy_id = 0x100, .fb_width = 1920, .fb_format = 0, .mode = {1920, 1080} };
+int needs_modeset_fb(bool olut, bool have_surface) {
+    /* a commit without a surface names no format */
+    struct nv_rs_kms_head_commit c = { .dpy_id = 0x100, .fb_width = 1920, .fb_format = have_surface ? 0 : NV_DRM_FMT_XBGR2101010,
+                                       .mode = {1920, 1080} };
     struct nv_rs_kms_head_state *hs = &devs[0].heads[0];
     hs->hw_active = true; hs->hw_detach_pending = false; hs->hw_olut_on = olut;
     hs->hw_dpy_id = 0x100; hs->hw_fb_format = 0; hs->hw_mode = c.mode;
-    return kms_head_needs_modeset(devs[0].identity_lut_ready, hs, &c, true);
+    return kms_head_needs_modeset(devs[0].identity_lut_ready, hs, &c, have_surface);
 }
+int needs_modeset(bool olut) { return needs_modeset_fb(olut, true); }
 """,
         ))
         cls.tmp = tempfile.TemporaryDirectory()
@@ -599,11 +596,14 @@ int needs_modeset(bool olut) {
         self.lib.alloc()
         # Steady state: an unchanged commit flips without a modeset, LUT or not.
         self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (0, 1))
+        # The same with the window off: the LUT path counts without a surface, the depth does not.
+        self.assertEqual((self.lib.needs_modeset_fb(True, False), self.lib.needs_modeset_fb(False, False)), (0, 1))
         ctypes.c_int.in_dll(self.lib, "fail_at").value = self.var("calls") + 1
         self.lib.resume(1)
         self.assertFalse(self.lib.ready())
         # The head still latched to the dropped LUT is reprogrammed; one on the no-LUT path is not.
         self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (1, 0))
+        self.assertEqual((self.lib.needs_modeset_fb(True, False), self.lib.needs_modeset_fb(False, False)), (1, 0))
 
     def test_next_resume_retries_a_failed_refill(self):
         self.lib.reset(0, 0xc67d)

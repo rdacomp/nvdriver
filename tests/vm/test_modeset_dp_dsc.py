@@ -2988,7 +2988,8 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     dma_free_calls++;
     memset(b, 0, sizeof(*b));
 }}
-static void nv_rs_modeset_vram_free(u32 g, u64 t) {{ (void)g; (void)t; }}
+static u32 vram_frees;
+static void nv_rs_modeset_vram_free(u32 g, u64 t) {{ assert(g == 0x10U && t == 0x1a7U); vram_frees++; }}
 #ifndef NVDISP_CORE_HEAD_BASE
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 #endif
@@ -3103,7 +3104,9 @@ int main(void) {{
     d1->heads[0].hw_dpy_id = 0x2000U;
     static struct nv_rs_kms_mem_entry left;
     list_add_tail(&left.link, &d1->mem_list);
+    d1->identity_lut_vram_token = 0x1a7U;
     kms_close_device(d1);
+    assert(vram_frees == 1U);
     assert(released_mem == 1U && list_empty(&left.link)); /* not lost on the freed device's list */
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 1U);
@@ -3176,8 +3179,11 @@ int main(void) {{
     d4->heads[0].hw_dpy_id = 0x2000U;
     d4->dsc_teardown_sink_mask = 0x0800U;
     d4->dsc_pending_power_off_mask = 0x0800U | 0x2000U;
+    d4->identity_lut_vram_token = 0x1a7U;
+    vram_frees = 0U;
     kms_close_device(d4);
     assert(dma_free_calls == 0U && released_client == 0U);
+    assert(vram_frees == 0U); /* the display may still read the LUT */
     assert(!list_empty(&nv_rs_retained_session_list));
     assert(nv_rs_retained_dsc_cleanups[0].active &&
            nv_rs_retained_dsc_cleanups[0].sink_mask == 0x0800U &&
@@ -3185,6 +3191,7 @@ int main(void) {{
 
     /* Retry while root FREE still fails: DMA stays pinned and 0x2000 stays gated. */
     kms_retire_retained_sessions(0x10U, true);
+    assert(vram_frees == 0U);
     assert(dma_free_calls == 0U && released_client == 0U && !list_empty(&nv_rs_retained_session_list));
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == 0x0800U &&
            nv_rs_retained_dsc_cleanups[0].power_off_mask == 0x0800U);
@@ -3193,6 +3200,7 @@ int main(void) {{
     mock_free_root_st = 0x57U;
     kms_retire_retained_sessions(0x10U, true);
     assert(dma_free_calls == 1U && list_empty(&nv_rs_retained_session_list));
+    assert(vram_frees == 1U);
     assert(released_client == 0xc1d00000U);
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == (0x0800U | 0x2000U));
     assert(nv_rs_retained_dsc_cleanups[0].power_off_mask == (0x0800U | 0x2000U));
