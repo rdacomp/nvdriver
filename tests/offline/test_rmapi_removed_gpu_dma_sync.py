@@ -35,13 +35,14 @@ typedef u64 dma_addr_t;
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
 struct device;
 struct scatterlist { int unused; };
-struct sg_table { int unused; };
+struct sg_table { struct scatterlist *sgl; unsigned int nents; };
 #define for_each_sgtable_dma_sg(sgt, sg, i) for ((i) = 0, (sg) = NULL; 0;)
 #define sg_dma_len(sg) 0
 #define sg_dma_address(sg) 0
+#define sg_next(sg) (sg)
 struct nv_rs_rmapi_dma_map {
     struct device *dev; u32 gpu_id; bool contiguous; u64 count; struct sg_table sgt; bool sg_mapped;
-    u64 map_bytes; bool coherent; bool abandoned; bool gpu_removed; bool needs_sync; u64 *encoded;
+    u64 map_bytes; bool coherent; bool abandoned; bool gpu_removed; bool needs_sync; u64 *encoded; void *sg_pad_page;
     enum dma_data_direction dir;
 };
 struct nv_rs_dma_sync_ctx { u64 offset; u64 length; u32 gpu_id; bool filter_gpu; enum dma_data_direction dir; };
@@ -81,6 +82,7 @@ static void dma_unmap_page_attrs(struct device *d, dma_addr_t a, size_t n, enum 
 static void dma_unmap_sgtable(struct device *d, struct sg_table *t, enum dma_data_direction r, unsigned long attrs)
 { (void)d; (void)t; (void)r; (void)attrs; assert(false); }
 
+@WALK@
 @SYNC@
 @STOP@
 @UNMAP@
@@ -126,7 +128,13 @@ int main(void)
 
 
 def run():
-    source = FIXTURE
+    walk = [
+        re.search(r"(?m)^struct nv_rs_dma_sg_walk \{[\s\S]*?\n\};\n", SOURCE).group(),
+        function("static inline u64 nv_rs_rmapi_dma_sg_lead_bytes("),
+        function("static inline bool nv_rs_dma_sg_walk_start("),
+        function("static inline bool nv_rs_dma_sg_walk_next("),
+    ]
+    source = FIXTURE.replace("@WALK@", "\n".join(walk))
     for mark, signature in (
         ("@SYNC@", "static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,"),
         ("@STOP@", "void nv_rs_rmapi_stop_dev_dma_syncs(struct device *dev)"),

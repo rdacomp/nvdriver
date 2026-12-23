@@ -3181,7 +3181,7 @@ struct nv_rs_kms_connector_info {{
 }};
 struct nv_rs_kms_device {{
     u32 h_client;
-    bool rm_disp_ready;
+    bool rm_disp_ready, hw_channels_ready;
     bool has_physical_connectors;
     bool connector_probe_ok;
     u32 num_heads;
@@ -3226,7 +3226,8 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 }}
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
-static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ (void)dev; return 0U; }}
+/* as the default virtual_display=1 */
+static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ return dev->has_physical_connectors ? 0U : 1U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
 }}
@@ -3330,6 +3331,7 @@ int main(void) {{
     pthread_mutex_init(&dev.commit_lock, NULL);
     dev.h_client = 0xc1d00000U;
     dev.rm_disp_ready = true;
+    dev.hw_channels_ready = true;
     dev.num_heads = 4U;
     dev.caps.max_sors = 4U;
     active_dev = &dev;
@@ -3359,6 +3361,20 @@ int main(void) {{
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_ready_mask == 0U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U && dev.dsc_disconnected_mask == 0x2000U);
+
+    /* 3b. Displays but no display channels (#2301): no connector, real or virtual. */
+    dev.hw_channels_ready = false;
+    dev.has_physical_connectors = dev.connector_probe_ok = false;
+    mock_connected_mask = 0x2000U;
+    count = 9U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 0U);
+    assert(dev.has_physical_connectors && dev.connector_probe_ok);
+    mock_supported_mask = 0U; /* a GPU without displays keeps its virtual connector */
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
+    assert(!dev.has_physical_connectors);
+    mock_supported_mask = 0x2000U;
+    mock_connected_mask = 0U;
+    dev.hw_channels_ready = true;
 
     /* 4. Minor C3Z5C + C4INL (reversed completion attempt with deterministic contention proof):
      * Thread A holds conn_probe_lock and pauses inside GET_CONNECT_STATE (disconnected=0x0000);
@@ -4184,7 +4200,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_head_state {{
-    u8 active; u32 dpy_id, flip_seq; bool hw_win_off;
+    u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
@@ -4272,7 +4288,8 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     *put += 8U;
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; detach_kickoff_calls++; }}
-static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return mock_idle_ok; }}
+static u32 *newer_put; /* another commit sends to this window during the wait */
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; if (newer_put) (*newer_put)++; return mock_idle_ok; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
@@ -4690,6 +4707,7 @@ int main(void) {{
 
                 win_log_n = 0U;
                 mock_win_room_ok = false;
+                dev.heads[0].hw_win_off_unconfirmed = false; /* as kms_commit_head() after its wait */
                 c.cursor_mem = &cur;
                 assert(kms_hw_commit_head(&dev, &c, &wait_ctrl, &wait_put) == 0);
                 assert(dev.heads[0].hw_cursor_handle_id == 7U);
@@ -4732,10 +4750,26 @@ int main(void) {{
                     mock_idle_ok = true;
                 }}
                 assert(win_log_n == 3U);
-                /* The methods stay in the ring after a timeout, so they are not sent again. */
+                /* The methods stay in the ring after a timeout, so they are not sent again. But the next commit waits
+                 * for them again, and succeeds only once the surface is gone. */
+                if (step != 0U) {{
+                    poll_sleeps = 0U;
+                    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && win_log_n == 3U && poll_sleeps == 500U);
+                    poll_sleeps = 0U;
+                    armed_until = 2U;
+                    assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 3U && poll_sleeps == 2U);
+                }}
+                armed_until = 0xffffffffU;
                 poll_sleeps = 0U;
                 assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 3U && poll_sleeps == 0U);
             }}
+            /* The wait runs without the commit lock: it confirms nothing about what was sent meanwhile. */
+            armed_until = 0U;
+            dev.heads[0].hw_win_off = false;
+            newer_put = &dev.win_put[0];
+            assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_win_off_unconfirmed);
+            newer_put = NULL;
+            assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
             armed_reg = NULL;
         }}
         /* a head without a window channel has nothing to turn off */

@@ -86,6 +86,7 @@ pub mod gddr5x_timings;
 pub mod gm107_clock;
 pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;
+pub mod gp100_gr_init;
 pub mod gp100_inforom;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
@@ -126,6 +127,7 @@ pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod gsp_ucode;
 pub mod gsp_xid;
+pub mod gv100_adc_fuses;
 pub mod gv100_ce_scrub;
 pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
@@ -172,11 +174,13 @@ pub mod nvlink_telemetry;
 pub mod nvls_multicast;
 pub mod nvpcf;
 pub mod ofa_nvjpg;
+pub mod pascal_sm_order;
 pub mod pcie_bif;
 pub mod pf;
 pub mod pf_construct;
 pub mod pmgr_i2c;
 pub mod pmu_bar2;
+pub mod pmu_clk_vf_status;
 pub mod pmu_command_memory;
 pub mod pmu_deferred;
 pub mod pmu_dmem;
@@ -240,6 +244,9 @@ pub mod video_falcon;
 pub mod vrr_gsync;
 pub mod wpr_blob;
 pub mod wpr_shadow;
+
+/// Offline GV100 UNIT_CLK table parsing and SET encoding.
+pub mod pmu_clk_groups;
 
 /// Exact original _nv006055 runtime-to-HAL selector. Callers must select the
 /// actual virtualization/firmware policy; PF monolithic is not a global default.
