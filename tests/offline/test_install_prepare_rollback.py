@@ -233,27 +233,43 @@ timeout() {
 }
 sudo() {
   case "$1" in
-    systemctl) printf 'systemctl:%s\n' "${*:2}" >> /work/events; return 0 ;;
+    systemctl)
+      printf 'systemctl:%s\n' "${*:2}" >> /work/events
+      if [ "$2" = start ] && [ "$3" = nvidia-persistenced ] &&
+         [ "${FAIL_PERSISTENCED_START:-0}" = 1 ]; then
+        return 1
+      fi
+      return 0 ;;
     test)
       shift
       test "$@"; return $? ;;
     mkdir|rm)
       local state_dir=${NVDRIVER_NODE_POLICY_STATE_DIR:-/run/nvdriver/device-node-policy}
+      local restart_dir=${state_dir%/}
+      restart_dir=${restart_dir%/*}/persistenced-restart
       # install.sh's policy lock (master), redirected into the sandbox.
       case "$*" in
         "mkdir -p -- /work"|"mkdir -- /work/policy.lock"|"rm -rf -- /work/policy.lock") command "$@"; return ;;
       esac
-      if [ "$*" = "rm -rf -- $state_dir" ] || [[ "$*" == "rm -f -- $state_dir/"* ]]; then
+      if [ "$*" = "rm -rf -- $state_dir" ] || [[ "$*" == "rm -f -- $state_dir/"* ]] ||
+         [ "$*" = "rm -rf -- $restart_dir" ]; then
         command "$@"; return
       fi
       printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
     install)
       local state_dir=${NVDRIVER_NODE_POLICY_STATE_DIR:-/run/nvdriver/device-node-policy}
+      local restart_dir=${state_dir%/}
+      restart_dir=${restart_dir%/*}/persistenced-restart
       case "${*:2}" in
-        "-d -m 0700 -- $state_dir"|"-m 0600 /dev/null $state_dir/"*)
+        "-d -m 0700 -- $state_dir"|"-m 0600 /dev/null $state_dir/"*|        "-d -m 0700 -- $restart_dir")
           command "$@"; return $? ;;
+        "-d -m 0755 /lib/modules/"*|"-m 0644 "*"/lib/modules/"*) return 0 ;;
       esac
       printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
+    depmod) return 0 ;;
+    modprobe)
+      printf 'modprobe:%s\n' "${*:2}" >> /work/events
+      [ "${MODPROBE_FAIL:-0}" != 1 ] ;;
     cat)
       local state_dir=${NVDRIVER_NODE_POLICY_STATE_DIR:-/run/nvdriver/device-node-policy}
       if [[ "${@: -1}" == "$state_dir/"* ]]; then
@@ -553,7 +569,8 @@ class InstallPrepareRollback(unittest.TestCase):
                  fail_snapshot_acl_write='0', fail_snapshot_commit='0',
                  fail_bind='', unbound_devices=(), publish_alias_on_bind='',
                  replace_recovered_binding_on_check='', work_dir=None,
-                 vf_counts=None, disable_vfs_on_unbind=''):
+                 vf_counts=None, disable_vfs_on_unbind='',
+                 fail_persistenced_start='0', extra_env=None):
         if work_dir is None:
             ctx = tempfile.TemporaryDirectory()
         else:
@@ -741,10 +758,14 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'PUBLISH_ALIAS_ON_BIND', publish_alias_on_bind,
                        '--setenv', 'REPLACE_RECOVERED_BINDING_ON_CHECK',
                        replace_recovered_binding_on_check,
+                       '--setenv', 'FAIL_PERSISTENCED_START',
+                       fail_persistenced_start,
                        '--setenv', 'NVDRIVER_NODE_POLICY_STATE_DIR',
                        '/work/device-node-policy',
-                       '--setenv', 'NVDRIVER_POLICY_LOCK', '/work/policy.lock',
-                       '/bin/bash', '/work/install.sh']
+                       '--setenv', 'NVDRIVER_POLICY_LOCK', '/work/policy.lock']
+            for name, value in (extra_env or {}).items():
+                command += ['--setenv', name, value]
+            command += ['/bin/bash', '/work/install.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
             self.assertFalse([e for e in events if e.startswith('unexpected:')],
@@ -764,7 +785,7 @@ class InstallPrepareRollback(unittest.TestCase):
 
     def reset_work_except_snapshot(self, work):
         for entry in list(work.iterdir()):
-            if entry.name == 'device-node-policy':
+            if entry.name in ('device-node-policy', 'persistenced-restart'):
                 continue
             if entry.is_dir():
                 shutil.rmtree(entry)
@@ -2588,7 +2609,7 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertIn('systemctl:start nvidia-persistenced', events)
             self.assertFalse((work / 'device-node-policy').exists())
 
-    def test_retry_restarts_persistenced_owed_by_retained_snapshot(self):
+    def test_retry_restarts_persistenced_owed_by_retained_obligation(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             proc, events, states, _ = self.exercise(
@@ -2608,7 +2629,8 @@ class InstallPrepareRollback(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             snapshot = work / 'device-node-policy' / 'snapshot'
-            self.assertIn('persistenced|restart', snapshot.read_text())
+            self.assertNotIn('persistenced|restart', snapshot.read_text())
+            self.assertTrue((work / 'persistenced-restart').is_dir())
             self.assertNotIn('systemctl:start nvidia-persistenced', events)
             self.reset_work_except_snapshot(work)
             proc, events, states, _ = self.exercise(
@@ -2625,6 +2647,159 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn('systemctl:start nvidia-persistenced', events)
             self.assertFalse((work / 'device-node-policy').exists())
+            self.assertFalse((work / 'persistenced-restart').exists())
+
+    def test_rollback_keeps_persistenced_obligation_when_restart_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='1',
+                fail_persistenced_start='1',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+                recreate_policy_nodes='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(
+                'Could not restart nvidia-persistenced after restoring the device nodes.',
+                proc.stderr,
+            )
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            # The node policy rollback is verified and cleaned, while the failed
+            # service start keeps its restart obligation for the next run.
+            self.assertFalse((work / 'device-node-policy').exists())
+            self.assertTrue((work / 'persistenced-restart').is_dir())
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='0',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+                recreate_policy_nodes='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'persistenced-restart').exists())
+
+    def test_interrupted_install_after_module_unload_keeps_persistenced_obligation(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='1',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+                extra_env={
+                    'CONFIGURE_MODPROBE': '0',
+                    'CONFIGURE_UDEV': '0',
+                    'BIND_DEV_NODES': '0',
+                    'MODPROBE_FAIL': '1',
+                },
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('rmmod:nvidia_rs', events)
+            self.assertTrue(
+                any(e.startswith('modprobe:nvidia_rs') for e in events), events
+            )
+            self.assertNotIn('systemctl:start nvidia-persistenced', events)
+            # Unloading the old module retires the layout snapshot; the restart
+            # obligation survives the failed replacement-module load.
+            self.assertFalse((work / 'device-node-policy').exists())
+            self.assertTrue((work / 'persistenced-restart').is_dir())
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                persistenced_active='0',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'persistenced-restart').exists())
+
+    def test_successful_install_clears_persistenced_obligation(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            settings = {
+                'CONFIGURE_MODPROBE': '0',
+                'CONFIGURE_UDEV': '0',
+                'BIND_DEV_NODES': '0',
+            }
+            proc, events, _, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                persistenced_active='1',
+                extra_env={**settings, 'MODPROBE_FAIL': '1'},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertTrue((work / 'persistenced-restart').is_dir())
+            self.assertNotIn('systemctl:start nvidia-persistenced', events)
+            self.reset_work_except_snapshot(work)
+            module_dir = work / 'sys/module/nvidia_rs'
+            module_dir.mkdir(parents=True)
+            (module_dir / 'srcversion').write_text('fixture\n')
+            proc, events, _, _ = self.exercise(
+                devices=(),
+                persistenced_active='0',
+                extra_env=settings,
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'persistenced-restart').exists())
+
+    def test_final_install_start_failure_keeps_persistenced_obligation(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            settings = {
+                'CONFIGURE_MODPROBE': '0',
+                'CONFIGURE_UDEV': '0',
+                'BIND_DEV_NODES': '0',
+            }
+            (work / 'persistenced-restart').mkdir()
+            module_dir = work / 'sys/module/nvidia_rs'
+            module_dir.mkdir(parents=True)
+            (module_dir / 'srcversion').write_text('fixture\n')
+            proc, events, _, _ = self.exercise(
+                devices=(),
+                persistenced_active='0',
+                extra_env={**settings, 'FAIL_PERSISTENCED_START': '1'},
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertIn(
+                'WARN: nvidia-persistenced did not restart',
+                proc.stderr,
+            )
+            self.assertTrue((work / 'persistenced-restart').is_dir())
+            self.reset_work_except_snapshot(work)
+            module_dir = work / 'sys/module/nvidia_rs'
+            module_dir.mkdir(parents=True)
+            (module_dir / 'srcversion').write_text('fixture\n')
+            proc, events, _, _ = self.exercise(
+                devices=(),
+                persistenced_active='0',
+                extra_env=settings,
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('systemctl:start nvidia-persistenced', events)
+            self.assertFalse((work / 'persistenced-restart').exists())
 
     def test_prepare_failure_says_reboot_when_the_driver_reported_it(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0')

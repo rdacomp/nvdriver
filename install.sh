@@ -333,6 +333,8 @@ fi
 
 echo "== unload =="
 node_policy_state_dir=${NVDRIVER_NODE_POLICY_STATE_DIR:-/run/nvdriver/device-node-policy}
+node_policy_state_dir=${node_policy_state_dir%/}
+persistenced_restart_dir=${node_policy_state_dir%/*}/persistenced-restart
 node_policy_state_loaded=0
 node_policy_state_saved=0
 node_policy_state_staged=0
@@ -373,6 +375,37 @@ clear_rollback_images() {
        [ "$node_policy_recovery_pending" != 1 ]; }; then
     clear_node_policy_snapshot
   fi
+}
+# The nvidia-persistenced restart obligation is independent of the rollback
+# layout: the old-layout snapshot is retired once rollback is verified or the
+# old modules are unloaded, while an owed restart survives both until systemd
+# confirms the start. The directory itself is the record; removing it cancels
+# the obligation explicitly.
+load_persistenced_restart_obligation() {
+  if [ ! -e "$persistenced_restart_dir" ]; then
+    return 0
+  fi
+  if [ ! -d "$persistenced_restart_dir" ]; then
+    echo "ABORT: the nvidia-persistenced restart obligation at $persistenced_restart_dir is not a directory; preserve or remove it before retrying." >&2
+    return 1
+  fi
+  persistenced_restart_owed=1
+}
+record_persistenced_restart_obligation() {
+  [ "$persistenced_restart_owed" = 1 ] || return 0
+  if ! sudo install -d -m 0700 -- "$persistenced_restart_dir"; then
+    echo "ABORT: could not record the nvidia-persistenced restart obligation at $persistenced_restart_dir." >&2
+    return 1
+  fi
+}
+clear_persistenced_restart_obligation() {
+  if [ -e "$persistenced_restart_dir" ]; then
+    if ! sudo rm -rf -- "$persistenced_restart_dir" 2>/dev/null; then
+      echo "WARN: could not remove the nvidia-persistenced restart obligation at $persistenced_restart_dir." >&2
+      return 1
+    fi
+  fi
+  persistenced_restart_owed=0
 }
 # A recovered GPU binding recreates its device nodes with the driver's
 # creation policy. Any exit after that bind must leave every node still
@@ -719,6 +752,8 @@ load_node_policy_snapshot() {
         [ -z "${retained_vf_counts[$vf_bdf]:-}" ] || return 1
         retained_vf_counts[$vf_bdf]=$vf_count ;;
       persistenced\|*)
+        # Older snapshots kept the restart obligation inside the layout
+        # snapshot; honor it and move it to the separate record below.
         IFS='|' read -r rec persistenced_state extra <<<"$line"
         [ "$persistenced_state" = restart ] && [ -z "${extra:-}" ] || return 1
         [ "$retained_persistenced_restart" = 0 ] || return 1
@@ -822,13 +857,12 @@ load_retained_node_policy_snapshot() {
     retained_binding_identities=()
     retained_vf_counts=()
     retained_persistenced_restart=0
-    persistenced_restart_owed=0
   fi
 }
 persist_node_policy_snapshot() {
   local path acl_state acl_file acl_name alias meta=$'version|1\n' meta_file old_name
   local generation=a index=0 dev bdf minor identity
-  [ "${#saved_node_policies[@]}" -gt 0 ] || [ "${#saved_alias_sources[@]}" -gt 0 ] || [ "${#saved_vf_counts[@]}" -gt 0 ] || [ "$persistenced_restart_owed" = 1 ] || return 0
+  [ "${#saved_node_policies[@]}" -gt 0 ] || [ "${#saved_alias_sources[@]}" -gt 0 ] || [ "${#saved_vf_counts[@]}" -gt 0 ] || return 0
   # Alternate between two complete ACL generations so a retry never truncates
   # an ACL file the committed snapshot still references.
   for old_name in "${node_policy_loaded_acl_names[@]}"; do
@@ -844,9 +878,6 @@ persist_node_policy_snapshot() {
     return 1
   fi
   node_policy_state_staged=1
-  if [ "$persistenced_restart_owed" = 1 ]; then
-    meta+="persistenced|restart"$'\n'
-  fi
   for path in "${!saved_node_policies[@]}"; do
     acl_state=${saved_node_acl_states[$path]:-none}
     acl_name=-
@@ -2084,6 +2115,8 @@ restore_prepared_devices() {
   if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ] && [ "$nodes_ok" = "1" ]; then
     if ! sudo systemctl start nvidia-persistenced; then
       echo "Could not restart nvidia-persistenced after restoring the device nodes. Check systemctl status nvidia-persistenced." >&2
+    else
+      clear_persistenced_restart_obligation || true
     fi
   elif [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
     echo "Leaving nvidia-persistenced stopped until the device nodes are restored." >&2
@@ -2101,6 +2134,7 @@ if [ -n "$alias_list" ]; then
   mapfile -t aliases <<<"$alias_list"
 fi
 load_retained_node_policy_snapshot || exit 1
+load_persistenced_restart_obligation || exit 1
 # Seed the retained minor/identity associations before the bound-device loop
 # overwrites them for currently bound devices; the native-node guard lookup
 # and recovery both read these maps for unbound retained GPUs.
@@ -2263,6 +2297,7 @@ if [ "$persistence_state_ok" = 1 ] && [ "$persistence_state" = active ]; then
   persistenced_restart_owed=1
 fi
 snapshot_node_policies || exit 1
+record_persistenced_restart_obligation || exit 1
 restore_persistence_before_teardown() {
   [ "$PERSISTENCED_WAS_ACTIVE" = 1 ] || return 0
   local state
@@ -2273,6 +2308,8 @@ restore_persistence_before_teardown() {
       inactive|failed)
         if ! sudo systemctl start nvidia-persistenced; then
           echo "Could not restart nvidia-persistenced. Check systemctl status nvidia-persistenced." >&2
+        else
+          clear_persistenced_restart_obligation || true
         fi
         return ;;
     esac
@@ -2290,8 +2327,8 @@ if command -v systemctl >/dev/null 2>&1; then
     inactive|failed)
       if [ "$persistenced_restart_owed" = 1 ]; then
         # A previous run stopped nvidia-persistenced and left the restart owed
-        # in the retained snapshot; keep the obligation so verified recovery or
-        # a successful install restarts it.
+        # in the separate obligation record; keep it so verified recovery or a
+        # successful install restarts the daemon.
         PERSISTENCED_WAS_ACTIVE=1
       fi ;;
     active)
@@ -3136,7 +3173,11 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
 }
 echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
-  sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+  if sudo systemctl start nvidia-persistenced 2>/dev/null; then
+    clear_persistenced_restart_obligation || true
+  else
+    echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+  fi
 fi
 if [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
   # Re-check the persisted operator policy under the policy lock so an earlier opted-in

@@ -386,6 +386,36 @@ fn top_irq_rearms_msi_and_classifies_live_interrupts() {
 }
 
 #[test]
+fn top_irq_keeps_acknowledged_slots_when_a_later_servicing_write_fails() {
+    let r = routing();
+    let mut m = Mock::default();
+    m.set(PMC_INTR_NONSTALL, 1 << 12 | 1 << 10);
+    m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+    m.set(CE_INTR_STATUS + 3 * CE_STRIDE, NONSTALL_BIT);
+    let mut io = FailingBar0::from_mock(m);
+    io.fail_on_write = Some(CE_INTR_STATUS + 3 * CE_STRIDE);
+    let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), 0, false);
+    assert_eq!(t.slots, 1 << SLOT_GR0 | 1 << slot_of_lce(3));
+    assert!(t.claimed);
+    assert_eq!(action, IrqResult::WakeThread);
+    assert_eq!(io.mock.wrote(GR_NONSTALL_STATUS), [NONSTALL_BIT]);
+    assert!(io.mock.wrote(CE_INTR_STATUS + 3 * CE_STRIDE).is_empty());
+    assert!(io.mock.wrote(MSI_REARM).is_empty());
+
+    // A stall acknowledgement already made remains visible when a later write fails.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, r.gr_stall_mask());
+    m.set(PMC_INTR_EN_STALL, r.gr_stall_mask());
+    let mut io = FailingBar0::from_mock(m);
+    io.fail_on_write = Some(PMC_INTR_EN_CLEAR_STALL);
+    let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), r.gr_stall_mask(), false);
+    assert!(t.stall);
+    assert!(t.claimed);
+    assert_eq!(action, IrqResult::WakeThread);
+    assert!(io.mock.wrote(MSI_REARM).is_empty());
+}
+
+#[test]
 fn storm_guard_trips_only_above_the_limit_inside_one_window() {
     let (mut s, mut c) = (0u64, 0u32);
     let t0 = 5_000_000_000u64;

@@ -31,11 +31,11 @@
       456
     ],
     [
-      "nv_rs_codegen_audit::native_program::constants",
+      "<nv_rs_codegen_audit::device_software::Stored>::construct",
       408
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
+      "nv_rs_codegen_audit::native_program::constants",
       408
     ],
     [
@@ -67,11 +67,11 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "nv_rs_codegen_audit::ga10x_kchan::channel",
       312
     ],
     [
-      "nv_rs_codegen_audit::ga10x_kchan::channel",
+      "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "648fa2d258bd7a60c9781cdeb337a7db31ddffcca7e4c2294bf8f26396a6661d",
+  "object_sha256": "d2b1d0cd6c18172017ee631380e459860ddf12097e2ae7b831ece71b56dbfedc",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
