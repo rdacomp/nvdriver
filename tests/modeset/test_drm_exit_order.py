@@ -322,8 +322,8 @@ static sem_t entered, leave, blocked;
 #define MUTEX PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP
 #define list_for_each_entry(pos, head, member) for (u32 _i = 0; _i < 2U && ((pos) = &devs[_i], 1); _i++)
 struct nv_rs_kms_head_state { atomic_t vblank_enabled; int vblank_irq_slot;
-    bool hw_dsc_enabled, hw_active, hw_scanout_live, hw_detach_pending, active; u32 hw_dpy_id, dpy_id, mode, flip_seq; };
-struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; pthread_mutex_t commit_lock;
+    bool hw_dsc_enabled, hw_active, hw_scanout_live, hw_win_off, hw_detach_pending, active; u32 hw_dpy_id, dpy_id, mode, flip_seq; };
+struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads, win_put[NV_RS_KMS_MAX_HEADS]; bool gpu_removed; pthread_mutex_t commit_lock;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_pending_power_off_mask;
     int hotplug_irq_slot; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
 struct nv_rs_kms_head_commit { u32 head, enable, dpy_id, mode; };
@@ -352,6 +352,7 @@ static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 b) { 
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 b) { (void)d; (void)b; touch_kms(); return true; }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 b, bool on) { assert(!d->gpu_removed && b == 2 && !on); power_offs++; return 0; }
 static bool kms_win_wait_drained(void *c, u32 p) { (void)c; (void)p; return true; }
+static bool nvdisp_win_wait_off(struct nv_rs_kms_device *d, void *c) { (void)d; (void)c; return true; }
 static int kms_hw_commit_head(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c, void **w, u32 *p)
 {
     (void)c; (void)w; (void)p;
@@ -741,7 +742,7 @@ class GpuRemovalLeak(unittest.TestCase):
         params = self.src[start:self.src.index("};", start) + 2]
         self._run_c(DEAD_GPU_HARNESS, "\n".join(
             ["#define NVC370_CMD_GET_CHANNEL_INFO 1U", "#define NVC370_CHANNEL_STATE_IDLE 1U", params] +
-            [func(self.src, fn) for fn in ("nvdisp_pb_make_room", "kms_wait_core_idle_gsp", "nvdisp_pb_wait_idle",
+            [func(self.src, fn) for fn in ("nvdisp_pb_make_room", "kms_wait_core_idle_gsp", "nvdisp_poll_eq", "nvdisp_pb_wait_idle",
                                            "kms_win_wait_drained")]))
 
     def test_every_unplug_path_unplugs_before_the_session_is_marked(self):
@@ -958,12 +959,14 @@ class KmsCommitScanoutContract(unittest.TestCase):
 
     def test_active_crtc_without_primary_detaches_window(self):
         c = self.commit
-        self.assertRegex(c, r"\} else if \(hs->hw_scanout_live && dev->win_ready\[head\]")
-        branch = c[c.index("} else if (hs->hw_scanout_live && "):c.index("/* 3. Update CursorImm")]
+        branch = c[c.index("} else if (win_off) {"):c.index("/* 3. Update CursorImm")]
         self.assertIn("NVDISP_WIN_SET_SURF_LO_ISO0, 0U", branch)
         self.assertIn("NVDISP_WIN_SET_CTX_DMA_ISO0, 0U", branch)
-        self.assertIn("return -ETIMEDOUT", branch)
-        self.assertLess(branch.index("return -ETIMEDOUT"), branch.index("hw_scanout_live = false"))
+        # An unconfirmed window-off is waited for again, and only kms_commit_head() clears it, after the wait.
+        self.assertIn("} else if (win_usable && !have_surface && hs->hw_scanout_live) {", branch)
+        self.assertNotIn("hw_scanout_live = false", branch)
+        outer = func(self.src, "kms_commit_head")
+        self.assertLess(outer.index("return -ETIMEDOUT"), outer.index("hw_scanout_live = false"))
 
     def test_scanout_live_tracks_kickoff_and_disable(self):
         c = self.commit
