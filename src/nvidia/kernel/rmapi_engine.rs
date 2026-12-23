@@ -11418,7 +11418,7 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus {
         if !self.record_channel(channel) && self.has_gp107_graphics() {
             // GP107 teardown requires an entry for every programmed channel.
             return status::NO_MEMORY;
@@ -11428,13 +11428,17 @@ impl Engine for LiveEngine {
             let Some(current) = self.read_pri_register(reg as u32) else {
                 return status::INVALID_STATE;
             };
-            return if self.write_pascal_register(reg, current | 0x400).is_ok()
-                && self.read_pri_register(reg as u32).is_some()
-            {
-                status::OK
-            } else {
-                status::INVALID_STATE
-            };
+            if self.write_pascal_register(reg, current | 0x400).is_err() {
+                return status::INVALID_STATE;
+            }
+            if self.read_pri_register(reg as u32).is_some() {
+                return status::OK;
+            }
+            // The enable write was issued and its readback failed. Restore the
+            // disabled state with a checked disable instead of leaving the
+            // hardware enabled while the caller treats the enable as failed.
+            let _ = self.disable(gpu, channel);
+            return status::INVALID_STATE;
         }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
@@ -22988,6 +22992,140 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn gp107_retired_uvm_channel_reports_not_ready_until_context_reaps() {
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_release_channel, nv_rs_uvm_iface_stop_channel, test_iface_registry};
+        use nv_rs_core::rmapi::{
+            channel,
+            gpu::Bound,
+            memory::{self, NoOs},
+            server::{Caller, ObjectRef, Objects, Scope},
+        };
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        let node = unsafe { &mut *rm.node };
+        let gpu_id = UvmFfiFixture::GPU_ID;
+        UvmFfiFixture::add_rm_gpu(node);
+
+        let (client, dev, vas, group, share, ch, userd) = (1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32);
+        let inst = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+            eng.used_runlists = 1;
+            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            eng.num_channels = 4096;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+            let userd_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            node.classes
+                .memory
+                .insert(memory::Object {
+                    client,
+                    handle: userd,
+                    gpu: gpu_id,
+                    size: 0x1000,
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                    backing: memory::Backing::Video {
+                        offset: userd_address,
+                        bytes: 0x1000,
+                        page: 0x1000,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                })
+                .unwrap();
+            let mut bound = Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut NoOs,
+                engine: eng,
+                nested: &mut [],
+            };
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let scope = Scope {
+                caller: &caller,
+                owner_of: &|_| Some(1),
+                isolation_of: &|_| Some(1),
+                internal: &|_, class| Some(0x100 + class),
+            };
+            let mut construct = |parent, handle, class, params: &mut [u8]| {
+                let object = ObjectRef { client, handle, parent, class, internal_class: class };
+                assert_eq!(
+                    bound.construct(&object, nv_rs_core::resources::lookup(class).unwrap(), params, &scope),
+                    status::OK
+                );
+            };
+            construct(client, dev, 0x80, &mut [0; 0x38]);
+            construct(dev, vas, 0x90f1, &mut [0; 0x38]);
+            let mut group_params = [0; channel::GROUP_PARAMS];
+            group_params[12..16].copy_from_slice(&1u32.to_le_bytes());
+            construct(dev, group, channel::CLASS_GROUP, &mut group_params);
+            let mut share_params = [0; channel::SHARE_PARAMS];
+            share_params[..4].copy_from_slice(&vas.to_le_bytes());
+            construct(group, share, channel::CLASS_SHARE, &mut share_params);
+            let mut channel_params = [0; channel::CHANNEL_PARAMS];
+            channel_params[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+            channel_params[0x10..0x14].copy_from_slice(&1024u32.to_le_bytes());
+            channel_params[0x18..0x1c].copy_from_slice(&share.to_le_bytes());
+            channel_params[0x20..0x24].copy_from_slice(&userd.to_le_bytes());
+            construct(group, ch, channel::CLASS_CHANNEL, &mut channel_params);
+            node.classes.channels.channel(client, ch).unwrap().instance.address
+        };
+
+        let owner = UvmFfiFixture::bridge_client_with_pid(
+            node,
+            client,
+            &[
+                (client, dev, 0x80),
+                (dev, vas, 0x90f1),
+                (dev, group, channel::CLASS_GROUP),
+                (group, share, channel::CLASS_SHARE),
+                (group, ch, channel::CLASS_CHANNEL),
+            ],
+            std::process::id(),
+        );
+        let _ = owner;
+        let (uvm_vas, _device, _session) = fixture.create_vas_with_parents(0, 0);
+        let gpu = unsafe { test_iface_registry().vas_hw_info(uvm_vas) }.map_or(0, |(id, _, _, _)| id);
+        let owner = unsafe { crate::rmapi_node::uvm_bridge_owner(client, ch, gpu) }.unwrap();
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch, owner).unwrap() };
+
+        // RM removes the public resource before the destructor; an unconfirmed
+        // GP107 stop leaves the retired record carrying (client, handle).
+        node.server.remove_resource(client, ch);
+        mock.with(|m| m.fail_tsg_preempt_write = true);
+        unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            node.classes.channels.channel_free(eng, client, ch);
+        }
+        assert!(node.classes.channels.channel(client, ch).is_none());
+        assert!(node.classes.channels.retired_context_runlist(client, ch).is_some());
+        assert_ne!(inst, 0);
+
+        mock.with(|m| m.fail_tsg_preempt_write = true);
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_stop_channel(retained, false) },
+            status::NOT_READY.0,
+            "a freed channel with unconfirmed context retirement must report NOT_READY"
+        );
+        assert!(node.classes.channels.retired_context_runlist(client, ch).is_some());
+
+        mock.with(|m| m.fail_tsg_preempt_write = false);
+        assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(retained, false) }, status::OK.0);
+        assert!(node.classes.channels.retired_context_runlist(client, ch).is_none());
+        assert_eq!(unsafe { nv_rs_uvm_iface_release_channel(retained) }, status::OK.0);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn gp107_late_pci_fence_completes_only_the_removed_uvm_channel() {
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_stop_channel, test_iface_registry};
 
@@ -28290,6 +28428,41 @@ mod tests {
         eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
         eng.record_channel(channel);
         eng.record_tsg(tsg, 0);
+    }
+
+    #[test]
+    fn gp107_enable_readback_failure_compensates_with_checked_disable() {
+        const GPU: u32 = 75;
+        const CHANNEL: u32 = 11;
+        const LIFETIME: u64 = 45;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), GPU, CHANNEL, 7, LIFETIME);
+        let reg = CCSR_BASE + 4 + 8 * u64::from(CHANNEL);
+        mock.with(|m| {
+            m.read_seq.insert(
+                reg,
+                std::collections::VecDeque::from([0, u32::MAX]),
+            );
+        });
+        assert_eq!(
+            <LiveEngine as nv_rs_core::rmapi::channel::Engine>::enable(&mut eng, GPU, CHANNEL),
+            status::INVALID_STATE
+        );
+        mock.with(|m| {
+            assert!(
+                m.ccsr_writes
+                    .iter()
+                    .any(|&(off, val)| off == reg && val & 0x400 != 0),
+                "the enable write was issued"
+            );
+            assert_eq!(
+                m.ccsr_disables,
+                [reg],
+                "a failed enable readback must issue a checked disable"
+            );
+        });
+        eng.clear_and_free();
     }
 
     fn sched_error_acked(mock: &MockPraminGuard) -> bool {

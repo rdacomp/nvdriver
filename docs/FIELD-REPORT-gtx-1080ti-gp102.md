@@ -38,7 +38,7 @@ Tags: `[O]` observed on the card (live silicon), `[A]` static/emulated analysis.
 
 ## Observed `[O]`
 
-- **Clocks under load**: core `2100 MHz` in decode, `2100 MHz` memory (`gp10x_mclk_p0=3`,
+- **Clocks under load**: core `2100 MHz` in decode, `5508 MHz` memory (`gp10x_mclk_p0=3`,
   VBIOS P0 5508 MHz vs stock 5514 MHz at the same +800 offset), PCIe `Gen3 8.0 GT/s` x16
   (H2D 8.2 GB/s; the boot Gen1 link was 3.3 GB/s). Bring-up note `0x4c47_028c` reports
   `before/target/after` of the link override.
@@ -1197,7 +1197,7 @@ taken in a disposable test VM with the same resident CUDA context, stock
   userspace power field is the single-channel NVML value.
 
 Per-channel stock P8 records (resident CUDA context, `139/405 MHz`, `650 mV`,
-23-26 C; all values mW):
+23-26 C; all values W):
 
 | Stock P8 sample | ch0 | ch1 | ch3 | ch4 | ch5 | ch7 | ch10 | ch11 | `params+8` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

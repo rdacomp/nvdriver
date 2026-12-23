@@ -2917,6 +2917,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
                     outcome.set(1);
                     return;
                 }
+                // A GP107 channel freed with an unconfirmed context stop keeps its
+                // retirement record under the same (client, handle), but its public RM
+                // handle is gone, so the identity gate below cannot see it. Report it
+                // as NOT_READY until the retained context retires.
+                #[cfg(not(nv_rs_edu_guest))]
+                if matches!(
+                    crate::rmapi_node::confirm_retired_channel_context(client, handle),
+                    Some(nv_rs_core::uvm::channel_stop::ChannelStop::Unconfirmed)
+                ) {
+                    outcome.set(2);
+                    return;
+                }
                 if crate::rmapi_node::uvm_bridge_same_object(owner, client, handle, gpu)
                     == NvStatus::OK
                 {

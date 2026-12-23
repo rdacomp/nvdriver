@@ -472,6 +472,16 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
 
+### SD-64 — The compact PEX link-speed helper omits the `_nv017105` XV_0 force/restore and `gpu_4de5` write
+
+- **Stock**: 580.178.04 `_nv017105` link-speed sequence forces and restores the `NV_XVE_PRIV_XV_0` bits 7/8 controls around the link change and writes `0x137450 = 3` when `gpu_4de5` is present.
+- **nvdriver**: `PcieBifState::force_link_speed_with_pex` drives `NV_XVE_LINK_SPEED_CONTROL` bit 2 (hold) and the `NV_XVE_PEX_LINK_CONTROL` training protocol, and restores the control word on every path, but omits the `NV_XVE_PRIV_XV_0` bits 7/8 force/restore and the `0x137450 = 3` write.
+- **Why**: The XV_0 controls are already at the required setting on the target board and this compact helper has no BIF policy callbacks to restore them; `gpu_4de5` is absent on the path that calls it.
+- **Stock's likely reason**: The full load-time `_nv017105` sequence owns BIF policy callbacks and the `pGPU->gpu_4de5` gate, while a standalone link override has neither.
+- **Suspect it when**: A link-speed override fails to train or leaves the link at the previous generation on a board whose XV_0 controls are not already set or whose `gpu_4de5` state differs; bring-up note `0x4c47028c` reports `before/target/after`.
+- **Code**: `src/nvidia/src/gpu/pcie_bif.rs` (`force_link_speed_with_pex`, comment `stock divergence SD-64`).
+- **Status**: Open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, not OK
@@ -570,6 +580,18 @@ a new entry starts at SD-26.
 - **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
   `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
 - **Status**: Open.
+
+## UVM
+
+### SD-73 — `nvUvmInterfaceStopChannel` waits for a confirmed stop instead of returning after an unanswered GSP/hardware stop
+
+- **Stock**: 580.178.04 `nvUvmInterfaceStopChannel` (`kernel-open/nvidia/nv_uvm_interface.c:1431-1438`) is `void`; it calls `nvGpuOpsStopChannel`, whose STOP_CHANNEL/EVICT_CTX results are only `NV_ASSERT_OK`, then UVM unmaps the channel's mappings even when both replies time out (`kernel_gsp.c:2470-2471` carries on).
+- **nvdriver**: The UVM bridge callback (`kernel-open/uvm_bridge/uvm_bridge.c:1572-1581`) loops while `nv_rs_uvm_iface_stop_channel` returns `NV_ERR_NOT_READY`, sleeping 100 ms, so it does not return to UVM while a GSP-RM answer or GP107 context retirement is still unconfirmed. There is no timeout return because UVM unmaps after this `void` callback returns; a persistent hardware/GSP failure leaves the callback waiting until the channel retires or the device is retired. No terminal fail-closed reset or DMA-fence path exists from this callback yet.
+- **Why**: Without a reply, nothing shows the channel left the GPU; keeping UVM from unmapping memory that the channel may still reach is the fail-safe choice.
+- **Stock's likely reason**: Guess: stock relies on the GSP/RM teardown ordering and carries on after a GSP timeout rather than holding UVM teardown.
+- **Suspect it when**: A UVM process teardown hangs in `nvUvmInterfaceStopChannel` after a channel stop failure; dmesg has `stop channel: no answer to STOP_CHANNEL or EVICT_CTX` or a GP107 retirement failure (`stop_channel_context` returning `Unconfirmed`).
+- **Code**: `kernel-open/uvm_bridge/uvm_bridge.c` (`nvUvmInterfaceStopChannel`, comment `stock divergence SD-73`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_stop_channel`).
+- **Status**: Open. Bounded retry with a terminal fail-closed retirement/DMA-fence path is not yet implemented; it requires a REA-verified hardware reset or fence that guarantees DMA quiescence before the callback returns.
 
 ## DisplayPort link training
 

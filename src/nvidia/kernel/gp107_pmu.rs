@@ -109,6 +109,8 @@ pub(super) fn verify_clock_state(
     let pci = guard.pci_token();
     for (index, (actual, expected)) in observed.words.iter().zip(&state.words).enumerate() {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
+        // SAFETY: `actual` points inside `observed.words`, which outlives this
+        // iteration and is not aliased mutably while it is read here.
         let actual = unsafe { core::ptr::read_volatile(actual) };
         // The firmware request bit was seen on GP102 only (#483); GP107 compares every bit,
         // as its full-clock and bootstrap-only (hardi-ux) checks did.
@@ -133,6 +135,7 @@ pub(super) fn verify_clock_state(
 }
 
 unsafe extern "C" {
+    fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_gp10x_mclk_latch_log(pci: *mut core::ffi::c_void);
@@ -436,11 +439,18 @@ impl Boost3Box {
         let storage = ImageBuffer::allocate(core::mem::size_of::<Boost3State>())
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let ptr = storage.ptr.as_ptr().cast::<Boost3State>();
+        // SAFETY: `ladder` is an `ImageBuffer` owned by the caller and valid for
+        // this call; the cast target is aligned to the allocation's alignment and
+        // only this shared reference is taken before it is moved into the box.
         let init_rated_idx = unsafe {
             (&*ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>()).rated_idx()
         };
         let mut init_gov = gp10x_boost3::Boost3Governor::new();
         init_gov.reset_at(init_rated_idx);
+        // SAFETY: `storage` is a fresh, exclusively owned kernel allocation large
+        // and aligned enough for `Boost3State` (the allocator provides maximum
+        // alignment); every field is initialized in place below before any typed
+        // reference is created, so no uninitialized field is ever read or dropped.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).cfg).write(cfg);
             core::ptr::addr_of_mut!((*ptr).vrel_uv).write(vrel_uv);
@@ -479,18 +489,25 @@ impl Boost3Box {
 impl core::ops::Deref for Boost3Box {
     type Target = Boost3State;
     fn deref(&self) -> &Self::Target {
+        // SAFETY: `Boost3Box::new` initialized the allocation in place and this
+        // shared reference borrows the owner for its lifetime.
         unsafe { &*self.storage.ptr.as_ptr().cast::<Boost3State>() }
     }
 }
 
 impl core::ops::DerefMut for Boost3Box {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the allocation is initialized as above and `&mut self` gives
+        // exclusive access for the returned reference's lifetime.
         unsafe { &mut *self.storage.ptr.as_ptr().cast::<Boost3State>() }
     }
 }
 
 impl Drop for Boost3Box {
     fn drop(&mut self) {
+        // SAFETY: the allocation holds a fully initialized `Boost3State` owned
+        // exclusively by this `Boost3Box`; it is dropped once before the backing
+        // `ImageBuffer` is freed by field-drop order.
         unsafe {
             core::ptr::drop_in_place(self.storage.ptr.as_ptr().cast::<Boost3State>());
         }
@@ -563,6 +580,31 @@ fn boost3_live_publish(
         Boost3LivePublish::PowerVolt {
             volt_uv,
             power_mw,
+            power_cap_mw,
+            gpc_mhz,
+        }
+    }
+}
+
+/// Publication selection for a completed Boost 3.0 transition. A pre-transition
+/// power sample (`Some`) keeps its own timestamp and does not republish board
+/// power; `None` publishes zero power, which is the registered invalid sample.
+fn boost3_transition_publish(
+    power_mw: Option<u32>,
+    volt_uv: Option<u32>,
+    power_cap_mw: u32,
+    gpc_mhz: Option<u32>,
+) -> Boost3LivePublish {
+    if power_mw.is_some() {
+        Boost3LivePublish::TransitionVolt {
+            volt_uv,
+            power_cap_mw,
+            gpc_mhz,
+        }
+    } else {
+        Boost3LivePublish::PowerVolt {
+            volt_uv,
+            power_mw: 0,
             power_cap_mw,
             gpc_mhz,
         }
@@ -787,6 +829,9 @@ struct Boost3State {
 
 impl Boost3State {
     fn ladder(&self) -> &gp10x_boost3::Boost3Ladder {
+        // SAFETY: `ladder` is a live `ImageBuffer` owned by this state; the cast
+        // target was initialized before the state was created and is not modified
+        // while the shared borrow exists.
         unsafe { &*self.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() }
     }
 
@@ -1721,9 +1766,8 @@ impl BoardGroups {
         Self::verify_voltage(io, transport, vid, duty, rail.target_uv)?;
         // The latched PWM duty establishes when to start the board's analog
         // settling interval. Only then can the caller request the higher FLL.
-        unsafe extern "C" {
-            fn nv_rs_os_sleep_us(microseconds: u32);
-        }
+        // SAFETY: `nv_rs_os_sleep_us` sleeps for an integer microsecond count and
+        // holds no pointer or lock contract; the VID settle interval is bounded.
         unsafe { nv_rs_os_sleep_us(vid.settle_us()) };
         Ok(duty)
     }
@@ -1982,6 +2026,10 @@ impl SessionStorage {
     pub(super) fn allocate(framebuffer: Framebuffer) -> Result<Self, i32> {
         let storage = ImageBuffer::allocate(core::mem::size_of::<Session>())?;
         let session = core::mem::ManuallyDrop::new(Session::new(framebuffer));
+        // SAFETY: `storage` is a fresh, exclusively owned allocation aligned and
+        // sized for `Session`; `session` is a ManuallyDrop source, so the copy
+        // moves ownership into the allocation exactly once and the source is not
+        // dropped.
         unsafe {
             unsafe extern "C" {
                 fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
@@ -1996,12 +2044,16 @@ impl SessionStorage {
     }
 
     pub(super) fn get(&mut self) -> &mut Session {
+        // SAFETY: `allocate` initialized the `Session` in the exclusive storage;
+        // `&mut self` guarantees no other reference exists for this borrow.
         unsafe { &mut *self.0.ptr.cast::<Session>().as_ptr() }
     }
 }
 
 impl Drop for SessionStorage {
     fn drop(&mut self) {
+        // SAFETY: the storage holds one initialized `Session`; dropping it here
+        // runs its destructor once before `ImageBuffer` frees the memory.
         unsafe { core::ptr::drop_in_place(self.get()) };
     }
 }
@@ -2535,6 +2587,9 @@ impl Session {
         let ladder_buf =
             ImageBuffer::allocate(core::mem::size_of::<gp10x_boost3::Boost3Ladder>())
                 .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        // SAFETY: `ladder_buf` is a fresh, exclusively owned allocation aligned
+        // and sized for `Boost3Ladder`; the mutable reference covers only this
+        // initialization call and is not held across the move into `Boost3Box`.
         let ladder =
             unsafe { &mut *ladder_buf.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         let count = match ladder.populate_from_curve(
@@ -3201,6 +3256,13 @@ impl RuntimeClock {
         let data = storage.ptr.as_ptr().cast::<RuntimeClockData>();
         // The zeroed kernel allocation provides the alignment of all fields.
         // Initialize in place to avoid copying the aggregate in kernel code.
+        // SAFETY: `storage` is a fresh, exclusively owned `ImageBuffer` allocated
+        // by the kernel page allocator, so it is non-null, sufficiently aligned
+        // and large enough for `RuntimeClockData`. Every field is initialized in
+        // place once below (no field is read or dropped before this write), the
+        // allocation is not aliased while initialized, and later typed access goes
+        // only through `RuntimeClock::data` for as long as the owner lives; `Drop`
+        // runs the destructor once before freeing the buffer.
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
             core::ptr::addr_of_mut!((*hardware).gp102).write(gp102);
@@ -3261,6 +3323,8 @@ impl RuntimeClock {
     }
 
     fn data(&mut self) -> &mut RuntimeClockData {
+        // SAFETY: `RuntimeClock::allocate` initialized the allocation in place;
+        // `&mut self` gives exclusive access for the returned borrow.
         unsafe { &mut *self.storage.ptr.as_ptr().cast::<RuntimeClockData>() }
     }
 }
@@ -3269,6 +3333,9 @@ impl Drop for RuntimeClock {
     fn drop(&mut self) {
         let data = self.data();
         data.owners.clear_and_free();
+        // SAFETY: the allocation holds one initialized `RuntimeClockData` owned
+        // by this `RuntimeClock`; it is dropped exactly once here before the
+        // backing `ImageBuffer` releases the memory.
         unsafe { core::ptr::drop_in_place(data) }
     }
 }
@@ -3574,6 +3641,7 @@ trait DividerIo {
 trait HostDividerOps: DividerIo {
     fn set_voltage(&mut self, rail: LogicRail, changed: &mut bool) -> Result<(), NvStatus>;
     fn verify_voltage(&mut self, target_uv: u32) -> Result<(), NvStatus>;
+    fn settle_after_rail(&mut self, rail: LogicRail);
 }
 
 impl DividerIo for PmuIo<'_, '_> {
@@ -3671,6 +3739,9 @@ fn run_park_host_divider(
             rail_verified: false,
         });
     }
+    // The baseline rail may have just been raised back: let it settle before
+    // restoring the faster non-FLL divider.
+    ops.settle_after_rail(baseline);
     let nominal_restored = ops.write_divider(P8_HOST_DIVIDER_NOMINAL).is_ok()
         && ops.read_divider().is_ok_and(|value| value == P8_HOST_DIVIDER_NOMINAL);
     if nominal_restored {
@@ -3718,6 +3789,12 @@ impl HostDividerOps for PmuDividerOps<'_, '_, '_> {
     fn verify_voltage(&mut self, target_uv: u32) -> Result<(), NvStatus> {
         let duty = self.vid.expected_duty(target_uv)?;
         BoardGroups::verify_voltage(self.io, self.transport, self.vid, duty, target_uv)
+    }
+
+    fn settle_after_rail(&mut self, _rail: LogicRail) {
+        // SAFETY: `nv_rs_os_sleep_us` sleeps for an integer microsecond count and
+        // holds no pointer or lock contract; the VID settle interval is bounded.
+        unsafe { nv_rs_os_sleep_us(self.vid.settle_us()) };
     }
 }
 
@@ -5225,24 +5302,15 @@ impl ClockHardware {
         };
         let pci = io.aperture.guard.pci_token();
         let gpc_mhz = Some(point.clocks.gpc_khz / 2000);
-        if power_mw.is_some() {
-            // The reading was taken before this transition. Publishing it again
-            // would stamp it with the completion time and revive an expired sample.
-            crate::rmapi_node::gp10x_publish_transition_volt(
-                pci,
+        publish_boost3_live_selection(
+            pci,
+            boost3_transition_publish(
+                power_mw,
                 Some(point.rail.target_uv),
                 eff_power_cap_mw,
                 gpc_mhz,
-            );
-        } else {
-            crate::rmapi_node::gp10x_publish_power_volt(
-                pci,
-                Some(point.rail.target_uv),
-                0,
-                eff_power_cap_mw,
-                gpc_mhz,
-            );
-        }
+            ),
+        );
     }
 
     #[inline(never)]
@@ -5359,7 +5427,7 @@ impl ClockHardware {
                     b3.fast_tick_on = false;
                 }
                 unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-                hw.emit_boost3_transition(io, current, None, true);
+                hw.emit_boost3_transition(io, current, power_mw, true);
             }
             gp10x_boost3::FailClosedOutcome::RestoredToBaseline(err) => {
                 io.note(0x4c47_026f, err.0);
@@ -5462,6 +5530,8 @@ impl ClockHardware {
             |uv| vid.expected_duty(uv).is_ok(),
         );
         let delta = b3.cfg.gpc2_delta_khz();
+        // SAFETY: `b3.ladder` is the live, initialized `Boost3Ladder` owned by
+        // the `Boost3Box`; the box is used exclusively in this tick path.
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         ladder.populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)?;
         b3.rated_point = rated_point;
@@ -6077,7 +6147,7 @@ impl ClockHardware {
         if !bytes.as_ptr().cast::<u32>().is_aligned() {
             return Err(INVALID_STATE);
         }
-        // Safety: the pointer is aligned for u32 (checked above; ImageBuffer is a page-aligned
+        // SAFETY: the pointer is aligned for u32 (checked above; ImageBuffer is a page-aligned
         // kernel allocation), `words_cap * 4` bytes lie inside the exclusively borrowed buffer,
         // and every bit pattern is a valid u32.
         let words = unsafe {
@@ -7275,6 +7345,10 @@ mod tests {
             }
             Ok(())
         }
+
+        fn settle_after_rail(&mut self, _rail: LogicRail) {
+            self.events.push("settle-baseline");
+        }
     }
 
     fn points() -> (LogicRail, OperatingPoint) {
@@ -7311,7 +7385,10 @@ mod tests {
         );
         assert!(!parked);
         assert_eq!(mock.register, P8_HOST_DIVIDER_NOMINAL);
-        assert_eq!(mock.events, ["read", "write-parked", "read", "write-nominal", "read"]);
+        assert_eq!(
+            mock.events,
+            ["read", "write-parked", "read", "settle-baseline", "write-nominal", "read"]
+        );
     }
 
     #[test]
@@ -7382,14 +7459,19 @@ mod tests {
                 .iter()
                 .position(|event| *event == "verify-baseline")
                 .expect("baseline rail verified");
+            let settle_baseline = mock
+                .events
+                .iter()
+                .position(|event| *event == "settle-baseline")
+                .expect("baseline rail settled");
             let write_nominal = mock
                 .events
                 .iter()
                 .position(|event| *event == "write-nominal")
                 .expect("nominal divider restored");
             assert!(
-                verify_baseline < write_nominal,
-                "voltage before frequency: {:?}",
+                verify_baseline < settle_baseline && settle_baseline < write_nominal,
+                "voltage, settle, then frequency: {:?}",
                 mock.events
             );
             let active = divider_rollback_point(point, baseline, true);
@@ -7630,6 +7712,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn boost3_transition_keeps_the_pre_recovery_power_sample() {
+        let volt = Some(900_000);
+        assert_eq!(
+            boost3_transition_publish(Some(17_000), volt, 250_000, Some(139)),
+            Boost3LivePublish::TransitionVolt {
+                volt_uv: volt,
+                power_cap_mw: 250_000,
+                gpc_mhz: Some(139),
+            }
+        );
+        assert_eq!(
+            boost3_transition_publish(None, volt, 250_000, Some(139)),
+            Boost3LivePublish::PowerVolt {
+                volt_uv: volt,
+                power_mw: 0,
+                power_cap_mw: 250_000,
+                gpc_mhz: Some(139),
+            }
+        );
     }
 
     #[test]

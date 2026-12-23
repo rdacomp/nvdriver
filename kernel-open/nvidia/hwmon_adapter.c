@@ -1820,6 +1820,7 @@ static void nv_rs_hwmon_publish_live(struct nv_rs_hwmon_slot *slot, u32 *mask,
     if (valid) {
         *mask |= nv_rs_hwmon_live_bits[c];
         slot->live_stamps[c] = jiffies;
+        slot->live_src_deadline_ns[c] = 0;
     }
     slot->pub_seq[c]++;
 }

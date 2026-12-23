@@ -370,14 +370,19 @@ fn top_irq_rearms_msi_and_classifies_live_interrupts() {
     assert_eq!(action, IrqResult::WakeThread);
     assert_eq!(m.wrote(MSI_REARM), [0]);
 
-    // Failed MSI_REARM write treats the IRQ as unclaimed.
+    // Failed MSI_REARM write keeps the acknowledged slot for the thread and makes
+    // no further BAR0 access after the failure.
     let mut m = Mock::default();
     m.set(PMC_INTR_NONSTALL, 1 << 12);
     m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
     let mut io = FailingBar0::from_mock(m);
     io.fail_on_write = Some(MSI_REARM);
     let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), 0, false);
-    assert_eq!((t, action), (Top::default(), IrqResult::None));
+    assert_eq!(t.slots, 1 << SLOT_GR0);
+    assert!(t.claimed);
+    assert_eq!(action, IrqResult::WakeThread);
+    assert_eq!(io.mock.wrote(GR_NONSTALL_STATUS), [NONSTALL_BIT]);
+    assert!(io.mock.wrote(MSI_REARM).is_empty());
 }
 
 #[test]

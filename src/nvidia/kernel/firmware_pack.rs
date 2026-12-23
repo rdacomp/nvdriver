@@ -45,6 +45,8 @@ pub(crate) unsafe fn request_cstr(
     let mut data = core::ptr::null();
     let mut size = 0usize;
     let mut handle = core::ptr::null_mut();
+    // SAFETY: `pci` and `name` meet the contract documented on this function;
+    // `data`, `size` and `handle` are valid stack out-pointers for the call.
     let error = unsafe { nv_rs_firmware_request(pci, name, &mut data, &mut size, &mut handle) };
     if let (0, Some(handle), Some(data)) =
         (error, NonNull::new(handle), NonNull::new(data.cast_mut()))
@@ -54,6 +56,8 @@ pub(crate) unsafe fn request_cstr(
     // Whatever the loader handed back on a failure is released, also with an
     // errno (the C loader sets no handle then; the GA10x path always did this).
     if !handle.is_null() {
+        // SAFETY: the loader returned this non-null handle for this request and
+        // no owner took it, so releasing it exactly once is valid.
         unsafe { nv_rs_firmware_release(handle) };
     }
     Err(if error != 0 {
@@ -79,9 +83,15 @@ pub(crate) unsafe fn request_bytes(
     let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
     let dst = buf.as_mut_ptr().cast::<u8>();
     for (i, &b) in raw.iter().enumerate() {
+        // SAFETY: `buf` has 96 bytes and `raw.len() < 96`; `i` is in bounds and
+        // the place is initialized by this write.
         unsafe { core::ptr::write_volatile(dst.add(i), b) };
     }
+    // SAFETY: the NUL terminator is written at `raw.len()`, still below the
+    // 96-byte buffer's end, completing the initialized C string.
     unsafe { core::ptr::write_volatile(dst.add(raw.len()), 0) };
+    // SAFETY: the buffer now holds the NUL-terminated copy of `raw` and meets
+    // `request_cstr`'s caller contract.
     unsafe { request_cstr(pci, dst.cast_const()) }
 }
 
@@ -104,6 +114,8 @@ impl FirmwareBytes {
     /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
     /// and the caller is in sleepable process context without spinlocks held.
     pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
+        // SAFETY: the caller contract of `request_named` guarantees the live
+        // token and NUL-terminated path.
         let Requested { handle, data, size } =
             unsafe { request_cstr(pci, path_cstr.as_ptr()) }.map_err(|e| Error::Request(e.errno()))?;
         let loaded = Self { handle, data, size };
@@ -119,6 +131,8 @@ impl FirmwareBytes {
         if name.last() != Some(&0) {
             return Err(-22);
         }
+        // SAFETY: the caller contract of `request` guarantees the live token and
+        // `name` is checked NUL-terminated above.
         let Requested { handle, data, size } =
             unsafe { request_cstr(pci, name.as_ptr()) }.map_err(|e| e.errno())?;
         Ok(Self { handle, data, size })
@@ -126,12 +140,16 @@ impl FirmwareBytes {
 
     pub(crate) fn bytes(&self) -> &[u8] {
         // The loader keeps the buffer alive and unchanged until release.
+        // SAFETY: `data` came from `request_cstr` with `size` readable bytes and
+        // stays valid until this owner's `Drop` releases it.
         unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
     }
 }
 
 impl Drop for FirmwareBytes {
     fn drop(&mut self) {
+        // SAFETY: this owner holds the unique handle returned by the loader; it
+        // is released exactly once before the fields go out of scope.
         unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
     }
 }
@@ -143,6 +161,8 @@ impl LoadedPack {
     /// # Safety
     /// Same requirements as [`FirmwareBytes::request`].
     pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
+        // SAFETY: the caller contract of `request_named` guarantees the live
+        // token and NUL-terminated path for `FirmwareBytes::request`.
         let loaded = Self(unsafe { FirmwareBytes::request(pci, path_cstr) }.map_err(Error::Request)?);
         loaded.pack()?;
         Ok(loaded)
@@ -152,6 +172,8 @@ impl LoadedPack {
     /// # Safety
     /// Same requirements as [`FirmwareBytes::request`].
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
+        // SAFETY: the caller contract of `request_gv100` matches `request_named`;
+        // `GV100` is a NUL-terminated constant path.
         unsafe { Self::request_named(pci, GV100) }
     }
 
@@ -171,6 +193,8 @@ impl LoadedPack {
             ChipId::Gp100 => GP100,
             ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
         };
+        // SAFETY: the caller contract of `request_legacy` matches `request_named`;
+        // every `path` table entry is NUL-terminated.
         unsafe { Self::request_named(pci, path) }
     }
 

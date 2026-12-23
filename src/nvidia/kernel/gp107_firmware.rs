@@ -62,6 +62,8 @@ pub(crate) struct ImageBuffer {
 
 impl ImageBuffer {
     fn allocate(size: usize) -> Result<Self, i32> {
+        // SAFETY: the C allocator returns a kernel allocation of at least
+        // `size` bytes, or null; the result is checked by `NonNull::new`.
         let ptr = unsafe { nv_rs_rom_buffer_alloc(size) };
         Ok(Self {
             ptr: NonNull::new(ptr.cast()).ok_or(-12)?,
@@ -70,16 +72,21 @@ impl ImageBuffer {
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: `ptr` is the live allocation of `size` bytes owned by this
+        // buffer and the shared borrow keeps it valid for the slice lifetime.
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `bytes`, and `&mut self` guarantees exclusive access.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.size) }
     }
 }
 
 impl Drop for ImageBuffer {
     fn drop(&mut self) {
+        // SAFETY: `ptr` is the allocation returned by `nv_rs_rom_buffer_alloc`
+        // for this owner and is freed exactly once here.
         unsafe { nv_rs_rom_buffer_free(self.ptr.as_ptr().cast()) };
     }
 }
@@ -94,7 +101,11 @@ struct Graphics {
 }
 
 impl Graphics {
+    /// # Safety
+    /// `pci` is the live adapter token and `paths` are NUL-terminated firmware paths.
     unsafe fn request(pci: *mut c_void, paths: [&[u8]; 4]) -> Result<Self, i32> {
+        // SAFETY: the caller contract guarantees the live token and paths for
+        // each `FirmwareBytes::request`; the returned buffers own their handles.
         unsafe {
             Ok(Self {
                 boot: FirmwareBytes::request(pci, paths[0])?,
@@ -130,7 +141,11 @@ struct EncoderFirmware {
 }
 
 impl EncoderFirmware {
+    /// # Safety
+    /// `pci` is the live adapter token and the caller is sleepable.
     unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
+        // SAFETY: the caller contract guarantees the live token; the path is a
+        // NUL-terminated constant.
         let loaded = unsafe { LoadedPack::request_named(pci, b"nvidia-rs/580.178.04/gp107-nvenc.fw\0") }
             .map_err(|error| match error {
                 firmware_pack::Error::Request(errno) => errno,
@@ -275,6 +290,8 @@ impl PreparedFirmware {
 /// This stage only writes CPU buffers. The hardware owner must establish GPU residency
 /// and an address space before starting SEC2 and must retain the prepared unload image.
 #[inline(never)]
+/// # Safety
+/// `pci` is the live adapter token and the caller is sleepable with the GPU not in use.
 pub(crate) unsafe fn prepare(
     chip: ChipId,
     pci: *mut c_void,
@@ -282,10 +299,14 @@ pub(crate) unsafe fn prepare(
     protected_address: u64,
     debug_device: bool,
 ) -> Result<PreparedFirmware, i32> {
+    // SAFETY: `prepare`'s caller contract covers the live token and sleepable
+    // context; `None` supplies no runtime registers.
     unsafe { prepare_image(chip, pci, shadow_address, protected_address, debug_device, None) }
 }
 
 #[inline(never)]
+/// # Safety
+/// `pci` is the live adapter token and the caller is sleepable.
 unsafe fn prepare_image(
     chip: ChipId,
     pci: *mut c_void,
@@ -294,6 +315,8 @@ unsafe fn prepare_image(
     debug: bool,
     pmu: Option<PmuFirmwareRegisters>,
 ) -> Result<PreparedFirmware, i32> {
+    // SAFETY: the caller contract provides the live PCI token; all firmware
+    // paths are NUL-terminated and the preparation runs in sleepable context.
     unsafe {
         let fecs = Graphics::request(
             pci,
@@ -376,7 +399,11 @@ unsafe fn prepare_image(
 }
 
 #[inline(never)]
+/// # Safety
+/// `pci` is the live adapter token and the caller is sleepable.
 unsafe fn request_nvidia_acr(pci: *mut c_void) -> Result<LoadUcode, i32> {
+    // SAFETY: the caller contract provides the live token; the path is a
+    // NUL-terminated constant and the ACR container is parsed by `LoadedPack`.
     unsafe {
         let loaded = LoadedPack::request_named(pci, b"nvidia-rs/580.178.04/gp107-acr.fw\0")
             .map_err(|error| match error {
@@ -424,6 +451,8 @@ fn decode_firmware_record(pack: &Pack<'_>, descriptor: u32) -> Result<Firmware, 
 }
 
 #[inline(never)]
+/// # Safety
+/// `pci` is the live adapter token and the caller is sleepable.
 unsafe fn compose_pmu_shadow(
     pci: *mut c_void,
     fecs: GraphicsFirmware<'_>,
@@ -431,6 +460,8 @@ unsafe fn compose_pmu_shadow(
     registers: PmuFirmwareRegisters,
     protected: u64,
 ) -> Result<ImageBuffer, i32> {
+    // SAFETY: the caller contract provides the live token; the path is a
+    // NUL-terminated constant and the PMU container is parsed by `LoadedPack`.
     unsafe {
         let loaded = LoadedPack::request_named(pci, b"nvidia-rs/580.178.04/gp107-pmu.fw\0")
             .map_err(|error| match error {
@@ -583,6 +614,8 @@ impl ContextFlushPage {
         let pci = guard.pci_token();
         let previous_address = read_pri_status(guard, FLUSH_ADDRESS_REGISTER)?;
         let mastering_was_enabled = read_pri_status(guard, PCI_COMMAND)? & PCI_BUS_MASTER != 0;
+        // SAFETY: `pci` is the live target token from `guard`; the DMA helper
+        // owns its device reference until it is closed in place below.
         let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
         let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
             Ok(backing) => backing,
@@ -978,6 +1011,8 @@ impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
 #[inline(never)]
 pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease, chip: ChipId) -> Result<(), i32> {
     use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
+    // SAFETY: the lease owns the live GPU reference and the register lock
+    // excludes concurrent BAR0 users.
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
     let mut io = ScrubIo { guard: &mut guard, error: -5 };
@@ -986,7 +1021,11 @@ pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease, chip: ChipId) -> Re
         return Ok(());
     }
     drop(guard);
+    // SAFETY: the caller supplies the live lease token and is sleepable; the
+    // firmware buffer is owned by `blob` until it drops.
     let blob = unsafe { FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "nvdec/scrubber"))? };
+    // SAFETY: the lease owns the live GPU reference and the register lock
+    // excludes concurrent BAR0 users.
     let mut guard = unsafe { lease.lock_register_io()? };
     let mut io = ScrubIo { guard: &mut guard, error: -5 };
     let result = scrub::scrub(&mut io, blob.bytes());
@@ -2076,8 +2115,13 @@ static FIRMWARE_RESERVATIONS: FirmwareReservations =
     FirmwareReservations(UnsafeCell::new([EMPTY_SLOT; crate::gpu_registry::MAX_GPUS]));
 
 fn with_reservations<T>(access: impl FnOnce(&mut [FirmwareSlot]) -> T) -> T {
+    // SAFETY: the C GPU registry lock guards the static reservation table and
+    // is held across the access and released below.
     let flags = unsafe { nv_rs_gpu_registry_lock() };
+    // SAFETY: the lock above serializes access to the table; the exclusive
+    // reference lives only inside `access` and no other reference exists.
     let result = access(unsafe { &mut *FIRMWARE_RESERVATIONS.0.get() });
+    // SAFETY: releases the token returned by `nv_rs_gpu_registry_lock`.
     unsafe { nv_rs_gpu_registry_unlock(flags) };
     result
 }
@@ -2177,6 +2221,8 @@ pub(crate) fn prepare_runtime_pmu(
     chip: ChipId,
     clocks: bool,
 ) -> Result<(PreparedFirmware, Option<RuntimeClockBoard>), i32> {
+    // SAFETY: the lease owns the live GPU reference and the register lock
+    // excludes concurrent BAR0 users.
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
     let gp102 = chip == ChipId::Gp102;
@@ -2211,6 +2257,8 @@ pub(crate) fn prepare_runtime_pmu(
     let board = match fuses {
         None => None,
         Some(fuses) if gp102 => {
+            // SAFETY: the lease owns the live GPU reference and the register lock
+            // excludes concurrent BAR0 users.
             let mut guard = unsafe { lease.lock_register_io()? };
             Some(RuntimeClockBoard(pmu::BoardGroups::from_prom(&mut guard, &fuses)?))
         }
@@ -2263,6 +2311,8 @@ impl RuntimeClockControl<'_, '_> {
         if !unsafe { nv_rs_runtime_clock_mmio_allowed(pci) } {
             return 0x40;
         }
+        // SAFETY: the lease owns the live GPU reference and the register lock
+        // excludes concurrent BAR0 users.
         let mut guard = match unsafe { self.lease.lock_register_io() } {
             Ok(guard) => guard,
             Err(error) => {
@@ -2359,6 +2409,8 @@ impl PreparedFirmware {
         };
         let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
+        // SAFETY: `lease` owns the live GPU reference and the register lock
+        // serializes BAR0 access for this return path.
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
         let pmu_baseline = if matches!(self.load_ucode, LoadUcode::Nvidia(_)) {
             Some(
@@ -2391,6 +2443,8 @@ impl PreparedFirmware {
             }
             return Err(error);
         }
+        // SAFETY: `owner` is the live ActiveAcrCycle allocation owned by this
+        // teardown path and is not aliased while the reference is in use.
         let cycle = unsafe { &mut *owner };
 
         let started = cycle.start(&mut aperture, graphics, board, encoder.as_ref());
@@ -2414,6 +2468,8 @@ impl PreparedFirmware {
             if matches!(result, Err(Fatal(_))) {
                 reservation.retain(allocation);
             } else {
+                // SAFETY: `owner` holds the initialized `ActiveAcrCycle` moved in
+                // by `prepare_into`; this early-failure path consumes it once.
                 unsafe { owner.drop_in_place() };
             }
             return result;
@@ -2447,6 +2503,8 @@ impl PreparedFirmware {
             reservation.retain(allocation);
             return Err(Fatal(error));
         }
+        // SAFETY: `owner` holds the initialized `ActiveAcrCycle` for this run
+        // and is consumed exactly once after the cycle stopped.
         unsafe { owner.drop_in_place() };
         result.map_err(|error| {
             Fatal(match error {
@@ -2588,6 +2646,9 @@ impl ActiveAcrCycle {
             pmu_baseline,
         ));
         match &*staged {
+            // SAFETY: `owner` is a fresh aligned allocation for `ActiveAcrCycle`,
+            // `cycle` is a ManuallyDrop source moved exactly once, and its fields
+            // stay valid because the source is never dropped.
             Ok(cycle) => unsafe {
                 unsafe extern "C" {
                     fn nv_rs_copy_owned(
@@ -2846,6 +2907,8 @@ impl ActiveAcrCycle {
 
     #[inline(never)]
     fn stop(&mut self, lease: &GpuLease) -> Result<(), i32> {
+        // SAFETY: the lease owns the live GPU reference and the register lock
+        // excludes concurrent BAR0 users.
         let mut guard = unsafe { lease.lock_register_io()? };
         if let Some(original) = self.restore_selector {
             // The live clock path saved this selector before the failed close.

@@ -9665,10 +9665,11 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             return match self.device {
                 Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
                     handle: 0,
-                    identity: 0,
-                    // The same space as the index-3 alias names. `kgmmuInstBlkVaLimitGet`
-                    // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
-                    // limit is 40 bits for both selectors.
+                    // The same space as the index-3 alias names, so both selectors carry
+                    // the device's default-space identity. `kgmmuInstBlkVaLimitGet` writes
+                    // `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the limit
+                    // is 40 bits for both selectors.
+                    identity: device.default_space_id,
                     space: device_default_space(self.gpus, &device),
                     directory: None,
                 }),

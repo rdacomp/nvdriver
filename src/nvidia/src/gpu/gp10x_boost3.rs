@@ -1737,7 +1737,10 @@ impl Boost3Ladder {
     ///
     /// The rated index is returned even when its target voltage exceeds the `V_rel` limit
     /// (`min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`), including when sub-rated entries below it fall
-    /// within the limit.
+    /// within the limit. The rated V/F point is the floor by nvdriver's intended precedence:
+    /// a sampled `V_rel` boost hint never lowers the rail below its rated V/F requirement.
+    /// Whether stock firmware can return a `V_rel` below the rated point, or treats `V_rel`
+    /// as a hard ceiling instead of a hint, is not established here.
     pub fn cap_index_for_voltage(&self, vrel_uv: u32) -> usize {
         let limit = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let floor = self.rated_idx.min(self.len.saturating_sub(1));

@@ -1571,9 +1571,11 @@ EXPORT_SYMBOL(nvUvmInterfaceReleaseChannel);
 
 void nvUvmInterfaceStopChannel(void *retainedChannel, NvBool bImmediate)
 {
-	/* UVM unmaps after this void callback returns. Keep it waiting while
-	 * hardware retirement is unconfirmed, even on permanent failure.
-	 * Each attempt drops the RM and node locks before we sleep. */
+	/* stock divergence SD-73: UVM unmaps after this void callback returns.
+	 * Keep it waiting while hardware retirement is unconfirmed, even on
+	 * permanent failure; returning on a timeout would let UVM free memory a
+	 * possibly-running channel can still reach. Each attempt drops the RM and
+	 * node locks before we sleep. */
 	while (nv_rs_uvm_iface_stop_channel(h2u(retainedChannel), !!bImmediate) ==
 	       NV_ERR_NOT_READY)
 		msleep(100);
