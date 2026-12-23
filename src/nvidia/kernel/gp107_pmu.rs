@@ -6015,16 +6015,19 @@ impl ClockHardware {
         io.note(0x4c47_01ea, st_pack);
     }
 
-    /// Scope guard of the MCLK switch: reads only. A failed read of any of the
-    /// seven probe words is `IO_ERROR` and is not cached; a readable layout
-    /// outside the traced scope is `NOT_SUPPORTED`. Host tests cover
-    /// `gp10x_mclk_p0::mclk_probe_scope`.
+    /// Scope guard of the MCLK switch: reads only. The RAM strap is read from
+    /// `0x10ebb0 & 0x1f` where stock GP10x `_nv060177rm` reads it; the raw word is
+    /// noted as `0x4c47_02ea`. A failed read of any of the seven probe words is
+    /// `IO_ERROR` and is not cached; a readable layout outside the traced scope is
+    /// `NOT_SUPPORTED`. Host tests cover `gp10x_mclk_p0::mclk_probe_scope`.
     #[inline(never)]
-    fn verify_gp102_strap0(io: &mut PmuIo<'_, '_>) -> Result<u8, NvStatus> {
+    fn verify_gp102_scope(io: &mut PmuIo<'_, '_>) -> Result<u8, NvStatus> {
+        let strap = io.register(gp10x_mclk_p0::RAM_STRAP_REGISTER)?;
+        io.note(0x4c47_02ea, strap);
         let probe = gp10x_mclk_p0::ScopeProbe {
             boot0: io.register(0x0000_0000)?,
             pci_id: io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?,
-            strap: io.register(0x0010_1000)?,
+            strap,
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
             fuse_fbpa: io.register(gp10x_mclk_p0::FUSE_OPT_FBPA)?,
@@ -6041,7 +6044,11 @@ impl ClockHardware {
             Ok(None) => {
                 // The refused identity, so a log shows which term of the guard said no.
                 io.note(0x4c47_01eb, probe.pci_id);
-                io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
+                io.note(
+                    0x4c47_01ec,
+                    (probe.boot0 >> 20)
+                        | ((probe.strap & gp10x_mclk_p0::RAM_STRAP_MASK) << 14),
+                );
                 // The full fuse words the FBP layout was decoded from.
                 io.note(0x4c47_01ed, probe.fuse_subp0);
                 io.note(0x4c47_02a1, probe.fuse_fbpa);
@@ -6155,7 +6162,7 @@ impl ClockHardware {
     #[inline(never)]
     fn mclk_in_scope(&mut self, io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
         if !self.mclk_scope_checked {
-            let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_strap0(io))?;
+            let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_scope(io))?;
             if let Some(active_subp0) = scope {
                 self.mclk_active_subp0 = active_subp0;
             }
