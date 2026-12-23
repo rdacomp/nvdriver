@@ -2526,6 +2526,9 @@ pub struct FbGeometry {
     pub ltc_count: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_LTS_COUNT` (`0x23`).
     pub lts_count: u32,
+    /// Active FBPA subpartition bitmask (`i * 2 + s` for non-floorswept FBPA `i`, excluding
+    /// disabled second subpartitions from `NV_FUSE_STATUS_OPT_HALF_FBPA`).
+    pub active_subp_mask: u32,
 }
 
 impl FbGeometry {
@@ -2555,7 +2558,62 @@ impl FbGeometry {
             l2_cache_bytes: 0x60_0000,
             ltc_count: 0x10,
             lts_count: 0x40,
+            active_subp_mask: 0xffff_ffff,
         }
+    }
+
+    /// Decodes active FBPA subpartition mask (`i * 2 + s`), subpartition count, and FBIO partition
+    /// mask (`NV_FUSE_STATUS_OPT_FBIO`) from `NV_PTOP_SCAL_NUM_FBPAS`, `NV_FUSE_STATUS_OPT_FBIO`,
+    /// and `NV_FUSE_STATUS_OPT_HALF_FBPA`.
+    fn decode_active_fbpa_subps(
+        boot0: u32,
+        num_fbpas_reg: u32,
+        opt_fbio: u32,
+        opt_half_fbpa: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let valid = |v: u32| (v >> 20) != 0xbad && v != u32::MAX;
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        if !matches!(arch, 0x110 | 0x120 | 0x130 | 0x140) {
+            return None;
+        }
+        if !valid(num_fbpas_reg) || !valid(opt_fbio) || !valid(opt_half_fbpa) {
+            return None;
+        }
+        let num_fbpas = num_fbpas_reg & 0x1f;
+        if num_fbpas == 0 || num_fbpas > 31 {
+            return None;
+        }
+        let fbio_mask = (!opt_fbio) & ((1u32 << num_fbpas) - 1);
+        if fbio_mask == 0 {
+            return None;
+        }
+        let mut active_subpartitions = 0u32;
+        let mut active_subp_mask = 0u32;
+        for i in 0..num_fbpas {
+            if (fbio_mask & (1u32 << i)) != 0 {
+                let is_half = ((opt_half_fbpa >> i) & 1) != 0;
+                active_subpartitions += if is_half { 1 } else { 2 };
+                if i < 16 {
+                    active_subp_mask |= 1u32 << (i * 2);
+                    if !is_half {
+                        active_subp_mask |= 1u32 << (i * 2 + 1);
+                    }
+                }
+            }
+        }
+        (active_subp_mask != 0).then_some((active_subp_mask, active_subpartitions, fbio_mask))
+    }
+
+    /// Decodes the active FBPA subpartition bitmask (`i * 2 + s`) directly from PTOP/FUSE
+    /// registers, independent of full DRAM/L2 `FbGeometry` decoding.
+    pub fn active_fbpa_subp_mask_from_fuses(
+        boot0: u32,
+        num_fbpas_reg: u32,
+        opt_fbio: u32,
+        opt_half_fbpa: u32,
+    ) -> Option<u32> {
+        Self::decode_active_fbpa_subps(boot0, num_fbpas_reg, opt_fbio, opt_half_fbpa)
+            .map(|(mask, _, _)| mask)
     }
 
     /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`].
@@ -2567,12 +2625,11 @@ impl FbGeometry {
         if !matches!(arch, 0x110 | 0x120 | 0x130 | 0x140) {
             return None;
         }
-        if !valid(words[0]) || !valid(words[1]) || !valid(words[2]) || !valid(words[3]) {
+        if !valid(words[0]) || !valid(words[2]) {
             return None;
         }
         let num_fbps = words[0] & 0x1f;
-        let num_fbpas = words[1] & 0x1f;
-        if num_fbps == 0 || num_fbps > 16 || num_fbpas == 0 || num_fbpas > 31 {
+        if num_fbps == 0 || num_fbps > 16 {
             return None;
         }
         let fbp_mask = (!words[2]) & ((1u32 << num_fbps) - 1);
@@ -2580,21 +2637,8 @@ impl FbGeometry {
         if fbp_count == 0 {
             return None;
         }
-        let fbio_mask = (!words[3]) & ((1u32 << num_fbpas) - 1);
-        if fbio_mask == 0 {
-            return None;
-        }
-        if !valid(words[4]) {
-            return None;
-        }
-        let opt_half_fbpa = words[4];
-        let mut active_subpartitions = 0u32;
-        for i in 0..num_fbpas {
-            if (fbio_mask & (1u32 << i)) != 0 {
-                let is_half = ((opt_half_fbpa >> i) & 1) != 0;
-                active_subpartitions += if is_half { 1 } else { 2 };
-            }
-        }
+        let (active_subp_mask, active_subpartitions, fbio_mask) =
+            Self::decode_active_fbpa_subps(boot0, words[1], words[3], words[4])?;
         let fbio_bc = if matches!(arch, 0x110 | 0x120) {
             words[10]
         } else {
@@ -2678,7 +2722,232 @@ impl FbGeometry {
             l2_cache_bytes,
             ltc_count,
             lts_count,
+            active_subp_mask,
         })
+    }
+}
+
+/// Session-volatile BAR0 FBPA DRAM ECC counters and per-subpartition baselines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveEccState {
+    pub dram_sbe: u64,
+    pub dram_dbe: u64,
+    pub per_fbpa_sbe: [u32; 16],
+    pub per_fbpa_dbe: [u32; 16],
+    pub per_subp_sbe: [[u16; 2]; 16],
+    pub per_subp_dbe: [[u16; 2]; 16],
+    pub base_subp_sbe: [[u16; 2]; 16],
+    pub base_subp_dbe: [[u16; 2]; 16],
+    pub established_subp_mask: u32,
+    pub valid_subp_mask: u32,
+    pub valid: bool,
+}
+
+impl Default for LiveEccState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveEccState {
+    pub const EMPTY: Self = Self {
+        dram_sbe: 0,
+        dram_dbe: 0,
+        per_fbpa_sbe: [0; 16],
+        per_fbpa_dbe: [0; 16],
+        per_subp_sbe: [[0; 2]; 16],
+        per_subp_dbe: [[0; 2]; 16],
+        base_subp_sbe: [[0; 2]; 16],
+        base_subp_dbe: [[0; 2]; 16],
+        established_subp_mask: 0,
+        valid_subp_mask: 0,
+        valid: false,
+    };
+
+    pub fn new() -> Self {
+        Self {
+            dram_sbe: 0,
+            dram_dbe: 0,
+            per_fbpa_sbe: [core::hint::black_box(0); 16],
+            per_fbpa_dbe: [core::hint::black_box(0); 16],
+            per_subp_sbe: [[core::hint::black_box(0); 2]; 16],
+            per_subp_dbe: [[core::hint::black_box(0); 2]; 16],
+            base_subp_sbe: [[core::hint::black_box(0); 2]; 16],
+            base_subp_dbe: [[core::hint::black_box(0); 2]; 16],
+            established_subp_mask: 0,
+            valid_subp_mask: 0,
+            valid: false,
+        }
+    }
+
+    /// Updates volatile per-subpartition and aggregate ECC deltas from a BAR0 snapshot.
+    /// Known-inactive (`expected_subp_mask` bit `0`) and unreadable (`snap.valid_subp_mask` bit `0`)
+    /// subpartitions never initialize/reset baselines, never enter `established_subp_mask`, and
+    /// never contribute to DRAM totals. If no active subpartition is valid, any expected active
+    /// subpartition is missing, or any previously established active subpartition failed in this
+    /// poll, `self.valid` becomes `false`.
+    #[inline(never)]
+    pub fn update_from_snapshot(
+        &mut self,
+        snap: &crate::gpu::hbm_clock::FbpaEccSnapshot,
+        expected_subp_mask: u32,
+    ) {
+        let active_subps = if expected_subp_mask == 0 {
+            u32::MAX
+        } else {
+            expected_subp_mask
+        };
+        self.reconcile_expected_mask(expected_subp_mask);
+        let effective_valid = snap.valid_subp_mask & active_subps;
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let mut part_sbe = 0u64;
+            let mut part_dbe = 0u64;
+            let mut s = 0usize;
+            while s < 2 {
+                let bit = 1u32 << (i * 2 + s);
+                if (effective_valid & bit) != 0 {
+                    let raw_s = core::hint::black_box(snap.per_subp_sbe[i][s]);
+                    let raw_d = core::hint::black_box(snap.per_subp_dbe[i][s]);
+                    if (self.established_subp_mask & bit) == 0 {
+                        self.base_subp_sbe[i][s] = core::hint::black_box(raw_s);
+                        self.base_subp_dbe[i][s] = core::hint::black_box(raw_d);
+                        self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                        self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                        self.established_subp_mask |= bit;
+                    } else {
+                        if raw_s < self.base_subp_sbe[i][s] {
+                            self.base_subp_sbe[i][s] = core::hint::black_box(0);
+                        }
+                        if raw_d < self.base_subp_dbe[i][s] {
+                            self.base_subp_dbe[i][s] = core::hint::black_box(0);
+                        }
+                        let ds = raw_s - self.base_subp_sbe[i][s];
+                        let dd = raw_d - self.base_subp_dbe[i][s];
+                        self.per_subp_sbe[i][s] = core::hint::black_box(ds);
+                        self.per_subp_dbe[i][s] = core::hint::black_box(dd);
+                        part_sbe += u64::from(ds);
+                        part_dbe += u64::from(dd);
+                    }
+                } else {
+                    self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                    self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                }
+                s += 1;
+            }
+            self.per_fbpa_sbe[i] = core::hint::black_box(part_sbe.min(u64::from(u32::MAX)) as u32);
+            self.per_fbpa_dbe[i] = core::hint::black_box(part_dbe.min(u64::from(u32::MAX)) as u32);
+            total_sbe = total_sbe.saturating_add(part_sbe);
+            total_dbe = total_dbe.saturating_add(part_dbe);
+            i += 1;
+        }
+        self.dram_sbe = total_sbe;
+        self.dram_dbe = total_dbe;
+        self.established_subp_mask &= active_subps;
+        self.valid_subp_mask = effective_valid;
+        let missing_expected =
+            expected_subp_mask != 0 && (expected_subp_mask & !effective_valid) != 0;
+        self.valid = effective_valid != 0
+            && !missing_expected
+            && ((self.established_subp_mask & active_subps) & !effective_valid) == 0;
+    }
+
+    /// Prunes established subpartition bits and baselines outside `expected_subp_mask` when a
+    /// previously unknown mask narrows after initial snapshots.
+    #[inline(never)]
+    pub fn reconcile_expected_mask(&mut self, expected_subp_mask: u32) {
+        if expected_subp_mask == 0 || expected_subp_mask == u32::MAX {
+            return;
+        }
+        self.established_subp_mask &= expected_subp_mask;
+        self.valid_subp_mask &= expected_subp_mask;
+        let mut i = 0usize;
+        while i < 16 {
+            let mut s = 0usize;
+            while s < 2 {
+                let bit = 1u32 << (i * 2 + s);
+                if (expected_subp_mask & bit) == 0 {
+                    self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                    self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                    self.base_subp_sbe[i][s] = core::hint::black_box(0);
+                    self.base_subp_dbe[i][s] = core::hint::black_box(0);
+                }
+                s += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// Clears live BAR0 FBPA DRAM ECC telemetry and baselines on teardown.
+    #[inline(never)]
+    pub fn clear(&mut self) {
+        let mut i = 0usize;
+        while i < 16 {
+            self.per_fbpa_sbe[i] = core::hint::black_box(0);
+            self.per_fbpa_dbe[i] = core::hint::black_box(0);
+            let mut s = 0usize;
+            while s < 2 {
+                self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                self.base_subp_sbe[i][s] = core::hint::black_box(0);
+                self.base_subp_dbe[i][s] = core::hint::black_box(0);
+                s += 1;
+            }
+            i += 1;
+        }
+        self.dram_sbe = 0;
+        self.dram_dbe = 0;
+        self.established_subp_mask = 0;
+        self.valid_subp_mask = 0;
+        self.valid = false;
+    }
+
+    /// Copies the published volatile outputs from `src` without `memcpy`, filtering to active
+    /// `expected_subp_mask` bits and enforcing completeness against floorswept partitions.
+    #[inline(never)]
+    pub fn copy_outputs_from(&mut self, src: &Self, expected_subp_mask: u32) {
+        let active_subps = if expected_subp_mask == 0 {
+            u32::MAX
+        } else {
+            expected_subp_mask
+        };
+        let effective_valid = src.valid_subp_mask & active_subps;
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let mut part_sbe = 0u64;
+            let mut part_dbe = 0u64;
+            let mut s = 0usize;
+            while s < 2 {
+                let bit = 1u32 << (i * 2 + s);
+                if (effective_valid & bit) != 0 {
+                    let subp_s = core::hint::black_box(src.per_subp_sbe[i][s]);
+                    let subp_d = core::hint::black_box(src.per_subp_dbe[i][s]);
+                    self.per_subp_sbe[i][s] = core::hint::black_box(subp_s);
+                    self.per_subp_dbe[i][s] = core::hint::black_box(subp_d);
+                    part_sbe += u64::from(subp_s);
+                    part_dbe += u64::from(subp_d);
+                } else {
+                    self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                    self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                }
+                s += 1;
+            }
+            self.per_fbpa_sbe[i] = core::hint::black_box(part_sbe.min(u64::from(u32::MAX)) as u32);
+            self.per_fbpa_dbe[i] = core::hint::black_box(part_dbe.min(u64::from(u32::MAX)) as u32);
+            total_sbe = total_sbe.saturating_add(part_sbe);
+            total_dbe = total_dbe.saturating_add(part_dbe);
+            i += 1;
+        }
+        self.dram_sbe = total_sbe;
+        self.dram_dbe = total_dbe;
+        self.valid_subp_mask = effective_valid;
+        let missing_expected =
+            expected_subp_mask != 0 && (expected_subp_mask & !effective_valid) != 0;
+        self.valid = src.valid && effective_valid != 0 && !missing_expected;
     }
 }
 
@@ -2846,15 +3115,12 @@ pub struct GpuFacts {
     /// Non-zero activation generation binding this GPU's RM fan fields to its active runtime
     /// publication slot (`0` when stopped/retired so stale samples are never applied).
     pub live_fan_gen: u32,
-    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
+    /// Live BAR0 GV100/Pascal FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
-    pub live_ecc_dram_sbe: u64,
-    pub live_ecc_dram_dbe: u64,
-    pub live_ecc_per_fbpa_sbe: [u16; 16],
-    pub live_ecc_per_fbpa_dbe: [u16; 16],
-    pub live_ecc_baseline_set: bool,
-    pub live_ecc_base_sbe: [u16; 16],
-    pub live_ecc_base_dbe: [u16; 16],
+    pub live_ecc: LiveEccState,
+    /// Active FBPA subpartition bitmask (`i * 2 + s`) decoded from PTOP/FUSE registers even when
+    /// full DRAM/L2 `fb_geo` decode is unavailable.
+    pub ecc_active_subp_mask: Option<u32>,
     /// Live PCIe Link Capabilities & Link Control/Status read from PCIe config space
     /// for pre-GSP GPUs (`0x2080_1802` / `0x2080_1823`). `None` falls back to static defaults.
     pub pcie_link_caps: Option<crate::gpu::cpu_rm_info::LinkCaps>,
@@ -2948,6 +3214,7 @@ pub struct GpuProps {
     pub inforom_marketing: [u8; 24],
     pub inforom_serial: [u8; 16],
     pub inforom_part: [u8; 20],
+    pub inforom_ecc_v41: Option<&'static [[u32; 8]; 16]>,
     /// Per-GPU L2 persisting way reservation (`l2_cache`), CILP/GFXP preemption (`cilp_preempt`),
     /// Fan 2.0/3.0 PWM cooler (`fan_cooler`), and PCIe BIF/ASPM (`pcie_bif`).
     pub l2_cache: crate::gpu::l2_cache::L2CachePartition,
@@ -2993,6 +3260,7 @@ impl GpuProps {
             inforom_marketing: [0; 24],
             inforom_serial: [0; 16],
             inforom_part: [0; 20],
+            inforom_ecc_v41: None,
             l2_cache: crate::gpu::l2_cache::L2CachePartition::gv100(),
             preempt: crate::gpu::cilp_preempt::PreemptController::gv100(),
             fan: crate::gpu::fan_cooler::FanCoolerState::new(),
@@ -3021,6 +3289,7 @@ impl GpuProps {
         clear(&mut self.inforom_marketing);
         clear(&mut self.inforom_serial);
         clear(&mut self.inforom_part);
+        self.inforom_ecc_v41 = None;
         if !ir.valid {
             return;
         }
@@ -3181,60 +3450,65 @@ impl GpuFacts {
             live_fan_cooler_identity: None,
             live_fan_pmu_status: None,
             live_fan_gen: 0,
-            live_ecc_dram_sbe: 0,
-            live_ecc_dram_dbe: 0,
-            live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
-            live_ecc_per_fbpa_dbe: [core::hint::black_box(0); 16],
-            live_ecc_baseline_set: false,
-            live_ecc_base_sbe: [core::hint::black_box(0); 16],
-            live_ecc_base_dbe: [core::hint::black_box(0); 16],
+            live_ecc: LiveEccState::new(),
+            ecc_active_subp_mask: None,
             pcie_link_caps: None,
             props: GpuProps::new(),
         }
     }
-    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
-    /// snapshot. The first snapshot after driver load establishes the baseline so sticky
-    /// FBPA hardware latches from prior loads start at zero; if a hardware counter drops
-    /// below its baseline (external reset), that partition's baseline resets to zero.
-    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
-        if !self.live_ecc_baseline_set {
-            let mut i = 0usize;
-            while i < 16 {
-                // `black_box` prevents LLVM loop-idiom from turning these 16-element
-                // copies/zeroes into `memcpy`/`memset` GOT relocations in `nvidia_rs.ko`.
-                self.live_ecc_base_sbe[i] = core::hint::black_box(raw_sbe[i]);
-                self.live_ecc_base_dbe[i] = core::hint::black_box(raw_dbe[i]);
-                self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
-                self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
-                i += 1;
+    /// Whether `0xc0e1` has verified hardware FB geometry (`is_gp100()` or decoded `fb_geo`).
+    pub fn has_verified_c0e1_geometry(&self) -> bool {
+        self.is_gp100() || self.fb_geo.is_some()
+    }
+    /// Expected active FBPA subpartition mask (`i * 2 + s`), excluding floorswept partitions.
+    /// When non-GP100 geometry (`fb_geo`) is unavailable, returns all 32 subpartitions (`u32::MAX`)
+    /// rather than guessing a 4-partition subset so incomplete polls cannot be marked valid.
+    pub fn expected_live_ecc_subp_mask(&self) -> u32 {
+        if let Some(fb) = self.fb_geo {
+            if fb.active_subp_mask != 0 {
+                return fb.active_subp_mask;
             }
-            self.live_ecc_dram_sbe = 0;
-            self.live_ecc_dram_dbe = 0;
-            self.live_ecc_baseline_set = true;
-            return;
+            let parts = (fb.bus_width / 64).clamp(1, 16);
+            let subps = if fb.bus_width < parts * 64 { 1 } else { 2 };
+            let mut mask = 0u32;
+            let mut p = 0u32;
+            while p < parts {
+                mask |= 1u32 << (p * 2);
+                if subps >= 2 {
+                    mask |= 1u32 << (p * 2 + 1);
+                }
+                p += 1;
+            }
+            return mask;
         }
-        let mut total_sbe = 0u64;
-        let mut total_dbe = 0u64;
+        if let Some(mask) = self.ecc_active_subp_mask {
+            return mask;
+        }
+        u32::MAX
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
+    /// snapshot (`per_fbpa_*` mapped onto subpartition 0 with all partitions valid).
+    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
+        let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
         let mut i = 0usize;
         while i < 16 {
-            let s = core::hint::black_box(raw_sbe[i]);
-            let d = core::hint::black_box(raw_dbe[i]);
-            if s < self.live_ecc_base_sbe[i] {
-                self.live_ecc_base_sbe[i] = 0;
-            }
-            if d < self.live_ecc_base_dbe[i] {
-                self.live_ecc_base_dbe[i] = 0;
-            }
-            let ds = s - self.live_ecc_base_sbe[i];
-            let dd = d - self.live_ecc_base_dbe[i];
-            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(ds);
-            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(dd);
-            total_sbe = total_sbe.saturating_add(u64::from(ds));
-            total_dbe = total_dbe.saturating_add(u64::from(dd));
+            snap.per_subp_sbe[i][0] = core::hint::black_box(raw_sbe[i]);
+            snap.per_subp_dbe[i][0] = core::hint::black_box(raw_dbe[i]);
+            snap.valid_subp_mask |= 1u32 << (i * 2);
             i += 1;
         }
-        self.live_ecc_dram_sbe = total_sbe;
-        self.live_ecc_dram_dbe = total_dbe;
+        self.live_ecc.update_from_snapshot(&snap, 0);
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a full `FbpaEccSnapshot`,
+    /// requiring all expected active subpartitions (excluding floorswept FBPAs) to succeed.
+    pub fn update_live_ecc_from_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
+        let expected = self.expected_live_ecc_subp_mask();
+        self.live_ecc.update_from_snapshot(snap, expected);
+    }
+    /// Clears live BAR0 FBPA DRAM ECC telemetry when the producer runtime retires so no
+    /// stale counts or prior baseline leak into a subsequent session.
+    pub fn clear_live_ecc(&mut self) {
+        self.live_ecc.clear();
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
@@ -3438,10 +3712,83 @@ impl GpuFacts {
         .then_some(tables)
     }
 
+    /// Pascal family (`GP100`..`GP108`, `0x130`).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
+    }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
+    }
+    /// Hardware partition/subpartition/LTC geometry for Pascal `0xc0e1` (`GP100_SUBDEVICE_FB`)
+    /// controls (`_nv005807rm`, `_nv044860rm`, `_nv045244rm`, `_nv044867rm`..`_nv044869rm`).
+    pub fn c0e1_ecc_geometry(&self) -> crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        if self.is_gp100() {
+            return crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+                partition_count: 16,
+                subpartition_count: 2,
+                ltc_slice_count: 2,
+                dram_ecc_enabled: self.ecc_enabled,
+                ltc_ecc_enabled: self.ecc_enabled,
+                is_gp100: true,
+                geometry_valid: true,
+            };
+        }
+        let (partition_count, subpartition_count, ltc_slice_count, geometry_valid) =
+            match self.fb_geo {
+                Some(geo) => {
+                    let (parts, subp) = if geo.active_subp_mask != 0 {
+                        // `_nv045244rm`: OBJFB+0x1348 = popcount(active_fbpa_mask) so floorswept
+                        // holes or half-width FBPAs count active logical partitions accurately.
+                        let mut active_fbpa_mask = 0u32;
+                        let mut p = 0u32;
+                        while p < 16 {
+                            if (geo.active_subp_mask & (0b11u32 << (p * 2))) != 0 {
+                                active_fbpa_mask |= 1u32 << p;
+                            }
+                            p += 1;
+                        }
+                        let parts = active_fbpa_mask.count_ones().clamp(1, 16);
+                        let subp = if (geo.active_subp_mask & 0xaaaa_aaaa) != 0 {
+                            2
+                        } else {
+                            1
+                        };
+                        (parts, subp)
+                    } else {
+                        let parts = (geo.bus_width / 64).clamp(1, 16);
+                        let subp = if geo.bus_width < parts * 64 { 1 } else { 2 };
+                        (parts, subp)
+                    };
+                    let slices = geo
+                        .lts_count
+                        .checked_div(geo.ltc_count)
+                        .map_or(2, |s| s.clamp(1, 2));
+                    (parts, subp, slices, true)
+                }
+                None => (0, 0, 0, false),
+            };
+        crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+            partition_count,
+            subpartition_count,
+            ltc_slice_count,
+            dram_ecc_enabled: self.ecc_enabled,
+            // `_nv005807rm` sets OBJFB+0x1332 (LTC ECC) only on GP100 (chip index 0x1d);
+            // GP102/GP104+ clear OBJFB+0x1332.
+            ltc_ecc_enabled: false,
+            is_gp100: false,
+            geometry_valid,
+        }
+    }
+    /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
+    /// physical FBPA BAR0 indices (or `0` when 1:1 physical == logical applies).
+    pub fn c0e1_active_subp_mask(&self) -> u32 {
+        if self.is_gp100() {
+            0
+        } else {
+            self.fb_geo.map_or(0, |geo| geo.active_subp_mask)
+        }
     }
     /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
     /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
@@ -12078,6 +12425,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `GP100_SUBDEVICE_FB` (`0xc0e1`, present on Pascal GPUs; `0xc0e0` is absent on GP104
+            // so `libnvidia-ml` skips SRAM ECC and queries DRAM ECC via `0xc0e1`).
+            0xc0e1 => {
+                let is_pascal = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .is_some_and(|f| f.is_pascal());
+                if !is_pascal {
+                    return status::NOT_SUPPORTED;
+                }
+                self.child(object, Kind::BinaryApi)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
@@ -13538,16 +13897,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
                 crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
                     gpu.ecc_enabled,
-                    gpu.live_ecc_dram_sbe,
-                    gpu.live_ecc_dram_dbe,
+                    gpu.live_ecc.valid,
+                    gpu.live_ecc.dram_sbe,
+                    gpu.live_ecc.dram_dbe,
                     params,
                 )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
                 crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
                     gpu.ecc_enabled,
-                    &gpu.live_ecc_per_fbpa_sbe,
-                    &gpu.live_ecc_per_fbpa_dbe,
+                    gpu.live_ecc.valid,
+                    &gpu.live_ecc.per_fbpa_sbe,
+                    &gpu.live_ecc.per_fbpa_dbe,
                     params,
                 )
             }
@@ -13690,10 +14051,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_FB_ECC_GET_ERRORS => crate::rmapi::nvml_ctrl::fb_ecc_get_errors_with_dram(
                 gpu.ecc_enabled,
-                &gpu.live_ecc_per_fbpa_sbe,
-                &gpu.live_ecc_per_fbpa_dbe,
+                gpu.live_ecc.valid,
+                &gpu.live_ecc.per_fbpa_sbe,
+                &gpu.live_ecc.per_fbpa_dbe,
                 params,
             ),
+            ctrl_ext10::CMD_CLS_C0E1_0101
+            | ctrl_ext10::CMD_CLS_C0E1_0103
+            | ctrl_ext10::CMD_CLS_C0E1_0104
+            | ctrl_ext10::CMD_CLS_C0E1_0105
+            | ctrl_ext10::CMD_CLS_C0E1_0106
+            | ctrl_ext10::CMD_CLS_C0E1_0108
+            | ctrl_ext10::CMD_CLS_C0E1_0109
+            | ctrl_ext10::CMD_CLS_C0E1_010A
+            | ctrl_ext10::CMD_CLS_C0E1_010B
+            | ctrl_ext10::CMD_CLS_C0E1_010C => {
+                dispatch_c0e1_control(object.class, gpu, method.id, params)
+            }
             CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => dispatch_fb_info(
                 gpu,
                 &mut self.classes.memory,
@@ -15407,6 +15781,87 @@ fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
     }
     crate::le::idx::put_u64(params, 0, value);
     status::OK
+}
+
+#[inline(never)]
+fn dispatch_c0e1_control(
+    object_class: u32,
+    gpu: &GpuFacts,
+    method_id: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if object_class != 0xc0e1 {
+        return status::INVALID_OBJECT;
+    }
+    static ZERO_ECC_V41: [[u32; 8]; 16] = [[0; 8]; 16];
+    let geo = gpu.c0e1_ecc_geometry();
+    let active_subp_mask = gpu.c0e1_active_subp_mask();
+    let ecc_v41_valid = gpu.props.inforom_ecc_v41.is_some();
+    let ecc_v41 = gpu.props.inforom_ecc_v41.unwrap_or(&ZERO_ECC_V41);
+    match method_id {
+        ctrl_ext10::CMD_CLS_C0E1_0101 => crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            geo,
+            active_subp_mask,
+            gpu.live_ecc.valid,
+            &gpu.live_ecc.per_subp_sbe,
+            &gpu.live_ecc.per_subp_dbe,
+            params,
+        ),
+        ctrl_ext10::CMD_CLS_C0E1_0103 | ctrl_ext10::CMD_CLS_C0E1_0104 => {
+            let counts = if method_id == ctrl_ext10::CMD_CLS_C0E1_0103 {
+                &gpu.live_ecc.per_subp_sbe
+            } else {
+                &gpu.live_ecc.per_subp_dbe
+            };
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                gpu.live_ecc.valid,
+                counts,
+                params,
+            )
+        }
+        ctrl_ext10::CMD_CLS_C0E1_0105 => crate::rmapi::nvml_ctrl::fb_c0e1_get_aggregate_ecc_counts(
+            geo,
+            ecc_v41_valid,
+            ecc_v41,
+            params,
+        ),
+        ctrl_ext10::CMD_CLS_C0E1_0106 => crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            geo,
+            active_subp_mask,
+            gpu.live_ecc.valid,
+            &gpu.live_ecc.per_subp_sbe,
+            &gpu.live_ecc.per_subp_dbe,
+            params,
+        ),
+        ctrl_ext10::CMD_CLS_C0E1_0108 => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_enabled_mask(geo, params)
+        }
+        ctrl_ext10::CMD_CLS_C0E1_0109 | ctrl_ext10::CMD_CLS_C0E1_010B => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                geo,
+                active_subp_mask,
+                method_id == ctrl_ext10::CMD_CLS_C0E1_010B,
+                ecc_v41_valid,
+                ecc_v41,
+                gpu.live_ecc.valid,
+                &gpu.live_ecc.per_subp_sbe,
+                &gpu.live_ecc.per_subp_dbe,
+                params,
+            )
+        }
+        ctrl_ext10::CMD_CLS_C0E1_010A | ctrl_ext10::CMD_CLS_C0E1_010C => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
+                geo,
+                method_id == ctrl_ext10::CMD_CLS_C0E1_010C,
+                ecc_v41_valid,
+                ecc_v41,
+                params,
+            )
+        }
+        _ => status::NOT_SUPPORTED,
+    }
 }
 
 #[inline(never)]

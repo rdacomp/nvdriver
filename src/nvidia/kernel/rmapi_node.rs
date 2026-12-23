@@ -680,6 +680,10 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_live_fan_lock_release();
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_live_ecc_lock_acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_live_ecc_lock_release();
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rm_api_lock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rm_api_unlock();
@@ -3531,6 +3535,13 @@ static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_S
 #[cfg(not(nv_rs_edu_guest))]
 static mut TESLA_CLOCKS: [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks; GP100_INFOROM_SLOTS] =
     [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks::EMPTY; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut INFOROM_ECC_V41_OCCUPIED: [bool; GP100_INFOROM_SLOTS] = [false; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut INFOROM_ECC_V41_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut INFOROM_ECC_V41: [[[u32; 8]; 16]; GP100_INFOROM_SLOTS] =
+    [[[0; 8]; 16]; GP100_INFOROM_SLOTS];
 
 /// Per-GPU decoded VBIOS Thermal Device Table slots, guarded by `nv_rs_rmapi_node_lock`
 /// across activation publication (`publish_vbios_thermal_device`), RM control reads, and GPU
@@ -3631,17 +3642,90 @@ unsafe fn publish_vbios_thermal_device(
 
 /// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+fn inforom_slot_for(owners: &mut [u32; GP100_INFOROM_SLOTS], gpu_id: u32) -> Option<usize> {
     if gpu_id == 0 {
         return None;
     }
-    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
     let slot = owners
         .iter()
         .position(|&o| o == gpu_id)
         .or_else(|| owners.iter().position(|&o| o == 0))?;
     owners[slot] = gpu_id;
     Some(slot)
+}
+
+/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+    // SAFETY: Caller holds the RM API lock serializing access to `GP100_INFOROM_OWNER`.
+    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+    inforom_slot_for(owners, gpu_id)
+}
+
+/// The InfoROM `ECC` v4.1 slot of `gpu_id`: its own, else a free one (claimed). Runs under the
+/// RM API lock; released by `release_inforom_slots` once `gpus.remove` drops `GpuFacts`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn inforom_ecc_v41_slot(gpu_id: u32) -> Option<usize> {
+    if gpu_id == u32::MAX {
+        return None;
+    }
+    // SAFETY: Caller holds the RM API lock serializing access to `INFOROM_ECC_V41_*`.
+    let occupied = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OCCUPIED) };
+    // SAFETY: Same RM API lock exclusivity covers `INFOROM_ECC_V41_OWNER`.
+    let owners = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OWNER) };
+    let mut i = 0usize;
+    while i < GP100_INFOROM_SLOTS {
+        if occupied[i] && owners[i] == gpu_id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    let slot = occupied.iter().position(|&used| !used)?;
+    occupied[slot] = true;
+    owners[slot] = gpu_id;
+    Some(slot)
+}
+
+/// Releases any InfoROM slots owned by `gpu_id` after `gpus.remove(gpu_id)` has removed its
+/// `GpuFacts` (so no surviving reference can observe cleared data). Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn release_inforom_slots(gpu_id: u32) {
+    if gpu_id != 0 {
+        // SAFETY: Caller holds the RM API lock after removing `gpu_id` from `Node::gpus`.
+        let gp100_owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+        if let Some(slot) = gp100_owners.iter().position(|&o| o == gpu_id) {
+            // SAFETY: `slot` is exclusively accessed under the RM API lock with no live references.
+            unsafe { (*ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
+            gp100_owners[slot] = 0;
+        }
+    }
+    if gpu_id == u32::MAX {
+        return;
+    }
+    // SAFETY: Caller holds the RM API lock serializing `INFOROM_ECC_V41_*`.
+    let v41_occupied = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OCCUPIED) };
+    // SAFETY: Same RM API lock exclusivity covers `INFOROM_ECC_V41_OWNER`.
+    let v41_owners = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OWNER) };
+    let mut i = 0usize;
+    while i < GP100_INFOROM_SLOTS {
+        if v41_occupied[i] && v41_owners[i] == gpu_id {
+            // SAFETY: `gpus.remove(gpu_id)` already dropped any `GpuFacts` referencing `INFOROM_ECC_V41[i]`.
+            let dst = unsafe { &mut (*ptr::addr_of_mut!(INFOROM_ECC_V41))[i] };
+            let mut p = 0usize;
+            while p < 16 {
+                let mut k = 0usize;
+                while k < 8 {
+                    dst[p][k] = core::hint::black_box(0);
+                    k += 1;
+                }
+                p += 1;
+            }
+            v41_owners[i] = 0;
+            v41_occupied[i] = false;
+            break;
+        }
+        i += 1;
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3685,12 +3769,49 @@ unsafe fn pci_dev_and_bar0_vaddr(pci: *mut core::ffi::c_void) -> (usize, usize) 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn populate_live_inforom(
+    gpu_id: u32,
     pci: *mut core::ffi::c_void,
     props: &mut nv_rs_core::rmapi::gpu::GpuProps,
 ) {
     let mut regs = PciPromRegs { pci };
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     props.populate_inforom_from_prom(&mut regs, scratch);
+    if !scratch.ecc_v41_valid {
+        let jffs_rd = |off: u64| {
+            use nv_rs_core::gpu::registers::RegisterIo;
+            regs.read32(off as u32).unwrap_or(0xbad0_0000)
+        };
+        if let Some(len) = nv_rs_core::gpu::gp100_inforom::read_object_into(
+            jffs_rd,
+            b"ECC",
+            &mut scratch.obj_buf,
+        ) {
+            scratch.ecc_v41_valid =
+                nv_rs_core::gpu::vbios_devinit::parse_inforom_ecc_v41_into_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.ecc_v41_entries,
+                );
+        }
+    }
+    if scratch.ecc_v41_valid {
+        // SAFETY: Caller holds the RM API and node locks while initializing `GpuFacts::props`.
+        if let Some(slot) = unsafe { inforom_ecc_v41_slot(gpu_id) } {
+            // SAFETY: `INFOROM_ECC_V41[slot]` is static and remains valid until `release_inforom_slots`
+            // clears it after `gpus.remove(gpu_id)` drops `props`.
+            let dst = unsafe { &mut (*ptr::addr_of_mut!(INFOROM_ECC_V41))[slot] };
+            let mut p = 0usize;
+            while p < 16 {
+                let mut k = 0usize;
+                while k < 8 {
+                    dst[p][k] = core::hint::black_box(scratch.ecc_v41_entries[p][k]);
+                    k += 1;
+                }
+                p += 1;
+            }
+            props.inforom_ecc_v41 = Some(&*dst);
+        }
+    }
 }
 
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
@@ -3714,14 +3835,14 @@ unsafe fn apply_live_inforom_retired_pages(
             use nv_rs_core::gpu::registers::RegisterIo;
             regs.read32(addr as u32).unwrap_or(u32::MAX)
         };
-        if let Some(len) =
-            nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
-        {
-            let _ = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                &scratch.obj_buf[..len],
-                false,
-                &mut scratch.pbl,
-            );
+        if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536]) {
+            if let Some(len) = nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, pbl_buf) {
+                let _ = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.pbl,
+                );
+            }
         }
     }
     let count = scratch
@@ -4176,6 +4297,9 @@ unsafe fn finish_runtime_activation(
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
+            let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
+            // SAFETY: `gpu_id` is owned under the RM API lock and `gen_id` is the active generation for `pci`.
+            unsafe { set_live_ecc_expected_mask(gpu_id, gen_id, f.expected_live_ecc_subp_mask()) };
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
@@ -4184,7 +4308,7 @@ unsafe fn finish_runtime_activation(
             f.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
-            populate_live_inforom(pci, &mut f.props);
+            populate_live_inforom(gpu_id, pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
             let ecc_ctl = rd(0x9a_050c);
@@ -4912,13 +5036,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
+            let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
+            // SAFETY: `gpu_id` is owned under the RM API lock and `gen_id` is the active generation for `pci`.
+            unsafe {
+                set_live_ecc_expected_mask(gpu_id, gen_id, facts.expected_live_ecc_subp_mask());
+            }
             facts.thermal_event_regs = if profile.id.is_pascal() {
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
             } else {
                 None
             };
             refresh_live_pcie_link_caps(facts, pci);
-            populate_live_inforom(pci, &mut facts.props);
+            populate_live_inforom(gpu_id, pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
             let [arch, imp, _] = facts.arch();
@@ -5510,6 +5639,12 @@ pub(crate) mod test_locks {
         drop(acquired);
         assert_eq!(UNLOCKS.get(), unlocks + 1);
     }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_live_ecc_lock_acquire() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_live_ecc_lock_release() {}
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -5786,25 +5921,351 @@ pub(crate) unsafe fn service_replayable_faults(
 /// engine faults, and writes Xid `xid_code` into record 0 of every TSG channel's
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Updates live BAR0 GV100 FBPA DRAM ECC counts for the GPU owned by `pci`.
 #[cfg(not(nv_rs_edu_guest))]
+const LIVE_ECC_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_OCCUPIED: [bool; LIVE_ECC_SLOTS] = [false; LIVE_ECC_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_OWNER: [u32; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_GENERATION: [u64; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_STATES: [nv_rs_core::rmapi::gpu::LiveEccState; LIVE_ECC_SLOTS] =
+    [nv_rs_core::rmapi::gpu::LiveEccState::EMPTY; LIVE_ECC_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_EXPECTED_MASKS: [u32; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn live_ecc_slot_for(gpu_id: u32, claim: bool) -> Option<usize> {
+    if gpu_id == u32::MAX {
+        return None;
+    }
+    // SAFETY: Caller holds `nv_rs_live_ecc_lock` protecting all `LIVE_ECC_*` globals.
+    let occupied = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_OCCUPIED) };
+    // SAFETY: Same lock protects `LIVE_ECC_OWNER`.
+    let owners = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_OWNER) };
+    let mut i = 0usize;
+    while i < LIVE_ECC_SLOTS {
+        if occupied[i] && owners[i] == gpu_id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    if !claim {
+        return None;
+    }
+    let slot = occupied.iter().position(|&used| !used)?;
+    occupied[slot] = true;
+    owners[slot] = gpu_id;
+    Some(slot)
+}
+
+/// Validates generation monotonicity for `slot` under `nv_rs_live_ecc_lock`:
+/// rejects zero or retired (`generation < gens[slot]`) generations, and clears prior state
+/// only when advancing to a strictly newer generation.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn live_ecc_prepare_slot_for_generation(
+    slot: usize,
+    generation: u64,
+    reset_expected_mask: bool,
+) -> bool {
+    if generation == 0 {
+        return false;
+    }
+    // SAFETY: Caller holds `nv_rs_live_ecc_lock`.
+    let gens = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_GENERATION) };
+    let current = gens[slot];
+    if current != 0 && generation < current {
+        return false;
+    }
+    if generation > current {
+        // SAFETY: Caller holds `nv_rs_live_ecc_lock`; clearing slot before resetting expected mask/generation.
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            if reset_expected_mask {
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
+            }
+        }
+        gens[slot] = generation;
+    }
+    true
+}
+
+/// Returns the active physical FBPA partition mask to poll on Pascal (`0` when ECC is
+/// disabled in `GpuFacts`, or `0xffff` when verified geometry is unavailable).
+/// Caller holds `nv_rs_rm_api_lock` and does NOT hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_ecc_partition_mask(pci: *mut core::ffi::c_void) -> u16 {
+    if pci.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees non-null `pci` points to a live `nv_rs_pci` object.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == u32::MAX {
+        return 0;
+    }
+    // SAFETY: `nv_rs_rmapi_node_lock` is safe to acquire here because caller holds `nv_rs_rm_api_lock`
+    // and does not hold `nv_rs_rmapi_node_lock`.
+    unsafe { nv_rs_rmapi_node_lock() };
+    // SAFETY: `RMAPI_NODE_PTR` is valid while `nv_rs_rmapi_node_lock` is held.
+    let mask = unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            0
+        } else if let Some(f) = (*node_ptr).gpus.facts(gpu_id) {
+            if !f.ecc_enabled {
+                0
+            } else if !f.has_verified_c0e1_geometry() && f.ecc_active_subp_mask.is_none() {
+                0xffff
+            } else {
+                let subp_mask = f.expected_live_ecc_subp_mask();
+                if subp_mask == 0 {
+                    0xffff
+                } else {
+                    let mut pmask = 0u16;
+                    let mut p = 0usize;
+                    while p < 16 {
+                        if (subp_mask & (0b11u32 << (p * 2))) != 0 {
+                            pmask |= 1u16 << p;
+                        }
+                        p += 1;
+                    }
+                    pmask
+                }
+            }
+        } else {
+            0
+        }
+    };
+    // SAFETY: Releases the `nv_rs_rmapi_node_lock` acquired above on all paths.
+    unsafe { nv_rs_rmapi_node_unlock() };
+    mask
+}
+
+/// Updates live BAR0 FBPA DRAM ECC counts for the GPU owned by `pci` under the
+/// dedicated `nv_rs_live_ecc_lock` leaf spinlock (never touches `RMAPI_NODE_PTR`).
+/// Ignores retired/unpublished PCI tokens and resets stale baselines on generation advance.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn update_live_ecc(
     pci: *mut core::ffi::c_void,
     snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
 ) {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
-        }
-        let gpu_id = nv_rs_pci_gpu_id(pci);
-        if gpu_id == u32::MAX {
-            return;
-        }
-        if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
-            f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
+    if pci.is_null() {
+        return;
+    }
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return;
+    };
+    // SAFETY: `generation_for_pci` verified `pci` is an active registered device.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    // SAFETY: Caller passed a valid snapshot for `gpu_id` at `generation`.
+    unsafe { update_live_ecc_with_generation(gpu_id, generation, snap) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn update_live_ecc_with_generation(
+    gpu_id: u32,
+    generation: u64,
+    snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+) {
+    if gpu_id == u32::MAX || generation == 0 {
+        return;
+    }
+    // SAFETY: Leaf spinlock `nv_rs_live_ecc_lock` does not nest any RMAPI lock.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    // SAFETY: `nv_rs_live_ecc_lock` is held for exclusive access to `LIVE_ECC_*`.
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, true) }
+        && unsafe { live_ecc_prepare_slot_for_generation(slot, generation, true) }
+    {
+        // SAFETY: Same leaf lock protects `LIVE_ECC_EXPECTED_MASKS[slot]`.
+        let expected_mask = unsafe { (*ptr::addr_of!(LIVE_ECC_EXPECTED_MASKS))[slot] };
+        // SAFETY: Same leaf lock protects `LIVE_ECC_STATES[slot]`.
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
+                .update_from_snapshot(snap, expected_mask)
+        };
+    }
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire` above.
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Returns `true` if `pci`'s live ECC slot has not yet established a specific active
+/// subpartition mask (`0` or `u32::MAX`) for its generation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn live_ecc_needs_expected_mask(pci: *mut core::ffi::c_void) -> bool {
+    if pci.is_null() {
+        return false;
+    }
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return false;
+    };
+    // SAFETY: `generation_for_pci` verified `pci` is an active registered device.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == u32::MAX || generation == 0 {
+        return false;
+    }
+    // SAFETY: Acquires leaf spinlock `nv_rs_live_ecc_lock`.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    // SAFETY: `nv_rs_live_ecc_lock` is held for read access to `LIVE_ECC_*`.
+    let needs = if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        let slot_gen = unsafe { (*ptr::addr_of!(LIVE_ECC_GENERATION))[slot] };
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        let mask = unsafe { (*ptr::addr_of!(LIVE_ECC_EXPECTED_MASKS))[slot] };
+        (slot_gen == 0 || generation > slot_gen)
+            || (slot_gen == generation && (mask == 0 || mask == u32::MAX))
+    } else {
+        true
+    };
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+    unsafe { nv_rs_live_ecc_lock_release() };
+    needs
+}
+
+/// Records the active FBPA subpartition mask for `pci` if its slot does not yet hold a specific
+/// mask (`0` or `u32::MAX`) or belongs to an earlier GPU generation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ensure_live_ecc_expected_mask_for_pci(
+    pci: *mut core::ffi::c_void,
+    expected_mask: u32,
+) {
+    if pci.is_null() || expected_mask == 0 || expected_mask == u32::MAX {
+        return;
+    }
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return;
+    };
+    // SAFETY: `generation_for_pci` verified `pci` is an active registered device.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == u32::MAX || generation == 0 {
+        return;
+    }
+    // SAFETY: Acquires leaf spinlock `nv_rs_live_ecc_lock`.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    // SAFETY: `nv_rs_live_ecc_lock` protects all `LIVE_ECC_*` globals.
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, true) } {
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        let prev_gen = unsafe { (*ptr::addr_of!(LIVE_ECC_GENERATION))[slot] };
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        if unsafe { live_ecc_prepare_slot_for_generation(slot, generation, false) } {
+            // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+            let masks = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS) };
+            if generation > prev_gen || masks[slot] == 0 || masks[slot] == u32::MAX {
+                masks[slot] = expected_mask;
+                // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+                unsafe {
+                    (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
+                        .reconcile_expected_mask(expected_mask);
+                }
+            }
         }
     }
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Records the active FBPA subpartition mask for `gpu_id` (derived from `FbGeometry` or fuses)
+/// so live ECC snapshots validate completeness against non-floorswept partitions.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn set_live_ecc_expected_mask(gpu_id: u32, generation: u64, expected_mask: u32) {
+    if gpu_id == u32::MAX || generation == 0 {
+        return;
+    }
+    // SAFETY: Acquires leaf spinlock `nv_rs_live_ecc_lock`.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    // SAFETY: `nv_rs_live_ecc_lock` protects all `LIVE_ECC_*` globals.
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, true) }
+        && unsafe { live_ecc_prepare_slot_for_generation(slot, generation, false) }
+    {
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        unsafe { (*ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = expected_mask };
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
+                .reconcile_expected_mask(expected_mask);
+        }
+    }
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Clears live BAR0 FBPA DRAM ECC counts and releases the telemetry slot on teardown.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn clear_live_ecc(pci: *mut core::ffi::c_void) {
+    if pci.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a live `nv_rs_pci` token during runtime teardown.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    // SAFETY: Safe to release the slot for `gpu_id` during teardown.
+    unsafe { release_live_ecc_slot(gpu_id) };
+}
+
+/// Releases any live ECC slot owned by `gpu_id` during GPU removal or worker teardown.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn release_live_ecc_slot(gpu_id: u32) {
+    if gpu_id == u32::MAX {
+        return;
+    }
+    // SAFETY: Acquires leaf spinlock `nv_rs_live_ecc_lock`.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    // SAFETY: `nv_rs_live_ecc_lock` protects all `LIVE_ECC_*` globals.
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+        // SAFETY: Same lock exclusivity covers clearing slot arrays.
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_GENERATION))[slot] = 0;
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_OWNER))[slot] = 0;
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_OCCUPIED))[slot] = false;
+        }
+    }
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Copies the synchronized `LIVE_ECC_STATES` outputs into `GpuFacts` under `nv_rs_rmapi_lock`,
+/// validating slot generation against `expected_generation` (when nonzero) and checking
+/// completeness against the GPU's active FBPA subpartition mask.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn sync_live_ecc_into_facts(
+    gpu_id: u32,
+    expected_generation: u64,
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+) {
+    let mut expected_mask = facts.expected_live_ecc_subp_mask();
+    let has_specific_facts_mask =
+        facts.fb_geo.is_some() || facts.ecc_active_subp_mask.is_some();
+    // SAFETY: Acquires leaf spinlock `nv_rs_live_ecc_lock`.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    // SAFETY: `nv_rs_live_ecc_lock` protects reading `LIVE_ECC_*`.
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        let slot_gen = unsafe { (*ptr::addr_of!(LIVE_ECC_GENERATION))[slot] };
+        if slot_gen == 0 || (expected_generation != 0 && slot_gen != expected_generation) {
+            facts.live_ecc.clear();
+        } else {
+            // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+            let slot_mask = unsafe { (*ptr::addr_of!(LIVE_ECC_EXPECTED_MASKS))[slot] };
+            if !has_specific_facts_mask && slot_mask != 0 && slot_mask != u32::MAX {
+                facts.ecc_active_subp_mask = Some(slot_mask);
+                expected_mask = slot_mask;
+            } else {
+                // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+                unsafe { (*ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = expected_mask };
+            }
+            // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+            let src = unsafe { &(&*ptr::addr_of!(LIVE_ECC_STATES))[slot] };
+            facts.live_ecc.copy_outputs_from(src, expected_mask);
+        }
+    } else {
+        facts.live_ecc.clear();
+    }
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+    unsafe { nv_rs_live_ecc_lock_release() };
 }
 
 /// Per-GPU monotonic instability counters incremented on genuine memory-subsystem instability
@@ -7735,9 +8196,20 @@ fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
     {
         *dst = rd(u64::from(reg));
     }
+    if let Some(mask) = nv_rs_core::rmapi::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(
+        facts.boot0,
+        words[1],
+        words[3],
+        words[4],
+    ) {
+        facts.ecc_active_subp_mask = Some(mask);
+    }
     if let Some(geo) = nv_rs_core::rmapi::gpu::FbGeometry::from_registers(facts.boot0, &words) {
         facts.fb_geo = Some(geo);
         facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+        if geo.active_subp_mask != 0 {
+            facts.ecc_active_subp_mask = Some(geo.active_subp_mask);
+        }
     }
 }
 
@@ -7838,6 +8310,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                 {
                     clear_live_fan_slot(None, gpu_id);
                     reset_vbios_thermal_device_slot_locked(gpu_id);
+                    release_inforom_slots(gpu_id);
+                    release_live_ecc_slot(gpu_id);
                 }
                 0
             }
@@ -8348,6 +8822,60 @@ fn procfs_vbios_words_come_from_native_facts_only() {
     let name = unsafe { nv_rs_device_name(0x1380, 0x10de, 0x1380, &mut len) };
     let name = unsafe { core::slice::from_raw_parts(name, len) };
     assert_eq!(name, b"NVIDIA GeForce GTX 750 Ti");
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn inforom_ecc_v41_slot_exhaustion_and_reclaim_on_gpu_remove() {
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let raw = node.node;
+
+    let mut gpu_ids = [0u32; GP100_INFOROM_SLOTS];
+    for (idx, dst) in gpu_ids.iter_mut().enumerate() {
+        let bus = (idx + 1) as u8;
+        let gpu_id = add_test_gpu(raw, bus, 0x1bb3, 0x1340_00a1);
+        *dst = gpu_id;
+        // SAFETY: Serialized test holds `_lock`; `raw` and `INFOROM_ECC_V41_*` remain exclusive here.
+        let slot = unsafe { inforom_ecc_v41_slot(gpu_id) }.expect("within 32-slot pool");
+        // SAFETY: Same test lock guarantees exclusive access to `INFOROM_ECC_V41_*`.
+        assert_eq!(unsafe { inforom_ecc_v41_slot(gpu_id) }, Some(slot));
+        // Mutate the slot to verify reclaim clears stale ECC v4.1 data.
+        // SAFETY: Same test lock covers slot `slot` mutation before release.
+        unsafe { (*ptr::addr_of_mut!(INFOROM_ECC_V41))[slot][0][0] = 0x5a5a_0000 | gpu_id };
+    }
+    // SAFETY: Serialized test holds `_lock`.
+    assert_eq!(unsafe { inforom_ecc_v41_slot(0x0040_0000) }, None);
+
+    // Removing one GPU drops its GpuFacts and releases its InfoROM slots cleanly.
+    let freed_gpu = gpu_ids[7];
+    // SAFETY: `raw` is the live test `Node` under `_lock`.
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_remove(raw, 0, (freed_gpu >> 8) as u8, 0) },
+        0
+    );
+    let replacement = add_test_gpu(raw, 40, 0x1bb3, 0x1340_00a1);
+    // SAFETY: Serialized test holds `_lock`.
+    let reused_slot = unsafe { inforom_ecc_v41_slot(replacement) }.expect("reclaimed slot");
+    // SAFETY: Same lock protects reading cleared `INFOROM_ECC_V41[reused_slot]`.
+    assert_eq!(
+        unsafe { (*ptr::addr_of!(INFOROM_ECC_V41))[reused_slot][0][0] },
+        0
+    );
+
+    // Clean up all remaining GPUs so globals return empty for other host unit tests.
+    // SAFETY: `raw` is the live test `Node` under `_lock`.
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, 40, 0) }, 0);
+    for (idx, &gpu_id) in gpu_ids.iter().enumerate() {
+        if idx == 7 {
+            continue;
+        }
+        // SAFETY: `raw` is the live test `Node` under `_lock`.
+        assert_eq!(
+            unsafe { nv_rs_rmapi_gpu_remove(raw, 0, (gpu_id >> 8) as u8, 0) },
+            0
+        );
+    }
 }
 
 /// The activation's VBIOS publication (`publish_bios_version`) against a reader under the node
@@ -10180,6 +10708,49 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     f.set_vbios_pwr_limits(limits);
                                 } else {
                                     f.clear_vbios_pwr_limits();
+                                }
+                            }
+                        }
+                        if matches!(
+                            cmd,
+                            0x2080_b400 | 0x2080_b402 | 0xc3e1_0101 | (0xc0e1_0101..=0xc0e1_010c)
+                        ) {
+                            let engine_pci = (&*ptr::addr_of!(LIVE_ENGINES))
+                                .by_gpu(target_gpu)
+                                .map(|eng| eng.pci)
+                                .filter(|pci| !pci.is_null());
+                            if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                                if (f.fb_geo.is_none() || f.ecc_active_subp_mask.is_none())
+                                    && let Some(pci) = engine_pci
+                                {
+                                    let rd = |off: u64| -> u32 {
+                                        let mut v = 0u32;
+                                        // SAFETY: `pci` came from the active `LIVE_ENGINES` entry for `target_gpu`.
+                                        if unsafe { nv_rs_pci_read32(pci, off, &mut v) } != 0 {
+                                            return u32::MAX;
+                                        }
+                                        v
+                                    };
+                                    refresh_live_fb_geometry(f, &rd);
+                                }
+                                if matches!(
+                                    cmd,
+                                    0x2080_b400
+                                        | 0x2080_b402
+                                        | 0xc3e1_0101
+                                        | 0xc0e1_0101
+                                        | 0xc0e1_0103
+                                        | 0xc0e1_0104
+                                        | 0xc0e1_0106
+                                        | 0xc0e1_0109
+                                ) {
+                                    let expected_gen = engine_pci
+                                        .and_then(crate::gpu_registry::generation_for_pci)
+                                        .unwrap_or(0);
+                                    // SAFETY: Holds `RMAPI` node lock; `expected_gen` is synchronized under `nv_rs_live_ecc_lock`.
+                                    unsafe {
+                                        sync_live_ecc_into_facts(target_gpu, expected_gen, f);
+                                    }
                                 }
                             }
                         }
@@ -13453,5 +14024,182 @@ mod version_lock_tests {
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R580);
         assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
         assert_eq!(get_version_vec(), b"580.178.04");
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod live_ecc_tests {
+    use super::*;
+    use nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot;
+
+    #[test]
+    fn live_ecc_slot_updates_syncs_and_clears_safely() {
+        #[cfg(feature = "host")]
+        let _pool = lock_test_engine_pool();
+        let gpu_id = 0x4200;
+        let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+        facts.ecc_enabled = true;
+        // Without fb_geo on non-GP100 Pascal, completeness requires all 32 subpartitions so
+        // a 4-partition 0xff sample cannot be marked valid.
+        assert_eq!(facts.expected_live_ecc_subp_mask(), u32::MAX);
+        facts.fb_geo = Some(nv_rs_core::rmapi::gpu::FbGeometry {
+            bus_width: 256,
+            ram_type: 0x0c,
+            fbp_count: 4,
+            fbp_mask: 0x0f,
+            partition_mask: 0x0f,
+            l2_cache_bytes: 2 * 1024 * 1024,
+            ltc_count: 8,
+            lts_count: 16,
+            active_subp_mask: 0xff,
+        });
+        assert_eq!(facts.expected_live_ecc_subp_mask(), 0xff);
+
+        // SAFETY: Serialized test holds `_pool`; acquiring leaf lock resets static slot cleanly.
+        unsafe {
+            nv_rs_live_ecc_lock_acquire();
+            let slot = live_ecc_slot_for(gpu_id, true).expect("live ecc slot");
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_GENERATION))[slot] = 0;
+            nv_rs_live_ecc_lock_release();
+        }
+
+        let mut base = FbpaEccSnapshot::zero();
+        base.valid_subp_mask = 0xff;
+        base.per_subp_sbe[0] = [10, 20];
+        // SAFETY: Serialized test holds `_pool`; helpers acquire `nv_rs_live_ecc_lock` internally.
+        unsafe {
+            set_live_ecc_expected_mask(gpu_id, 1, facts.expected_live_ecc_subp_mask());
+            update_live_ecc_with_generation(gpu_id, 1, &base);
+            sync_live_ecc_into_facts(gpu_id, 1, &mut facts);
+        }
+        assert!(facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.dram_sbe, 0);
+
+        let mut next = FbpaEccSnapshot::zero();
+        next.valid_subp_mask = 0xff;
+        next.per_subp_sbe[0] = [14, 21];
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            update_live_ecc_with_generation(gpu_id, 1, &next);
+            sync_live_ecc_into_facts(gpu_id, 1, &mut facts);
+        }
+        assert!(facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.per_subp_sbe[0], [4, 1]);
+        assert_eq!(facts.live_ecc.dram_sbe, 5);
+
+        // Reprobe at the same gpu_id with a newer generation must discard the old baseline,
+        // and stale older non-zero generation (1 < 2) or mismatched sync generation must be rejected.
+        let mut reprobe = FbpaEccSnapshot::zero();
+        reprobe.valid_subp_mask = 0xff;
+        reprobe.per_subp_sbe[0] = [30, 40];
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            set_live_ecc_expected_mask(gpu_id, 2, facts.expected_live_ecc_subp_mask());
+            update_live_ecc_with_generation(gpu_id, 2, &reprobe);
+            sync_live_ecc_into_facts(gpu_id, 2, &mut facts);
+        }
+        assert!(facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.dram_sbe, 0);
+
+        let mut stale_gen1 = FbpaEccSnapshot::zero();
+        stale_gen1.valid_subp_mask = 0xff;
+        stale_gen1.per_subp_sbe[0] = [99, 99];
+        // SAFETY: Serialized test holds `_pool`; delayed generation-1 worker must not overwrite gen 2.
+        unsafe {
+            set_live_ecc_expected_mask(gpu_id, 1, 0x03);
+            update_live_ecc_with_generation(gpu_id, 1, &stale_gen1);
+            sync_live_ecc_into_facts(gpu_id, 2, &mut facts);
+        }
+        assert!(facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.dram_sbe, 0);
+        // SAFETY: Serialized test holds `_pool`; syncing under wrong generation (3 != 2) clears live_ecc.
+        unsafe {
+            sync_live_ecc_into_facts(gpu_id, 3, &mut facts);
+        }
+        assert!(!facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.dram_sbe, 0);
+
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            release_live_ecc_slot(gpu_id);
+            // Retired generation (0) must never claim a slot after removal.
+            update_live_ecc_with_generation(gpu_id, 0, &next);
+            sync_live_ecc_into_facts(gpu_id, 0, &mut facts);
+            assert!(live_ecc_slot_for(gpu_id, false).is_none());
+        }
+        assert!(!facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.dram_sbe, 0);
+
+        // GPU ID 0 (`0000:00:00.0`) must be accepted as a valid slot key for both live ECC and InfoROM v4.1.
+        // SAFETY: Serialized test holds `_pool` and verifies gpu_id 0 cleanup before dropping.
+        unsafe {
+            set_live_ecc_expected_mask(0, 3, facts.expected_live_ecc_subp_mask());
+            update_live_ecc_with_generation(0, 3, &base);
+            update_live_ecc_with_generation(0, 3, &next);
+            sync_live_ecc_into_facts(0, 3, &mut facts);
+            assert!(facts.live_ecc.valid);
+            assert_eq!(facts.live_ecc.dram_sbe, 5);
+            release_live_ecc_slot(0);
+            assert!(live_ecc_slot_for(0, false).is_none());
+
+            let ir_slot = inforom_ecc_v41_slot(0).expect("inforom ecc v4.1 gpu_id 0 slot");
+            (*ptr::addr_of_mut!(INFOROM_ECC_V41))[ir_slot][0][4] = 99;
+            release_inforom_slots(0);
+            assert!(!(*ptr::addr_of!(INFOROM_ECC_V41_OCCUPIED))[ir_slot]);
+        }
+
+        // When full FbGeometry fails (e.g. L2/FBIO broadcast unavailable), refresh_live_fb_geometry
+        // still decodes ecc_active_subp_mask from PTOP/FUSE so GV100 floorswept active polls succeed
+        // while incomplete polls continue to fail closed.
+        let mut gv100 = GpuFacts::new(0x1400_00a1, 0x1db6_10de, 0, 0xa1);
+        gv100.ecc_enabled = true;
+        refresh_live_fb_geometry(&mut gv100, &|off| match off {
+            0x0002_2438 => 8,
+            0x0002_243c => 16,
+            0x0002_1d38 => 0x03,
+            0x0002_1c14 => 0xf000, // FBPAs 0..11 active (12 FBPAs -> 0x00ff_ffff)
+            0x0002_1c00 => 0,
+            _ => 0xbad0_0000,
+        });
+        assert!(gv100.fb_geo.is_none());
+        assert_eq!(gv100.ecc_active_subp_mask, Some(0x00ff_ffff));
+        assert_eq!(gv100.expected_live_ecc_subp_mask(), 0x00ff_ffff);
+
+        let mut gv100_snap = FbpaEccSnapshot::zero();
+        gv100_snap.valid_subp_mask = 0x00ff_00ff;
+        gv100_snap.per_subp_sbe[4] = [1, 2];
+        gv100.update_live_ecc_from_snapshot(&gv100_snap);
+        assert!(!gv100.live_ecc.valid);
+        gv100_snap.valid_subp_mask = 0x00ff_ffff;
+        gv100.update_live_ecc_from_snapshot(&gv100_snap);
+        assert!(gv100.live_ecc.valid);
+        assert_eq!(gv100.live_ecc.dram_sbe, 0);
+        gv100_snap.per_subp_sbe[4] = [4, 2];
+        gv100.update_live_ecc_from_snapshot(&gv100_snap);
+        assert!(gv100.live_ecc.valid);
+        assert_eq!(gv100.live_ecc.dram_sbe, 3);
+
+        // Producer-established expected mask in slot survives sync_live_ecc_into_facts when
+        // GpuFacts lacks both fb_geo and ecc_active_subp_mask.
+        let gv100_id = 0x4201;
+        let mut gv100_facts = GpuFacts::new(0x1400_00a1, 0x1db6_10de, 0, 0xa1);
+        gv100_facts.ecc_enabled = true;
+        // SAFETY: Serialized test holds `_pool` and cleans up slot `gv100_id` before exit.
+        unsafe {
+            set_live_ecc_expected_mask(gv100_id, 1, 0x00ff_ffff);
+            let mut s0 = FbpaEccSnapshot::zero();
+            s0.valid_subp_mask = 0x00ff_ffff;
+            s0.per_subp_sbe[1] = [5, 0];
+            update_live_ecc_with_generation(gv100_id, 1, &s0);
+            s0.per_subp_sbe[1] = [9, 0];
+            update_live_ecc_with_generation(gv100_id, 1, &s0);
+            sync_live_ecc_into_facts(gv100_id, 1, &mut gv100_facts);
+            assert!(gv100_facts.live_ecc.valid);
+            assert_eq!(gv100_facts.live_ecc.dram_sbe, 4);
+            assert_eq!(gv100_facts.ecc_active_subp_mask, Some(0x00ff_ffff));
+            release_live_ecc_slot(gv100_id);
+        }
     }
 }

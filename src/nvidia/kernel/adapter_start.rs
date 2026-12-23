@@ -2665,6 +2665,19 @@ fn poll_legacy_ina3221(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_legacy_fbpa_ecc(
+    lease: &GpuLease,
+    partition_mask: u16,
+) -> nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot {
+    // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        return nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    };
+    nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask)
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -3041,6 +3054,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             };
             crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+            let pascal_ecc_mask = if profile.id.is_pascal() {
+                crate::rmapi_node::gpu_ecc_partition_mask(pci)
+            } else {
+                0
+            };
+            if pascal_ecc_mask != 0 {
+                let ecc = poll_legacy_fbpa_ecc(lease, pascal_ecc_mask);
+                crate::rmapi_node::update_live_ecc(pci, &ecc);
+            }
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             if let Some(what) = profile.id.no_compute_log() {
                 nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
@@ -3063,6 +3085,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         crate::rmapi_node::update_live_telemetry(
                             pci, 0, None, hw_power_mw, None, false,
                         );
+                        if pascal_ecc_mask != 0 {
+                            let ecc = poll_legacy_fbpa_ecc(lease, pascal_ecc_mask);
+                            crate::rmapi_node::update_live_ecc(pci, &ecc);
+                        }
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
@@ -3073,9 +3099,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            // Invalidate live power telemetry on legacy runtime retirement so a stopped
-            // producer never leaves a stale reading in RMAPI GPU facts.
+            // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
+            // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            if pascal_ecc_mask != 0 {
+                crate::rmapi_node::clear_live_ecc(pci);
+            }
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
