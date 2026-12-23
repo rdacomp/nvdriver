@@ -282,7 +282,8 @@ static int nv_rs_rtd3_init(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, 
                      : (pdev->bus && nv_rs_acpi_pr3_present(pdev->bus->self));
     if (nv_rs_chassis_notebook())
         platform |= 1u;
-    if (nv_rs_battery_present())
+    /* This runs firmware methods, so only where stock does: default option, GA102 or later, no notebook chassis. */
+    else if (dynamic_power_management == 3 && ((boot42 >> 20) & 0x3ff) > 0x171 && nv_rs_battery_present())
         platform |= 2u;
     if (pr3)
         platform |= 4u;

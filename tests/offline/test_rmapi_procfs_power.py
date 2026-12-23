@@ -323,7 +323,7 @@ class ProcfsPowerTest(unittest.TestCase):
         """nv_acpi_is_battery_present of 580.178.04: _BIX element 4 or _BIF element 3 is 1 (rechargeable)."""
         pci = SOURCE.with_name("pci_driver.c").read_text()
         code = pci[pci.index("static bool nv_rs_acpi_battery_rechargeable("):]
-        code = code[:code.index("\n}\n", code.index("static bool nv_rs_battery_present(")) + 3]
+        code = code[:code.index("\n}\n", code.index("static int nv_rs_rtd3_init(")) + 3]
         code = "#ifdef CONFIG_ACPI\n" + code
         fixture = """
 #include <assert.h>
@@ -384,7 +384,34 @@ static void acpi_walk_namespace(int type, void *root, u32 depth,
             return;
     }
 }
+struct pci_bus;
+struct pci_dev { struct pci_bus *bus; int dev; };
+struct pci_bus { struct pci_dev *self; };
+struct nv_rs_gpu_owner { int unused; };
+static bool notebook;
+static u32 dynamic_power_management = 3, dynamic_power_management_vram_threshold, platform_seen;
+static bool nv_rs_chassis_notebook(void) { return notebook; }
+static bool nv_rs_acpi_pr3_present(struct pci_dev *p) { return p != NULL; }
+static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
+static int nv_rs_gpu_pm_rtd3_init(void *s, u32 option, u32 mb, u32 boot42, u32 platform)
+{ (void)s; (void)option; (void)mb; (void)boot42; platform_seen = platform; return 0; }
+#define IS_ENABLED(x) 0
+#define dev_info(...) ((void)0)
 """ + code + """
+/* The battery bit of the policy input, and whether the firmware was asked at all. */
+static bool probe_battery(u32 option, u32 chip, bool laptop, bool *asked)
+{
+    struct pci_dev gpu = { 0 };
+    struct nv_rs_gpu_owner owner;
+
+    dynamic_power_management = option;
+    notebook = laptop;
+    visited = 0;
+    assert(nv_rs_rtd3_init(&gpu, &owner, chip << 20) == 0);
+    assert(!(platform_seen & 1u) == !laptop);
+    *asked = visited != 0;
+    return platform_seen & 2u;
+}
 static bool with(struct method bix, struct method bif)
 {
     devices[1] = (struct device){ bix, bif };
@@ -407,6 +434,13 @@ int main(void)
     assert(!with((struct method){ 20, 4, 1, ACPI_TYPE_INTEGER }, none));
     devices[0].bix = (struct method){ 20, 4, 1, P };
     assert(with(none, none) && visited == 1);
+    bool asked;
+    devices[1] = (struct device){ { 20, 4, 1, P }, none };
+    assert(probe_battery(3, 0x172, false, &asked) && asked);
+    assert(!probe_battery(3, 0x171, false, &asked) && !asked); /* Volta to GA100 */
+    assert(!probe_battery(3, 0x172, true, &asked) && !asked);  /* the chassis has decided */
+    for (u32 option = 0; option < 3; option++)
+        assert(!probe_battery(option, 0x172, false, &asked) && !asked);
     return 0;
 }
 """

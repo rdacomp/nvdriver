@@ -16,7 +16,7 @@ and powers the GPU down again. Everything below, and every test of it, concerns 
 says otherwise. Suspending after use needs: the reference dropped while the worker is parked, GSP-RM unloaded and
 booted again around each suspend (which also zeroes the client heap again), and validation on hardware.
 
-## Default mode (`rm_init_dynamic_power_management`, 0xd74380) `[A]`: matches, except the battery check
+## Default mode (`rm_init_dynamic_power_management`, 0xd74380) `[A]`: matches
 
 - regkey 3 (default): chip = `(pmc_boot_42 >> 20) & 0x3ff`; above 0x171 and (`nv_is_chassis_notebook` or
   `nv_acpi_is_battery_present`) gives FINE (2), otherwise NEVER (d743f6..d7441f, d74690..d746ef). The third input,
@@ -25,9 +25,10 @@ booted again around each suspend (which also zeroes the client heap again), and 
 - `nvp+0x238` keeps the regkey, `nvp+0x1f0` the mode; unknown values give NEVER plus a log line.
 - `nv_allow_runtime_suspend` is called only for mode FINE chosen by regkey 3 (d74507, d74658..d7466a).
 
-`rtd3_pm::rtd3_init_policy` does the same with one different input: stock's `nv_acpi_is_battery_present` walks the ACPI
-batteries and reads their type from `_BIX` / `_BIF`, while `nv_rs_battery_present` only looks for a PNP0C0A device. On a
-GA102+ machine that is no notebook, a PNP0C0A device that stock would reject gives FINE here and NEVER on stock.
+`rtd3_pm::rtd3_init_policy` does the same. `nv_rs_battery_present` is stock's `nv_acpi_is_battery_present` `[S]`
+(`nv-acpi.c`): any ACPI device whose `_BIX` element 4 or `_BIF` element 3 is 1 (rechargeable). Those are firmware
+methods, so `nv_rs_rtd3_init` calls it only where stock does (d743ec, d74405, d74694, d746da): regkey 3, a chip above
+0x171 and no notebook chassis.
 
 ## `_PR3` lookup `[S]`: matches
 

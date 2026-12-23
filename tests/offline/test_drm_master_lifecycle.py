@@ -95,6 +95,7 @@ struct list_head {
 static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
 struct completion { bool done; };
 static inline void init_completion(struct completion *c) { c->done = false; }
+static inline void complete_all(struct completion *c) { c->done = true; }
 typedef struct { bool inited; } wait_queue_head_t;
 static inline void init_waitqueue_head(wait_queue_head_t *wq) { wq->inited = true; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
@@ -144,7 +145,9 @@ static int iterate_fd(struct files_struct *files, unsigned n,
 struct bus_type { int id; };
 static struct bus_type pci_bus_type = { 1 };
 struct device { struct bus_type *bus; };
-struct pci_dev { struct device dev; int refs; };
+struct pci_dev { struct device dev; int refs; unsigned short vendor; unsigned int class; };
+#define PCI_VENDOR_ID_NVIDIA 0x10de
+#define PCI_BASE_CLASS_DISPLAY 0x03
 struct platform_device { struct device dev; bool unregistered; };
 static inline struct pci_dev *to_pci_dev(struct device *d) {
     return container_of(d, struct pci_dev, dev);
@@ -469,6 +472,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 extract_function(source, "static void nv_rs_drm_release("),
                 extract_function(source, "static void nv_rs_drm_unplug_locked("),
                 "static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);\n",
+                extract_function(source, "static struct pci_dev *nv_rs_drm_gpu_pci_dev("),
                 extract_function(source, "static int nv_rs_drm_register_gpu("),
                 extract_function(source, "static void nv_rs_drm_destroy_device("),
                 extract_function(source, "static void nv_rs_drm_cb_gpu_remove("),
