@@ -352,10 +352,23 @@ static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 b) { 
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 b) { (void)d; (void)b; touch_kms(); return true; }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 b, bool on) { assert(!d->gpu_removed && b == 2 && !on); power_offs++; return 0; }
 static bool kms_win_wait_drained(void *c, u32 p) { (void)c; (void)p; return true; }
-static bool nvdisp_win_wait_off(struct nv_rs_kms_device *d, void *c) { (void)d; (void)c; return true; }
+static bool flip_during_wait; /* another commit uses the window while this one waits for it to go off */
+static bool nvdisp_win_wait_off(struct nv_rs_kms_device *d, void *c)
+{
+    (void)c;
+    mutex_lock(&d->commit_lock); /* the wait does not hold it */
+    d->win_put[0] += flip_during_wait;
+    mutex_unlock(&d->commit_lock);
+    return true;
+}
+enum { WINDOW_OFF = 7 }; /* dpy_id of a commit that turns the window off */
 static int kms_hw_commit_head(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c, void **w, u32 *p)
 {
-    (void)c; (void)w; (void)p;
+    if (c->dpy_id == WINDOW_OFF) {
+        d->heads[0].hw_win_off = true;
+        *w = d;
+        *p = ++d->win_put[0];
+    }
     __atomic_add_fetch(&commits, 1, __ATOMIC_SEQ_CST);
     if (d->gpu_id == 1) {
         sem_post(&entered);
@@ -387,6 +400,69 @@ int main(void) {
     pthread_join(r, NULL);
     assert(devs[0].gpu_removed && !devs[1].gpu_removed && revoked == 1 && power_offs == 1);
     assert(kms_commit_head(&devs[0], &c) == -ENODEV && commits == 2);
+
+    /* A finished window-off wait marks the scanout stopped, unless a later commit used the window meanwhile. */
+    c.dpy_id = WINDOW_OFF;
+    for (int later = 1; later >= 0; later--) {
+        devs[1].heads[0].hw_scanout_live = true;
+        flip_during_wait = later;
+        assert(kms_commit_head(&devs[1], &c) == 0);
+        assert(devs[1].heads[0].hw_scanout_live == later);
+    }
+    return 0;
+}
+"""
+
+
+DETACH_KMS_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define mutex_lock(m) assert(!(*(m))++)
+#define mutex_unlock(m) assert(!--(*(m)))
+#define wait_event(q, c) ((void)(q), assert(c))
+#define list_for_each_entry_safe(p, n, h, m) \
+    for (int _i = 0; (void)(n), _i < 3 && ((p) = (*(h))[_i], 1); _i++)
+#define list_del_init(l) (*(l) = 0)
+enum { NV_RS_GEM_NVKMS, NV_RS_GEM_PRIME_FENCE_CTX };
+struct nv_rs_kms_device { int closed; };
+struct nv_rs_kms_memory { bool is_vidmem; void *pages; int disowned; };
+struct nv_rs_gem_object { int base, dev_link, kind, zapped; bool tracked, kms_disowned; struct nv_rs_kms_memory *kms_mem; };
+struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; int semsurf_cancels_wq, gem_lock, kms_detached;
+                          struct nv_rs_gem_object *gem_list[3]; };
+static int nv_rs_kms_srcu, frees;
+static void synchronize_srcu(int *s) { (void)s; }
+static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *d) { (void)d; }
+static bool nv_rs_semsurf_cancels_idle(struct nv_rs_drm_device *d) { (void)d; return true; }
+static void nv_rs_gem_zap_mappings(int *base) { ((struct nv_rs_gem_object *)base)->zapped++; }
+static void nv_rs_gem_detach_bar1_revoker(struct nv_rs_gem_object *g) { (void)g; }
+static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *g) { (void)g; }
+static void complete_all(int *c) { ++*c; }
+static void disown(struct nv_rs_kms_device *k, struct nv_rs_kms_memory *m) { assert(!k->closed); m->disowned++; }
+static void give_free(struct nv_rs_kms_device *k, struct nv_rs_kms_memory *m) { (void)k; (void)m; frees++; }
+static void close_dev(struct nv_rs_kms_device *k) { k->closed++; }
+static struct { void (*disown_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+                void (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+                void (*close_device)(struct nv_rs_kms_device *); } nv_kms = { disown, give_free, close_dev };
+%s
+int main(void) {
+    struct nv_rs_kms_device kms = { 0 };
+    struct nv_rs_kms_memory vram = { .is_vidmem = true }, sys = { .pages = &sys }, no_pages = { 0 };
+    struct nv_rs_gem_object g[3] = { { .tracked = true, .kms_mem = &vram }, { .tracked = true, .kms_mem = &sys },
+                                     { .tracked = true, .kms_mem = &no_pages } };
+    struct nv_rs_drm_device dev = { .kms_dev = &kms, .gem_list = { &g[0], &g[1], &g[2] } };
+
+    /* The display may still scan any of it out, so nothing is freed; only pages stay with their object. */
+    nv_rs_drm_detach_kms(&dev);
+    assert(!frees && vram.disowned == 1 && sys.disowned == 1 && no_pages.disowned == 1);
+    assert(!g[0].kms_mem && g[1].kms_mem == &sys && !g[2].kms_mem);
+    assert(!g[0].kms_disowned && g[1].kms_disowned && !g[2].kms_disowned);
+    for (int i = 0; i < 3; i++)
+        assert(g[i].zapped == 1 && !g[i].tracked);
+    assert(!dev.kms_dev && dev.kms_detached == 1 && kms.closed == 1 && !dev.gem_lock);
+    nv_rs_drm_detach_kms(&dev); /* no KMS device any more */
+    assert(kms.closed == 1);
     return 0;
 }
 """
@@ -736,6 +812,10 @@ class GpuRemovalLeak(unittest.TestCase):
     def test_remove_waits_for_a_running_commit(self):
         self._run_c(REMOVE_RACE_HARNESS, "\n".join(
             func(self.src, fn) for fn in ("kms_settle_removed_dev", "kms_commit_head", "nv_rs_ms_cb_remove")), "-pthread")
+
+    def test_kms_detach_disowns_memory_and_frees_none(self):
+        self._run_c(DETACH_KMS_HARNESS, "\n".join(
+            func(self.drm, fn) for fn in ("nv_rs_gem_release_kms", "nv_rs_drm_detach_kms")))
 
     def test_waits_under_commit_lock_end_on_a_dead_gpu(self):
         start = self.src.index("struct nvc370_get_channel_info_params {")
