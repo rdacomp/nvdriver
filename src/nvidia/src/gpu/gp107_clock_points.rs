@@ -84,7 +84,10 @@ pub fn serialize_group(
 /// Initialize the separate class-05 surface used to read computed points.
 /// The firmware receives the same object mask and fills the status rows.
 pub fn serialize_status(request: &[u8], out: &mut [u8]) -> Result<(), NvStatus> {
-    if request.len() != GROUP_BYTES || out.len() != STATUS_BYTES || request[..3] != [5, 0xff, 5] {
+    if request.len() != GROUP_BYTES
+        || out.len() != STATUS_BYTES
+        || !crate::le::idx::eq(&request[..3], &[5, 0xff, 5])
+    {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let zero = core::hint::black_box(0);
@@ -99,7 +102,10 @@ pub fn serialize_status(request: &[u8], out: &mut [u8]) -> Result<(), NvStatus> 
 
 /// Read an enabled point from the separate PMU status surface.
 pub fn evaluated_point(status: &[u8], index: usize) -> Result<VfPair, NvStatus> {
-    if status.len() != STATUS_BYTES || status[..3] != [5, 0xff, 5] || index >= VF_POINT_CAPACITY {
+    if status.len() != STATUS_BYTES
+        || !crate::le::idx::eq(&status[..3], &[5, 0xff, 5])
+        || index >= VF_POINT_CAPACITY
+    {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     if status[8 + index / 8] & (1 << (index % 8)) == 0 {

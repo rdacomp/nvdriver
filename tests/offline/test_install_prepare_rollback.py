@@ -560,6 +560,17 @@ sudo() {
       grep -v "^$2 " /work/modules > /work/modules.next || true
       mv /work/modules.next /work/modules
       ;;
+    udevadm)
+      printf 'udevadm:%s\n' "${*:2}" >> /work/events
+      [ "${FAIL_UDEV_SETTLE:-0}" != 1 ] || return 1
+      # The installed rule sets MODE="0666" on nvidia-rs-rmapi-gpu* asynchronously.
+      local f
+      for f in /work/nodepolicy/_dev_nvidia-rs-rmapi-gpu*; do
+        [ -f "$f" ] || continue
+        local u g m
+        IFS=: read -r u g m < "$f"
+        printf '%s:%s:666\n' "$u" "$g" > "$f"
+      done ;;
     install) printf 'install:%s\n' "$*" >> /work/events; return 1 ;;
     *) printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
   esac
@@ -586,7 +597,8 @@ class InstallPrepareRollback(unittest.TestCase):
                  policy_nodes=None, policy_acls=None, recreated_acls=None,
                  recreate_policy_nodes='0', no_acl_tools='0',
                  fail_chmod='0', fail_bind_with_device='', return_policy=False,
-                 replace_drm_after_lock='', replace_drm_before_mode='',
+                 replace_drm_after_lock='', replace_drm_before_mode='', drm_bdf=None,
+                 fail_udev_settle='0',
                  pci_attributes=None, fail_persistenced_show='0',
                  fail_snapshot_acl_write='0', fail_snapshot_commit='0',
                  fail_bind='', unbound_devices=(), publish_alias_on_bind='',
@@ -663,9 +675,12 @@ class InstallPrepareRollback(unittest.TestCase):
                         drm_dir = work / 'sys/class/drm' / name
                         drm_dir.mkdir(parents=True, exist_ok=True)
                         (drm_dir / 'dev').write_text('0:0\n')
+                        drm_device = drm_bdf or devices[0]
+                        if drm_bdf and drm_bdf not in devices:
+                            write_pci_device(drm_bdf)
                         (drm_dir / 'device').symlink_to(
-                            f'/sys/bus/pci/devices/{devices[0]}')
-                        driver_link = work / 'sys/bus/pci/devices' / devices[0] / 'driver'
+                            f'/sys/bus/pci/devices/{drm_device}')
+                        driver_link = work / 'sys/bus/pci/devices' / drm_device / 'driver'
                         if not driver_link.is_symlink():
                             driver_link.symlink_to('/sys/bus/pci/drivers/nvidia_rs')
             if policy_acls:
@@ -798,6 +813,7 @@ class InstallPrepareRollback(unittest.TestCase):
                        replace_recovered_binding_on_check,
                        '--setenv', 'FAIL_PERSISTENCED_START',
                        fail_persistenced_start,
+                       '--setenv', 'FAIL_UDEV_SETTLE', fail_udev_settle,
                        '--setenv', 'NVDRIVER_NODE_POLICY_STATE_DIR',
                        '/work/device-node-policy',
                        '--setenv', 'NVDRIVER_POLICY_LOCK', '/work/policy.lock']
@@ -1256,6 +1272,85 @@ class InstallPrepareRollback(unittest.TestCase):
             proc.stderr,
         )
         self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_waits_for_udev_after_rebind_before_final_replay(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+            recreate_policy_nodes='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        settle = 'udevadm:settle --timeout=30'
+        self.assertIn(settle, events)
+        self.assertLess(events.index('bind:0000:01:00.0'), events.index(settle))
+        chmods = [i for i, e in enumerate(events)
+                  if e == 'chmod:600 /dev/nvidia-rs-rmapi-gpu0']
+        self.assertTrue(chmods)
+        self.assertLess(events.index(settle), chmods[-1],
+                        'the final policy replay follows the udev wait')
+        self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
+
+    def test_rollback_fails_closed_when_udev_settle_fails(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+            recreate_policy_nodes='1',
+            fail_udev_settle='1',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not wait for udev to process the restored device nodes.',
+            proc.stderr,
+        )
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_retry_does_not_restrict_a_retained_drm_node_of_another_gpu(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc, events, states, _ = self.exercise(
+                devices=('0000:01:00.0',),
+                legacy=('0000:01:00.0',),
+                fail_unbind_after_effect='0000:01:00.0',
+                fail_bind='0000:01:00.0',
+                persistenced_active='1',
+                policy_nodes={'dri/card0': ('0', '44', '660')},
+                recreate_policy_nodes='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            snapshot = work / 'device-node-policy' / 'snapshot'
+            committed = snapshot.read_text()
+            self.reset_work_except_snapshot(work)
+            proc, events, states, _ = self.exercise(
+                devices=(),
+                unbound_devices=('0000:01:00.0',),
+                fail_snapshot_commit='1',
+                persistenced_active='1',
+                policy_nodes={'dri/card0': ('0', '44', '660')},
+                drm_bdf='0000:03:00.0',
+                recreate_policy_nodes='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('bind:0000:01:00.0', events)
+            self.assertIn(
+                'Leaving the device-node policy for /dev/dri/card0 unchanged: '
+                'its device association changed.',
+                proc.stderr,
+            )
+            self.assertNotIn('chmod:0000 /dev/dri/card0', events)
+            self.assertEqual(states['_dev_dri_card0'], '0:0:666')
+            self.assertEqual(snapshot.read_text(), committed)
 
     def test_rollback_restores_restricted_device_node_policy(self):
         policy_nodes = {

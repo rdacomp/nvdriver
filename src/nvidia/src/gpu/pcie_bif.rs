@@ -474,6 +474,7 @@ impl PcieBifState {
             let trigger = (command & !15) | 1;
             let mut observed = self.read_link_status(io)?.speed;
             let mut budget = PEX_TRAIN_POLL_BUDGET;
+            let mut expired = false;
             for _ in 0..11 {
                 // A final idle poll that consumes the last budget slot must not
                 // be followed by another trigger that gets no completion poll.
@@ -481,7 +482,6 @@ impl PcieBifState {
                     break;
                 }
                 io.write32(NV_XVE_PEX_LINK_CONTROL, trigger)?;
-                let mut expired = false;
                 loop {
                     if budget == 0 {
                         expired = true;
@@ -498,6 +498,12 @@ impl PcieBifState {
                 if observed == target || expired {
                     break;
                 }
+            }
+            if expired {
+                // The shared poll budget ran out with the command still busy:
+                // the sampled speed is not a completed observation, and the
+                // command word must not be rewritten while it is busy.
+                return Err(NvStatus(0x65));
             }
             if observed != target {
                 let value = read_pex_link_control(io)?;
@@ -658,12 +664,12 @@ impl PcieBifState {
         } else {
             entry_speed
         };
+        // A settled speed readback does not complete a pending control-word
+        // restore left by an earlier failed PEX attempt; finish it before
+        // accepting the matching-speed result, retraining, or reporting the
+        // saved target as restored.
+        restore_link_speed_control_hold(io).map_err(|st| (st, Some(before)))?;
         if before == effective {
-            // A settled speed readback does not complete a pending control-word
-            // restore left by an earlier failed PEX attempt; finish it before
-            // accepting the matching-speed result or reporting the saved target
-            // as restored.
-            restore_link_speed_control_hold(io).map_err(|st| (st, Some(before)))?;
             return Ok((before, before));
         }
         self.retrain_to_effective_speed(io, before, effective, delay_us)
@@ -2030,10 +2036,16 @@ mod tests {
         let mut delays = 0u32;
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| delays += 1),
-            Ok(PcieSpeed::Gen1)
+            Err(NvStatus(0x65)),
+            "a busy command when the shared poll budget expires is a timeout"
         );
         assert_eq!(delays, PEX_TRAIN_POLL_BUDGET, "one shared poll deadline");
         assert_eq!(regs.trigger_writes, 1, "expiry stops the remaining retries");
+        assert_eq!(
+            regs.pex & PEX_SPEED_MASK,
+            0,
+            "the still-busy command word is not rewritten to the observed speed"
+        );
         assert_eq!(regs.link_control, 0x0064_0003);
     }
 
@@ -2163,14 +2175,26 @@ mod tests {
             }
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            if offset == NV_XVE_LINK_SPEED_CONTROL {
-                self.speed_control_writes += 1;
-                if self.fail_control_write
-                    || (self.fail_control_write_once && self.speed_control_writes == 1)
-                {
-                    return Err(NvStatus(0x20));
+            match offset {
+                NV_XVE_LINK_SPEED_CONTROL => {
+                    self.speed_control_writes += 1;
+                    if self.fail_control_write
+                        || (self.fail_control_write_once && self.speed_control_writes == 1)
+                    {
+                        return Err(NvStatus(0x20));
+                    }
+                    self.link_control = value;
                 }
-                self.link_control = value;
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                        let generation = self.lcs2 & 0xf;
+                        self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
+                    } else {
+                        self.lcs = value;
+                    }
+                }
+                _ => {}
             }
             Ok(())
         }
@@ -2240,5 +2264,55 @@ mod tests {
             Ok((PcieSpeed::Gen3, PcieSpeed::Gen3))
         );
         assert_eq!(regs.speed_control_writes, 0);
+    }
+    #[test]
+    fn different_speed_retrain_clears_a_pending_link_speed_hold() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = LinkSpeedHoldRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003 | 4,
+            speed_control_writes: 0,
+            fail_control_read: false,
+            fail_control_write: false,
+            fail_control_write_once: false,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Ok((PcieSpeed::Gen1, PcieSpeed::Gen3))
+        );
+        assert_eq!(
+            regs.link_control, 0x0064_0003,
+            "hold cleared before retrain"
+        );
+        assert_eq!(regs.lcs2 & 0xf, 3);
+        assert_eq!(regs.speed_control_writes, 1);
+
+        // A failed hold clear keeps the baseline and does not start a retrain.
+        regs.lcs = (16 << 20) | (1 << 16);
+        regs.lcs2 = 1;
+        regs.link_control = 0x0064_0003 | 4;
+        regs.speed_control_writes = 0;
+        regs.fail_control_write = true;
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((NvStatus(0x20), Some(PcieSpeed::Gen1)))
+        );
+        assert_eq!(regs.link_control & 4, 4, "hold bit still pending");
+        assert_eq!(
+            regs.lcs2 & 0xf,
+            1,
+            "no retrain started without clearing the hold"
+        );
     }
 }

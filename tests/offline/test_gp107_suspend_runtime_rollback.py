@@ -280,6 +280,17 @@ int main(void)
 
 
 class Gp107SuspendRuntimeRollbackTest(unittest.TestCase):
+    def test_system_suspend_keeps_modeset_suspended_while_stop_is_pending(self):
+        source = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text()
+        start = source.index("nv_rs_modeset_notify_suspend(gpu_id);")
+        end = source.index("nv_rs_gpu_owner_unlock_diagnostic_open(owner);", start)
+        body = source[start:end]
+        self.assertRegex(
+            body,
+            r"if \(!lost && !stop_requested\)\s*\n\s*nv_rs_modeset_notify_resume\(gpu_id\);",
+        )
+        self.assertNotRegex(body, r"if \(!lost\)\s*\n\s*nv_rs_modeset_notify_resume")
+
     def test_gp107_suspend_runtime_reports_pending_stop(self):
         source = GPU_OWNER.read_text()
         extracted = "\n\n".join((

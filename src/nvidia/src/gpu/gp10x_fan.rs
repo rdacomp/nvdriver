@@ -1024,6 +1024,77 @@ fn stock_sample_limit_c(vbios: &EffectiveCurve) -> Option<i32> {
     }
 }
 
+/// Raises the selected dual-slope curve until it dominates `want` at every
+/// representable 1/256 °C temperature, not only at the sampled degrees. Fixed-point
+/// rounding of two nearly parallel slopes can leave the candidate one unit below
+/// the piecewise target between samples. Raising the midpoint covers a pivot
+/// shortfall, while lowering `slope0` and raising `slope1` cover the lower and
+/// upper sides without reducing duty anywhere. Returns false if the curve cannot
+/// be brought above the target within the adjustment budget.
+fn tighten_dual_slope_envelope(
+    tj_mid_24_8: i32,
+    limit_24_8: i32,
+    min_v: u32,
+    max_v: u32,
+    mid: &mut u32,
+    slope0: &mut u32,
+    slope1: &mut u32,
+    want: impl Fn(i32) -> u32,
+) -> bool {
+    for _ in 0..16 {
+        let mut raise_mid = 0u32;
+        let mut lower_slope_reduce = 0u64;
+        let mut upper_slope_raise = 0u64;
+        let mut t = 0i32;
+        while t <= limit_24_8 {
+            let lower = t <= tj_mid_24_8;
+            let dt = (t - tj_mid_24_8).unsigned_abs() as u64;
+            let slope = if lower {
+                u64::from(*slope0)
+            } else {
+                u64::from(*slope1)
+            };
+            let delta = (dt * slope) >> 16;
+            let raw = if lower {
+                u64::from(*mid).saturating_sub(delta)
+            } else {
+                u64::from(*mid).saturating_add(delta)
+            };
+            let got = raw.clamp(u64::from(min_v), u64::from(max_v)) as u32;
+            let target = want(t);
+            if got < target {
+                let deficit = target - got;
+                if dt == 0 {
+                    raise_mid = raise_mid.max(deficit);
+                } else {
+                    let need = (u64::from(deficit) << 16).div_ceil(dt);
+                    if lower {
+                        lower_slope_reduce = lower_slope_reduce.max(need);
+                    } else {
+                        upper_slope_raise = upper_slope_raise.max(need);
+                    }
+                }
+            }
+            t += 1;
+        }
+        if raise_mid == 0 && lower_slope_reduce == 0 && upper_slope_raise == 0 {
+            return true;
+        }
+        if raise_mid > 0 {
+            *mid = (*mid).saturating_add(raise_mid).min(max_v);
+        }
+        if lower_slope_reduce > 0 {
+            let reduce = u32::try_from(lower_slope_reduce).unwrap_or(u32::MAX);
+            *slope0 = (*slope0).saturating_sub(reduce);
+        }
+        if upper_slope_raise > 0 {
+            let raise = u32::try_from(upper_slope_raise).unwrap_or(u32::MAX);
+            *slope1 = (*slope1).saturating_add(raise);
+        }
+    }
+    false
+}
+
 #[inline(never)]
 fn merge_custom_with_vbios(
     vbios: &EffectiveCurve,
@@ -1070,6 +1141,7 @@ fn merge_custom_with_vbios(
         }
         h += 1;
     }
+    let max_t = MAX_SAMPLE_C << 8;
     if !exceeds_vbios {
         for &kt in vbios_knots {
             if exceeds(kt) {
@@ -1078,7 +1150,6 @@ fn merge_custom_with_vbios(
             }
         }
     }
-    let max_t = MAX_SAMPLE_C << 8;
     // Clamp breakpoints: the stock PWM/RPM curve leaving its floor (its
     // unclamped value first reaching the cooler minimum) and the user PWM
     // curve reaching the cooler maximum. Check the breakpoint and its
@@ -1337,6 +1408,20 @@ fn merge_custom_with_vbios(
     if best_max_exc == u64::MAX && sample_limit_c > MAX_SAMPLE_C {
         return None;
     }
+    if best_max_exc != u64::MAX
+        && !tighten_dual_slope_envelope(
+            best_tj_mid,
+            sample_limit_c << 8,
+            eff_pwm_min_16,
+            eff_pwm_max_16,
+            &mut best_pwm_mid,
+            &mut best_s0,
+            &mut best_s1,
+            target_pwm,
+        )
+    {
+        return None;
+    }
 
     // Fit the tightest upper-bounding RPM dual-slope envelope at the chosen shared pivot.
     let eff_rpm_min_u32 = u32::from(eff_rpm_min);
@@ -1497,6 +1582,20 @@ fn merge_custom_with_vbios(
     }
 
     if best_rpm_exc == u64::MAX && sample_limit_c > MAX_SAMPLE_C {
+        return None;
+    }
+    if best_rpm_exc != u64::MAX
+        && !tighten_dual_slope_envelope(
+            best_tj_mid,
+            sample_limit_c << 8,
+            eff_rpm_min_u32,
+            eff_rpm_max_u32,
+            &mut best_rpm_mid,
+            &mut best_rs0,
+            &mut best_rs1,
+            target_rpm,
+        )
+    {
         return None;
     }
     Some(EffectiveCurve {
@@ -2700,8 +2799,7 @@ mod tests {
         assert!(!unpublished.fan_loaded);
     }
 
-    #[test]
-    fn custom_curve_clamps_to_vbios_cooler_min_and_max_pwm() {
+    fn clamped_pwm_bounds_tables() -> FanTables {
         let mut cooler_tbl = std::vec::Vec::from(OUR_VBIOS_COOLER_TABLE);
         // Restrict VBIOS cooler bounds to [25%, 85%] and [900, 3100] RPM.
         cooler_tbl[4 + 2] = 25;
@@ -2718,13 +2816,38 @@ mod tests {
         policy_tbl[5 + 0x1f..5 + 0x21].copy_from_slice(&3100u16.to_le_bytes());
 
         let rom = build_synthetic_rom(&cooler_tbl, &policy_tbl, &OUR_GPIO_ENTRIES);
-        let tables = FanTables::from_rom(
+        FanTables::from_rom(
             &rom,
             PCI_ID_GTX_1080_TI,
             EXPECTED_PWM_CONFIG,
             EXPECTED_THERM_REF,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn custom_fit_dominates_at_every_representable_fixed_point_temperature() {
+        // 40:5,80:100 clamped to [25%, 85%]: at 60 C the target is 34407 and the
+        // fitted slope is 1557. Integer and half-degree checks passed, but at
+        // 15367/256 C the fitted envelope returned 34449 while the user curve
+        // requested 34450.
+        let tables = clamped_pwm_bounds_tables();
+        let curve = FanCurve::parse("40:5,80:100").unwrap();
+        assert_dominates_vbios_and_user(&tables, &curve);
+        let vbios = tables.vbios_curve();
+        let eff = tables.with_custom_curve(&curve).effective_curve();
+        for t in 0..=(120 << 8) {
+            assert!(
+                eff.eval_pwm_16_16(t)
+                    >= curve.eval_pwm_16_16(t, vbios.pwm_min_pct, vbios.pwm_max_pct),
+                "custom PWM envelope below the curve at {t}/256C"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_curve_clamps_to_vbios_cooler_min_and_max_pwm() {
+        let tables = clamped_pwm_bounds_tables();
 
         // User asks for 5%..100%; effective curve must stay clamped within [25%, 85%].
         let curve = FanCurve::parse("40:5,65:60,80:100").unwrap();

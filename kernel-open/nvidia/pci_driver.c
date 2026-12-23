@@ -679,16 +679,15 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         if (!nv_rs_gpu_owner_gp107_suspend_runtime(owner, gpu_id, &lost, &stop_requested)) {
             if (stop_requested) {
                 /* Runtime teardown was requested and its worker may finish
-                 * after this callback returns. Keep the suspend state and the
-                 * restart intent, and reconcile runtime PM so the next wakeup
-                 * resumes and restarts the runtime instead of returning
-                 * AlreadyRunning. */
+                 * after this callback returns. Keep the suspend state, the
+                 * restart intent and the modeset suspend notification until
+                 * the next wakeup has restored the runtime. */
                 nv_rs_gpu_pm_resume_fail(gpu);
                 nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
             } else {
                 nv_rs_gpu_pm_suspend_rollback(gpu);
             }
-            if (!lost)
+            if (!lost && !stop_requested)
                 nv_rs_modeset_notify_resume(gpu_id);
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
             return -EBUSY;

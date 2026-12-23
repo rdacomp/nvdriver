@@ -93,6 +93,18 @@ pub const PMGR_BUS_MAX_UV: u32 = 15_000_000;
 pub const PMGR_POWER_MIN_MW: u32 = 5_000;
 pub const PMGR_POWER_MAX_MW: u32 = 500_000;
 
+/// Sanity window for a reported board-power measurement. The Boost 3.0 path
+/// accepts the PMGR producer's full plausible window (5..=500 W); the generic
+/// telemetry path keeps its narrower 0.1..=450 W window. A configured power
+/// limit is an enforcement target, not a measurement ceiling.
+pub const fn measured_power_plausible(boost3_scope: bool, power_mw: u32) -> bool {
+    if boost3_scope {
+        PMGR_POWER_MIN_MW <= power_mw && power_mw <= PMGR_POWER_MAX_MW
+    } else {
+        100 <= power_mw && power_mw <= 450_000
+    }
+}
+
 /// Hard ceiling matching stock `VoltRail[0].rel_vfe` (VBIOS `eq[0]` upper clamp,
 /// observed in mmiotrace L809692 as `0x00104ece` = 1,068,750 uV).
 pub const MAX_BOOST3_VOLTAGE_UV: u32 = 1_068_750;
@@ -4010,6 +4022,23 @@ mod tests {
         assert_eq!(during, 0);
         assert_eq!(table.snapshot(gpu, t_new).power_mw, 90_000);
         assert_eq!(table.snapshot(gpu, t_new).volt_uv, 900_000);
+    }
+
+    #[test]
+    fn measured_power_plausibility_covers_supported_boost_envelope() {
+        assert!(measured_power_plausible(true, 5_000));
+        assert!(measured_power_plausible(true, 185_000));
+        assert!(measured_power_plausible(true, 360_000));
+        assert!(measured_power_plausible(true, 400_000));
+        assert!(measured_power_plausible(true, 500_000));
+        assert!(!measured_power_plausible(true, 4_999));
+        assert!(!measured_power_plausible(true, 500_001));
+        assert!(!measured_power_plausible(true, 0));
+        // Non-Boost telemetry keeps the generic window.
+        assert!(measured_power_plausible(false, 100));
+        assert!(measured_power_plausible(false, 450_000));
+        assert!(!measured_power_plausible(false, 99));
+        assert!(!measured_power_plausible(false, 450_001));
     }
 
     #[test]

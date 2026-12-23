@@ -5430,7 +5430,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool, rollb
     // PTEs. If an unmap here fails, the deferred unmap in `drain_deferred_tlb_and_frees` covers
     // every same-owner tree, as for any free: a tree's hold may have changed by then.
     let participates = |tree: &SysmemPageTree| {
-        tree.active && tree.owner == owner && tree.hold.unmaps_managed_range(rollback)
+        tree.active
+            && tree.owner == owner
+            && !managed_teardown_blocked(tree)
+            && tree.hold.unmaps_managed_range(rollback)
     };
     let mut all_unmapped = true;
     let mut unheld_failed = false;
@@ -8806,7 +8809,7 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             assert_eq!(trees.push(tree), Some(0));
             let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
-            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
             let kept = ranges.as_slice()[slot];
             assert!(kept.pending_free && kept.unmap_pending, "{hold:?}");
             assert_eq!(kept.cpu_pages, pages);
@@ -8847,7 +8850,7 @@ mod tests {
         let flushed = || TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>());
         // The healthy tree's flush is confirmed right away: no flush work is left.
         let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
         assert_eq!(flushed(), [4]);
         assert!(ranges.as_slice()[slot].pending_free);
         assert_eq!(ranges.as_slice()[slot].cpu_pages, pages);
@@ -8856,7 +8859,7 @@ mod tests {
         TLB_FLUSHES.with(|f| f.borrow_mut().clear());
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         let (second, _) = push_managed_page(ranges, 1, 0x2_0020_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[second], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[second], true, false);
         assert_eq!(flushed(), [4]);
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -8971,7 +8974,7 @@ mod tests {
         assert_eq!(tree.alloc_page(0), Some(0));
         assert_eq!(trees.push(tree), Some(0));
         let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
         TLB_FLUSHES.with(|f| f.borrow_mut().clear());
         TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
@@ -8999,7 +9002,7 @@ mod tests {
         assert_eq!(tree.alloc_page(0), Some(0));
         assert_eq!(trees.push(tree), Some(0));
         let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
         assert!(ranges.as_slice()[slot].pending_free);
         unsafe { with_rmapi_lock(|| nv_rs_uvm_retire_gpu_page_trees(dev)) };
         let freed = ranges.as_slice()[slot];
@@ -9169,7 +9172,7 @@ mod tests {
             }
         }
         for slot in unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.iter_mut() {
-            free_managed_range_slot(slot, true);
+            free_managed_range_slot(slot, true, false);
         }
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
         TLB_FLUSH_OK.with(|ok| ok.set(true));

@@ -3027,9 +3027,12 @@ fn serve_gp107_runtime(
         if events {
             crate::gp102_events::stop(pci, abandoned);
         }
-        // Restore the opt-in Pascal GDDR5X timing profile applied on open, as the legacy
-        // runtime path does before retiring. An abandoned runtime still owns the GPU and
-        // leaves the retained baseline for the next open, like the legacy path.
+        // Retire the engines first: while their retirement is unconfirmed, memory
+        // users may still be active and changing the GDDR5X timing registers is not
+        // safe. On an abandoned or unconfirmed retirement the retained baseline
+        // stays for the next open, like the legacy path.
+        crate::rmapi_node::deactivate_runtime_checked(pci, abandoned)
+            .map_err(Gp107RuntimeError::Uncertain)?;
         let mut restore_err: Option<i32> = None;
         if !abandoned
             && profile.id.is_pascal()
@@ -3044,8 +3047,6 @@ fn serve_gp107_runtime(
                 Err(err) => restore_err = Some(err),
             }
         }
-        crate::rmapi_node::deactivate_runtime_checked(pci, abandoned)
-            .map_err(Gp107RuntimeError::Uncertain)?;
         if let Some(err) = restore_err {
             return Err(Gp107RuntimeError::Clean(err));
         }
@@ -4831,6 +4832,29 @@ mod pm_verify_tests {
                 "restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);"
             ),
             "a Fatal PMU-runtime error restores the baseline only before the callback"
+        );
+    }
+
+    #[test]
+    fn signed_runtime_restores_gddr5x_only_after_confirmed_engine_retirement() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn serve_gp107_runtime(")
+            .expect("signed runtime callback");
+        let body = &source[start..];
+        let end = body
+            .find("\n#[cfg(not(nv_rs_edu_guest))]\nfn note_gp107_firmware(")
+            .expect("next function");
+        let body = &body[..end];
+        let retire = body
+            .find("deactivate_runtime_checked(pci, abandoned)")
+            .expect("engine retirement");
+        let restore = body
+            .find("restore_retained_gddr5x_baseline")
+            .expect("timing restore");
+        assert!(
+            retire < restore,
+            "GDDR5X timings must not be restored before engine retirement is confirmed"
         );
     }
 

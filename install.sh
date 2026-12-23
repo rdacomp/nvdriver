@@ -1006,8 +1006,12 @@ recover_retained_binding() {
     return 1
   fi
   # The bind recreated its device nodes with the driver's creation policy.
-  # Restrict every node that differs from its retained policy before any later
-  # validation, snapshot write or teardown can fail.
+  # Wait for udev's add events before restricting every node that differs
+  # from its retained policy, so a creation rule cannot widen it afterwards.
+  if ! settle_restored_node_udev; then
+    echo "ABORT: could not wait for udev to process the device nodes recreated for $bdf." >&2
+    return 1
+  fi
   if ! restrict_recovered_node_policies; then
     echo "ABORT: could not restrict the device nodes recreated for $bdf to their retained policy." >&2
     return 1
@@ -1455,26 +1459,35 @@ verify_node_policy() {
       return 1 ;;
   esac
 }
+# Whether the node still belongs to the PCI device its retained policy was
+# captured from, including the recorded DRM association when there is one.
+# A pathname that now names another device's node must be left untouched.
+node_policy_device_matches() {
+  local path=$1 drm_bdf=${saved_node_drm_bdfs[$path]:-}
+  node_policy_pci_matches "$path" || return 1
+  [ -z "$drm_bdf" ] || node_policy_drm_matches "$path" "$drm_bdf"
+}
 node_policy_relock() {
   local path=$1
+  if ! node_policy_device_matches "$path"; then
+    echo "Leaving the device-node policy for $path unchanged: its device association changed." >&2
+    return 1
+  fi
   if ! sudo chmod 0000 -- "$path"; then
     echo "Could not restrict the device-node mode for $path." >&2
     return 1
   fi
 }
-# A queued replay must not touch a replacement DRM node; the replacement can
-# also lack the original node's mode-0000 restriction, so re-lock it on a
-# mismatch instead of leaving whatever mode its creator assigned.
+# A queued replay must not touch a replacement DRM node. A mismatch is not
+# restricted: the pathname now belongs to another device.
 node_policy_drm_recheck() {
   local path=$1 drm_bdf=${saved_node_drm_bdfs[$1]:-}
   if [ -n "$drm_bdf" ] && ! node_policy_drm_matches "$path" "$drm_bdf"; then
     echo "Could not restore the device-node policy for $path: the DRM device changed." >&2
-    node_policy_relock "$path" || true
     return 1
   fi
   if ! node_policy_pci_matches "$path"; then
     echo "Could not restore the device-node policy for $path: the PCI device changed." >&2
-    node_policy_relock "$path" || true
     return 1
   fi
   return 0
@@ -1827,11 +1840,20 @@ driver_reports_reboot_required() {
   done <<<"$log"
   return 1
 }
+# udev applies node creation policy asynchronously after a bind. Wait for the
+# restored nodes' add events before replaying their saved policy, so a rule
+# such as MODE="0666" on nvidia-rs-rmapi-gpu* cannot widen a node after replay.
+settle_restored_node_udev() {
+  if ! sudo udevadm settle --timeout=30; then
+    echo "Could not wait for udev to process the restored device nodes." >&2
+    return 1
+  fi
+}
 restore_prepared_devices() {
   local i dev bdf alias alias_dev name loaded minor mounted_alias expected_vfs actual_vfs
   local snap_dev snap_bdf
   local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
-  local layout_conflict=0
+  local layout_conflict=0 restored_binding_any=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
   local alias_pins=() alias_bind_args=() pin
   local -A restore_by_minor=() draining_prepared=() layout_changed=()
@@ -1932,6 +1954,9 @@ restore_prepared_devices() {
     unset 'draining_prepared[$dev]'
     bind_status=0
     restore_gpu_binding "$dev" "$minor" || bind_status=$?
+    if [ "$bind_status" = 0 ]; then
+      restored_binding_any=1
+    fi
     if [ "$bind_status" != 0 ]; then
       if [ "$bind_status" = 2 ]; then unverified_binding=1; fi
       if [ "$bind_status" = 3 ]; then
@@ -2051,8 +2076,13 @@ restore_prepared_devices() {
     fi
   fi
   # Alias publication can create native major-195 nodes or capability nodes;
-  # replay and verify every saved policy regardless of earlier rollback
-  # failures.
+  # wait for udev's add events for any rebound nodes, then replay and verify
+  # every saved policy regardless of earlier rollback failures.
+  if [ "$restored_binding_any" = 1 ] || [ "$node_policy_recovered_binding" = 1 ]; then
+    if ! settle_restored_node_udev; then
+      nodes_ok=0
+    fi
+  fi
   if ! restore_node_policies; then
     nodes_ok=0
   fi

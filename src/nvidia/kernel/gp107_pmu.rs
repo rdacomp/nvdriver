@@ -2809,7 +2809,8 @@ impl Session {
         } else {
             (None, None)
         };
-        let clock = RuntimeClock::allocate(
+        let retained_idle_pcie_gen = io.aperture.guard.retained_idle_pcie_gen();
+        let mut clock = RuntimeClock::allocate(
             tables.fll,
             tables.rom,
             vid,
@@ -2823,7 +2824,13 @@ impl Session {
             deep_idle_fallback,
             deep_idle_divider,
             video_client,
+            retained_idle_pcie_gen,
         );
+        if let Ok(clock) = clock.as_mut() {
+            if board.is_gp102() && retained_idle_pcie_gen.is_some() {
+                clock.data().hardware.restore_pcie_gen(io);
+            }
+        }
         if clock.is_err() {
             // The Boost3 state went down with the failed allocation; release PMGR if owned.
             let _ = self.release_pmgr(io);
@@ -3265,6 +3272,7 @@ impl RuntimeClock {
         deep_idle_fallback: Option<OperatingPoint>,
         deep_idle_divider: Option<OperatingPoint>,
         video_client: Option<gp107_clock_transition::ParkedVideoClient>,
+        retained_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -3342,7 +3350,8 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).upward_restore_pending).write(false);
             core::ptr::addr_of_mut!((*hardware).park_resume).write(None);
             core::ptr::addr_of_mut!((*hardware).deep_idle_notes_logged).write(false);
-            core::ptr::addr_of_mut!((*hardware).saved_idle_pcie_gen).write(None);
+            core::ptr::addr_of_mut!((*hardware).saved_idle_pcie_gen)
+                .write(retained_idle_pcie_gen);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -3570,6 +3579,44 @@ fn update_saved_pcie_gen(
         }
         _ => None,
     }
+}
+
+/// Result of the bounded idle PCIe link-speed restore attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PcieRestoreOutcome {
+    /// The link reached the saved target and the local target was cleared.
+    Restored(nv_rs_core::gpu::pcie_bif::PcieSpeed),
+    /// All three attempts failed: the saved target remains and must be kept on
+    /// the per-GPU state so the next open or removal retries it.
+    Pending(nv_rs_core::gpu::pcie_bif::PcieSpeed),
+}
+
+/// Runs the three bounded PCIe restore attempts for `saved`, clearing it only
+/// on a settled successful readback at or above the target. An exhausted
+/// attempt count reports the still-pending target instead of dropping it.
+fn restore_saved_pcie_gen(
+    saved: &mut Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+    mut step: impl FnMut(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    ) -> Result<
+        (
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        ),
+        Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+    >,
+    mut delay_us: impl FnMut(u32),
+) -> Option<PcieRestoreOutcome> {
+    let original = (*saved)?;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            delay_us(10_000);
+        }
+        if let Some(after) = update_saved_pcie_gen(saved, step(original)) {
+            return Some(PcieRestoreOutcome::Restored(after));
+        }
+    }
+    Some(PcieRestoreOutcome::Pending(original))
 }
 
 /// Clears the deep-idle restore direction once a wake has verified the boosted
@@ -4107,22 +4154,28 @@ impl ClockHardware {
     /// Restores the PCIe link speed saved by [`Self::park_pcie_gen`] before clocks or
     /// the rail move. Keeps the saved speed on every error and clears it only after
     /// a settled successful readback at or above the saved target, so a later wake,
-    /// owner release or teardown retries an unconfirmed restore.
+    /// owner release or teardown retries an unconfirmed restore. When all three
+    /// attempts fail, the target is also retained on the per-GPU state: the runtime
+    /// clock owner is dropped at teardown, and the next open or device removal then
+    /// retries the restore instead of losing the speed.
     #[cfg(not(nv_rs_edu_guest))]
     fn restore_pcie_gen(&mut self, io: &mut PmuIo<'_, '_>) {
         let Some(original) = self.saved_idle_pcie_gen else {
             return;
         };
-        for attempt in 0..3u32 {
-            if attempt > 0 {
-                unsafe { nv_rs_os_busy_us(10_000) };
-            }
-            let result =
-                crate::pmu_bringup::step_idle_pcie_speed(io.aperture.guard, original, false, true);
-            if let Some(after) = update_saved_pcie_gen(&mut self.saved_idle_pcie_gen, result) {
+        match restore_saved_pcie_gen(
+            &mut self.saved_idle_pcie_gen,
+            |speed| crate::pmu_bringup::step_idle_pcie_speed(io.aperture.guard, speed, false, true),
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        ) {
+            Some(PcieRestoreOutcome::Restored(after)) => {
+                io.aperture.guard.clear_retained_idle_pcie_gen();
                 io.note(0x4c47_02cd, (u32::from(original as u8) << 8) | u32::from(after as u8));
-                return;
             }
+            Some(PcieRestoreOutcome::Pending(target)) => {
+                io.aperture.guard.retain_idle_pcie_gen(target);
+            }
+            None => {}
         }
     }
 
@@ -4300,6 +4353,16 @@ impl ClockHardware {
             // only a verified baseline restore clears it.
             self.upward_restore_pending = true;
             BoardGroups::request_fll(io, transport, target, false, packet)?;
+            if rail_changed {
+                BoardGroups::set_logic_voltage(
+                    io,
+                    transport,
+                    target.rail,
+                    packet,
+                    &mut self.voltage_changed,
+                    gp102,
+                )?;
+            }
             BoardGroups::verify_fll(io, fll, target.clocks, gp102)?;
             if rail_changed {
                 let duty = self.vid.expected_duty(target.rail.target_uv)?;
@@ -4365,6 +4428,16 @@ impl ClockHardware {
                     let retried: Result<(), NvStatus> = (|| {
                         self.upward_restore_pending = true;
                         BoardGroups::request_fll(io, transport, fallback, false, packet)?;
+                        if fallback_rail_changed {
+                            BoardGroups::set_logic_voltage(
+                                io,
+                                transport,
+                                fallback.rail,
+                                packet,
+                                &mut self.voltage_changed,
+                                gp102,
+                            )?;
+                        }
                         BoardGroups::verify_fll(io, fll, fallback.clocks, gp102)?;
                         if fallback_rail_changed {
                             let duty = self.vid.expected_duty(fallback.rail.target_uv)?;
@@ -7583,6 +7656,78 @@ mod tests {
         let mut parked = false;
         assert_eq!(restore_host_divider(&mut mock, &mut parked), Ok(()));
         assert!(mock.events.is_empty());
+    }
+
+    #[test]
+    fn pcie_restore_retains_the_target_after_exhausted_retries() {
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let mut saved = Some(PcieSpeed::Gen3);
+        let mut attempts = 0u32;
+        let mut delays = 0u32;
+        assert_eq!(
+            restore_saved_pcie_gen(
+                &mut saved,
+                |_| {
+                    attempts += 1;
+                    Err(Some(PcieSpeed::Gen3))
+                },
+                |_| delays += 1,
+            ),
+            Some(PcieRestoreOutcome::Pending(PcieSpeed::Gen3))
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(delays, 2);
+        assert_eq!(saved, Some(PcieSpeed::Gen3), "target stays set for the per-GPU state");
+
+        let mut saved = Some(PcieSpeed::Gen3);
+        assert_eq!(
+            restore_saved_pcie_gen(
+                &mut saved,
+                |_| Ok((PcieSpeed::Gen1, PcieSpeed::Gen3)),
+                |_| panic!("no delay after success"),
+            ),
+            Some(PcieRestoreOutcome::Restored(PcieSpeed::Gen3))
+        );
+        assert_eq!(saved, None);
+    }
+
+    #[test]
+    fn pcie_restore_retains_the_pending_target_on_the_per_gpu_state() {
+        let source = include_str!("gp107_pmu.rs");
+        let restore = source
+            .split_once("fn restore_pcie_gen(&mut self, io: &mut PmuIo<'_, '_>) {")
+            .expect("restore_pcie_gen")
+            .1;
+        let restore = &restore[..restore.find("\n    }").expect("function end")];
+        assert!(restore.contains("io.aperture.guard.clear_retained_idle_pcie_gen()"));
+        assert!(restore.contains("io.aperture.guard.retain_idle_pcie_gen(target)"));
+        let apply = source
+            .split_once("fn apply_runtime_clock(")
+            .expect("apply_runtime_clock")
+            .1;
+        let apply = &apply[..apply.find("\n    }").expect("function end")];
+        assert!(apply.contains("io.aperture.guard.retained_idle_pcie_gen()"));
+        assert!(apply.contains("restore_pcie_gen(io)"));
+    }
+
+    #[test]
+    fn deep_idle_rail_change_sends_volt_request_in_both_park_paths() {
+        let source = include_str!("gp107_pmu.rs");
+        let start = source
+            .find("fn enter_deep_idle(")
+            .expect("deep idle entry");
+        let body = &source[start..];
+        let end = body
+            .find("\n    fn park_host_divider(")
+            .expect("next function");
+        let body = &body[..end];
+        assert_eq!(
+            body.matches("BoardGroups::set_logic_voltage(").count(),
+            2,
+            "the FLL-only park and its retry must send the lower rail when it changed"
+        );
+        assert!(body.contains("target.rail,"));
+        assert!(body.contains("fallback.rail,"));
     }
 
     #[test]
