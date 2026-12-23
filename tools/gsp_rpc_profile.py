@@ -180,7 +180,9 @@ class Layouts:
             text = strip_comments((self.tree / "src/nvidia/inc/kernel/vgpu/sdk-structures.h").read_text(errors="replace"))
             # the only mention: the extractor does not evaluate #if, so it cannot tell which definition is compiled
             found = {" ".join(d.split()) for d in re.findall(r"struct pte_desc\s*\{.*?\n\};", text, re.S)}
-            if found != {PTE_DESC} or len(re.findall(r"\bstruct\s+pte_desc\b", text)) != 1:
+            # and no packing in this file, which could change its size and alignment
+            if (found != {PTE_DESC} or len(re.findall(r"\bstruct\s+pte_desc\b", text)) != 1
+                    or re.search(r"#\s*pragma\s+pack\b|\b_Pragma\b", text)):
                 raise KeyError("struct pte_desc: not (only) the definition AllocMemoryHeader::encode writes")
             return {"bytes": 8, "align": 8, "fields": []}
         m = re.search(r"typedef (struct|union) " + re.escape(name) + r"\s*\{(.*?)\}\s*" + re.escape(name)

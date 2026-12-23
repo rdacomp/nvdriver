@@ -74,6 +74,11 @@ class PteDesc(unittest.TestCase):
             with self.subTest(second=second), self.assertRaisesRegex(KeyError, "pte_desc"):
                 self.layout("#if 0\n" + self.KNOWN + "#else\n" + second + "#endif\n")
 
+    def test_packing_around_the_definition_is_refused(self):
+        for pack in ("#pragma pack(push, 1)\n", "#  pragma pack(1)\n", '_Pragma("pack(1)")\n'):
+            with self.subTest(pack=pack), self.assertRaisesRegex(KeyError, "pte_desc"):
+                self.layout(pack + self.KNOWN)
+
     def test_another_definition_is_refused(self):
         for header in (self.KNOWN.replace("length:16", "length:14"), ""):
             with self.assertRaises(KeyError):
