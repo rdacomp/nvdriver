@@ -98,8 +98,10 @@ gpus = ['/sys/bus/pci/devices/' + bdf for bdf in sys.argv[1:]]
 def open_config(dev):
     return open(dev + '/config', 'r+b', buffering=0)  # unbuffered: each read asks the device
 
-def restore(dev, cmd, bar1, undo):
+def restore(dev, ident, cmd, bar1, undo):
     with open_config(dev) as f:
+        if rd32(f, 0) != ident or (undo and rd32(f, 4) & 0x2):
+            raise OSError('not the GPU whose memory decode was turned off')
         for off, ctrl in undo:
             wr32(f, off, ctrl)
         wr32(f, 0x14, bar1[0]); wr32(f, 0x18, bar1[1])
@@ -129,7 +131,7 @@ def program(dev):
         cmd = rd32(f, 4) & 0xFFFF
         bar1 = rd32(f, 0x14), rd32(f, 0x18)
         undo = []
-        touched.append((dev, cmd, bar1, undo))
+        touched.append((dev, rd32(f, 0), cmd, bar1, undo))
         f.seek(4); f.write(struct.pack('<H', cmd & ~0x2))  # memory decode off
         if rd32(f, 4) & 0x2:
             say(name, 'MEMORY DECODE STAYS ON'); return False
@@ -189,7 +191,7 @@ done
 sleep 2
 
 echo "== rescanning PCI bus =="
-echo 1 > /sys/bus/pci/rescan || { echo "  RESCAN FAILED"; bad=1; }
+echo 1 > /sys/bus/pci/rescan || { echo "  RESCAN FAILED"; bad=1 stuck=1; }
 trap - INT TERM HUP
 sleep 3
 
@@ -208,8 +210,8 @@ if dmesg | tail -200 | grep -q "BAR 1 .*can't assign; no space"; then
   echo "  dmesg: 'BAR 1 ... can't assign; no space' seen"; bad=1
 fi
 if [ $stuck -ne 0 ]; then
-  # Linux still has the old window for a GPU that now has the large BAR1.
-  echo "FAIL: a root port was not removed. ${DRIVER_MOD} is not loaded; reboot before using the GPUs."
+  # Linux still has the old window for a GPU that now has the large BAR1, or did not find the GPUs again.
+  echo "FAIL: a root port was not removed or the rescan failed. ${DRIVER_MOD} is not loaded; reboot before using the GPUs."
   exit 1
 fi
 if [ $bad -ne 0 ]; then

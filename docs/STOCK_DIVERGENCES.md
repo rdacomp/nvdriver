@@ -1218,6 +1218,15 @@ a new entry starts at SD-26.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
+### SD-92: opt-in override of Turing's BAR1 size straps
+- **Stock:** 580 and 620 never write the straps, so a Turing board offers a BAR1 of 64 to 256 MiB.
+- **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the board offers a BAR1 that covers its video memory. Off by default. The encoding comes from NvStrapsReBar, not from the stock driver; the driver checks that the board then advertises the size. More in [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
+- **Why:** the whole video memory becomes visible to the CPU and to other PCIe devices.
+- **Stock's likely reason:** guess: a product decision, boards of that time were not validated with a large BAR1.
+- **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a resume or a reset.
+- **Code:** `kernel-open/nvidia/turing_bar1.c`.
+- **Status:** open.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta
