@@ -25249,7 +25249,7 @@ mod tests {
                         let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                         assert!(key.is_some());
                         wr(&mut vp, 8, 2_100_000);
-                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                     }
                     let mut params = want_params.clone();
                     let r = pre(
@@ -25353,7 +25353,7 @@ mod tests {
                         let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                         assert!(key.is_some());
                         wr(&mut vp, 8, 2_100_000);
-                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                     }
                     let mut params = want_params.clone();
                     let r = pre(
@@ -25490,7 +25490,7 @@ mod tests {
                             let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                             assert!(key.is_some());
                             wr(&mut vp, 8, 2_100_000);
-                            g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                            g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                         }
                         let mut params = req_params;
                         let r = pre(
