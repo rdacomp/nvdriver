@@ -4366,6 +4366,7 @@ mod recovery_tests {
                 .and_then(|f| f.vbios_thermal_channel)
                 .unwrap();
         let stop = core::sync::atomic::AtomicBool::new(false);
+        let reader_iters = core::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 while !stop.load(core::sync::atomic::Ordering::Acquire) {
@@ -4375,8 +4376,19 @@ mod recovery_tests {
                         }
                     });
                     let _ = std::format!("{live_copy:?}");
+                    reader_iters.fetch_add(1, core::sync::atomic::Ordering::Release);
                 }
             });
+            let start = std::time::Instant::now();
+            let timeout = std::time::Duration::from_secs(5);
+            while reader_iters.load(core::sync::atomic::Ordering::Acquire) == 0 {
+                assert!(
+                    start.elapsed() < timeout,
+                    "concurrent reader thread did not start within 5s"
+                );
+                std::thread::yield_now();
+            }
+            let iters_before_writes = reader_iters.load(core::sync::atomic::Ordering::Acquire);
             for _ in 0..64 {
                 // SAFETY: `raw` is a valid test `Node` pointer.
                 unsafe {
@@ -4384,6 +4396,20 @@ mod recovery_tests {
                     publish_vbios_thermal_channel(raw, copy_gid, None);
                 }
             }
+            while reader_iters.load(core::sync::atomic::Ordering::Acquire) == iters_before_writes {
+                assert!(
+                    start.elapsed() < timeout,
+                    "concurrent reader thread made no progress during publish/reset within 5s"
+                );
+                // SAFETY: `raw` is a valid test `Node` pointer.
+                unsafe {
+                    publish_vbios_thermal_channel(raw, copy_gid, Some(decoded));
+                    publish_vbios_thermal_channel(raw, copy_gid, None);
+                }
+                std::thread::yield_now();
+            }
+            let iters_before_stop = reader_iters.load(core::sync::atomic::Ordering::Acquire);
+            assert!(iters_before_stop > iters_before_writes);
             stop.store(true, core::sync::atomic::Ordering::Release);
             reader.join().unwrap();
         });
