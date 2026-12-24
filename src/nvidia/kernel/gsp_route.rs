@@ -7790,6 +7790,14 @@ fn post_alloc(
             if !has_mirror_slots(1) {
                 return Some(ST_NO_MEMORY);
             }
+            // Context buffers of a GR or media object may outgrow the kernel-side area (#2489): lend it client-heap
+            // video memory first, room for two GR context sets.
+            if is_gsp_gr_class(class)
+                || matches!(class, 0x902d | 0xa040 | 0xa140)
+                || is_gsp_media_class(class)
+            {
+                crate::rmapi_node::spill_top_up(node, g, par.gpu, g.ctx_sizes());
+            }
             let len = params.len().min(0x400);
             let p = scratch(len);
             // An R620+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20);
