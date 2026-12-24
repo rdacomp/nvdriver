@@ -629,7 +629,8 @@ a new entry starts at SD-26.
 - **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
 - **nvdriver:** copies the raw rings at the same points, and once more at teardown, into a fixed 128-ring host mirror,
   read out by tools; nothing at frame rate reaches dmesg. The mirrors stay readable through debugfs after GSP-RM
-  teardown until the GPU is removed or GSP-RM boots again.
+  teardown until the GPU is removed or GSP-RM boots again. A saved copy of a mirror can hold unmarked newer data too:
+  the driver may copy new records into it between two chunks of the read.
 - **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_decode.py`,
   `tools/gsp_log_sites.tsv`).
 - **Stock's likely reason:** guess: the RM log is what a bug report contains, and the RM has the format strings at hand.
