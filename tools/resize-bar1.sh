@@ -51,6 +51,11 @@ gpus=$(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}')
 for dev in $gpus; do
   p=$(readlink -f "/sys/bus/pci/devices/$dev")
   port=$(echo "$p" | grep -o '[0-9a-f]\{4\}:[0-9a-f]\{2\}:[0-9a-f]\{2\}\.[0-9a-f]' | head -1)
+  if [ -z "$port" ]; then
+    echo "ABORT: no root port resolved for $dev; refusing to program or rescan."
+    reload_driver
+    exit 1
+  fi
   case " $ports " in *" $port "*) ;; *) ports="$ports $port";; esac
 done
 echo "root ports:$ports"
@@ -109,7 +114,8 @@ def restore(dev, ident, cmd, bar1, undo):
             raise OSError('not the GPU whose memory decode was turned off')
         for off, ctrl in undo:
             wr32(f, off, ctrl)
-        wr32(f, 0x14, bar1[0]); wr32(f, 0x18, bar1[1])
+        if undo:  # without a size write BAR1 is unchanged, and memory decode may still be on
+            wr32(f, 0x14, bar1[0]); wr32(f, 0x18, bar1[1])
         # sysfs does not report a write the device refused, and decoding a large BAR1 at the old address is worse than none
         if (rd32(f, 0x14), rd32(f, 0x18)) != bar1 or any((rd32(f, off) ^ ctrl) & 0x3F00 for off, ctrl in undo):
             raise OSError('the old BAR1 size or address does not read back')
