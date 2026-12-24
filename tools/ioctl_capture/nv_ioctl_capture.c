@@ -12,7 +12,12 @@
 // "param_kept_out" instead of silently cutting the payload.
 // Nested pointers inside a parameter buffer are not followed. Set NV_CAPTURE_UVM_ABI
 // to 580 or 620 to capture known UVM blocks and rm_status. Otherwise keep the
-// original 512-byte fallback for unencoded requests.
+// original 512-byte fallback for unencoded requests. An RM_ALLOC whose paramsSize is 0
+// (R620 clients leave it 0) is captured at the class's 620 parameter size, or its 580 size when
+// NV_CAPTURE_UVM_ABI is 580; an unknown class or a class with no parameters captures nothing. Stock sizes that copy
+// from the class (ogkm-620.85.02 rmapiGetClassAllocParamSize, resource_desc.c:181-217), not from paramsSize.
+// In NV_CAPTURE_OUT "%p" becomes the process id and "%c" its name, and a forked child opens its own
+// file, so one setting can cover a whole desktop session.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -23,19 +28,44 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
-static FILE *out;
+static FILE *out, *inherited_out;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t ioctl_once = PTHREAD_ONCE_INIT;
 static pthread_once_t out_once = PTHREAD_ONCE_INIT;
 static unsigned long seq;
 static int (*real_ioctl)(int, unsigned long, ...);
+static int capture_fd = -1;
+static struct stat capture_st; /* the file behind capture_fd */
+static int per_process;        /* NV_CAPTURE_OUT has %p: no other process writes this file */
+static int inherited_closed;
 
 static int uvm_abi;
+
+#include "rm_alloc_param_sizes.h"
+
+static uint32_t rm_alloc_class_param_size(uint32_t class_id) {
+    size_t lo = 0, hi = sizeof rm_alloc_param_sizes / sizeof rm_alloc_param_sizes[0];
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (rm_alloc_param_sizes[mid].class_id < class_id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < sizeof rm_alloc_param_sizes / sizeof rm_alloc_param_sizes[0]
+        && rm_alloc_param_sizes[lo].class_id == class_id)
+        return uvm_abi == 580 && rm_alloc_param_sizes[lo].size_580 ? rm_alloc_param_sizes[lo].size_580
+                                                                   : rm_alloc_param_sizes[lo].size;
+    return 0;
+}
+
 
 enum { RM_TOP_MAX = 1024, UVM_TOP_MAX = 512 };
 
@@ -77,13 +107,95 @@ static void resolve_real_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 }
 
-static void open_capture_out(void) {
+static void flush_before_fork(void) {
+    pthread_mutex_lock(&lock);
+    if (out) fflush(out);
+}
+
+static void unlock_after_fork(void) {
+    pthread_mutex_unlock(&lock);
+}
+
+static void reset_after_fork(void) {
+    // Drop the child's copy of the open file description immediately. A retained
+    // descriptor keeps a flock held at fork alive after the parent execs, because
+    // close-on-exec only closes the parent's descriptors. close() is async-signal-safe;
+    // the FILE is abandoned here and not fclose()'d later (that would close a reused fd).
+    if (out) {
+        inherited_out = out;
+        if (capture_fd >= 0) {
+            // A daemon may have closed all descriptors and got this number again for a file of its own.
+            struct stat st;
+            if (fstat(capture_fd, &st) == 0 && st.st_dev == capture_st.st_dev && st.st_ino == capture_st.st_ino)
+                close(capture_fd);
+            inherited_closed = 1;
+        }
+        capture_fd = -1;
+    }
+    out = NULL;
+    seq = 0;
+    out_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+    pthread_mutex_unlock(&lock);
+}
+
+__attribute__((constructor)) static void register_fork_handlers(void) {
+    pthread_atfork(flush_before_fork, unlock_after_fork, reset_after_fork);
+}
+
+static void open_capture_out_locked(void) {
+    if (inherited_out) {
+        if (!inherited_closed)
+            fclose(inherited_out);
+        inherited_out = NULL;
+        inherited_closed = 0;
+    }
     const char *path = getenv("NV_CAPTURE_OUT");
     const char *abi = getenv("NV_CAPTURE_UVM_ABI");
     if (abi && strcmp(abi, "580") == 0) uvm_abi = 580;
     if (abi && strcmp(abi, "620") == 0) uvm_abi = 620;
-    out = fopen(path ? path : "/dev/stderr", "a");
-    if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
+    char name[4096], comm[32] = "unknown";
+    if (path && strchr(path, '%')) {
+        FILE *c = fopen("/proc/self/comm", "r");
+        if (c) {
+            if (fgets(comm, sizeof comm, c)) comm[strcspn(comm, "\n/")] = 0;
+            fclose(c);
+        }
+        size_t n = 0;
+        for (const char *s = path; *s; s++) {
+            int w;
+            if (s[0] == '%' && (s[1] == 'p' || s[1] == 'c')) {
+                per_process |= s[1] == 'p';
+                w = s[1] == 'p' ? snprintf(name + n, sizeof name - n, "%d", (int)getpid())
+                                : snprintf(name + n, sizeof name - n, "%s", comm);
+                s++;
+            } else {
+                w = snprintf(name + n, sizeof name - n, "%c", *s);
+            }
+            if (w < 0 || (size_t)w >= sizeof name - n) {
+                // Opening the truncated prefix would append to some other file.
+                fprintf(stderr, "nv_ioctl_capture: NV_CAPTURE_OUT expands past %zu bytes; not capturing\n",
+                        sizeof name - 1);
+                return;
+            }
+            n += (size_t)w;
+        }
+        name[n] = 0;
+        path = name;
+    }
+    // "e": close-on-exec, so a lock held across exec is released with the descriptor.
+    out = fopen(path ? path : "/dev/stderr", "ae");
+    if (out) {
+        setvbuf(out, NULL, _IOFBF, 1 << 16);
+        capture_fd = fileno(out);
+        if (fstat(capture_fd, &capture_st) != 0) capture_fd = -1;
+    }
+}
+
+// Under lock so a fork from another thread sees inherited_out and out either before or after.
+static void open_capture_out(void) {
+    pthread_mutex_lock(&lock);
+    open_capture_out_locked();
+    pthread_mutex_unlock(&lock);
 }
 
 static size_t safe_read(const void *p, void *dst, size_t n) {
@@ -168,21 +280,23 @@ int ioctl(int fd, unsigned long req, ...) {
         top_in_n = safe_read(arg, top_in, cap);
         if (is_rm && (nr == 0x2a || nr == 0x2b)) {
             uint32_t l = 0;
+            uint32_t class_id = 0;
             if (nr == 0x2a && top_in_n >= 28) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 24, 4);
             } else if (nr == 0x2b && size >= 48 && top_in_n >= 36) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 32, 4);
+                memcpy(&class_id, top_in + 12, 4);
             } else if (nr == 0x2b && size < 48 && top_in_n >= 28) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 24, 4);
+                memcpy(&class_id, top_in + 12, 4);
             }
-            if (nr == 0x2b && !l && pptr && top_in_n >= 16) {
-                uint32_t class;
-                memcpy(&class, top_in + 12, sizeof class);
+            if (nr == 0x2b && l == 0) {
                 /* A zero paramsSize lets RM choose the class's fixed layout. */
-                if (class == 0x05 || class == 0x79)
+                l = rm_alloc_class_param_size(class_id);
+                if (l == 0 && class_id == 0x05) /* NV01_EVENT: not in the generated table */
                     l = RM_ALLOC_EVENT_PARAMS;
             }
             if (pptr != 0)
@@ -231,6 +345,24 @@ int ioctl(int fd, unsigned long req, ...) {
         int param_truncated = param_alloc_failed ||
             (req_plen > 0 && (req_plen > MAX_PARAM_BYTES || pin_n < req_plen || pout_n < req_plen));
         pthread_mutex_lock(&lock);
+        // Processes appending to one literal NV_CAPTURE_OUT: a record over the stdio buffer is
+        // several write()s, so exclude the others across the whole record.
+        int locked;
+        while ((locked = flock(fileno(out), LOCK_EX)) < 0 && errno == EINTR)
+            ;
+        if (locked < 0 && !per_process) {
+            // Without the lock the records of two processes could mix; a missing record is easier to notice.
+            static int warned;
+            if (!warned)
+                fprintf(stderr, "nv_ioctl_capture: cannot lock the capture file (%s); not capturing. "
+                        "Use %%p in NV_CAPTURE_OUT for one file per process\n", strerror(errno));
+            warned = 1;
+            pthread_mutex_unlock(&lock);
+            free(pin);
+            free(pout);
+            errno = err;
+            return rc;
+        }
         fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":\"",
                 seq++, (long)syscall(SYS_gettid), dur_ns);
         json_str(dev);
@@ -268,6 +400,7 @@ int ioctl(int fd, unsigned long req, ...) {
         }
         fprintf(out, "}\n");
         fflush(out);
+        if (locked == 0) flock(fileno(out), LOCK_UN);
         pthread_mutex_unlock(&lock);
     }
     free(pin);

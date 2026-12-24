@@ -107,6 +107,10 @@ run)
         ""|580|620) ;;
         *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620 when supplied" >&2; exit 2 ;;
     esac
+    case "$CAPTURE_ROOT" in
+    *%*) # the shim expands %p/%c in NV_CAPTURE_OUT; this script counts the literal file
+        echo "NV_CAPTURE_ROOT must not contain '%': $CAPTURE_ROOT"; exit 2 ;;
+    esac
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
         echo "could not create a private preload build directory" >&2

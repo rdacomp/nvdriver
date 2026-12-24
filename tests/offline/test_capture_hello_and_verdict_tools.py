@@ -145,7 +145,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)
             (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (tmp_root / "tools/ioctl_capture" / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
@@ -219,7 +219,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             space_checkout = tmp_root / "checkout with space"
             space_tools = space_checkout / "tools/ioctl_capture"
             space_tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (space_tools / name).write_text(
                     (tmp_root / "tools/ioctl_capture" / name).read_text()
                 )
