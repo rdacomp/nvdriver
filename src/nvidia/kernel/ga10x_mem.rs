@@ -47,8 +47,10 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
-    fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, start: u64, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar2_wc_map(pci: *mut c_void, start: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar2_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
     fn nv_rs_pci_bar1_wc_write64_batch(
@@ -227,6 +229,18 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// `int_floor`, or higher when only the top of the area is mapped (`fw::BAR1_PT_WINDOW`).
     pt_wc_floor: u64,
+    /// Where BAR1 shows `pt_wc_floor`.
+    pt_wc_bar1: u64,
+    /// The same accessors reach `[pt_bar2, int_top)` through BAR2 (`ga10x_bar2`); 0: they do not.
+    pt_bar2: u64,
+    /// The [`PtPath`] of the last page table access; kept only with `pt_bar2`.
+    /// Written only under the RM API node lock, or at boot before another thread can find the GPU, and before the write it
+    /// stands for: being atomic does not order the two.
+    /// A window access that failed (a removed GPU) went through PRAMIN, which this does not record.
+    pt_last: core::sync::atomic::AtomicU8,
+    /// Page tables allocated while `pt_bar2` was set: in the BAR2 window, below it, UVM's among the first, and dynamic
+    /// BAR1's among the first two.
+    pub pt_counts: [u64; 4],
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
     /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
@@ -247,15 +261,29 @@ pub(crate) struct Ga10xMem {
     pub generation: u32,
 }
 
+/// How the CPU reaches a page table.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtPath {
+    /// The uncached 1 MiB window in BAR0.
+    Pramin,
+    /// Write-combined BAR1 over the pool, or over its top.
+    Bar1,
+    /// Write-combined BAR2 (`ga10x_bar2`) over the top of the pool.
+    Bar2,
+}
+
 /// The last [`Ga10xMem::generation`] handed out.
 static GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// [`Ga10xMem::pt_window`]: the kernel-side area, or its top, through the BAR1 write-combined window, written without the
+/// [`Ga10xMem::pt_window`]: the kernel-side area, or its top, through a write-combined window (BAR1 or BAR2), written without the
 /// allocator. Valid until that allocator's [`Ga10xMem::fini`] unmaps it; a UVM page tree drops its copy before then,
 /// under the UVM lock it writes under (`uvm_node::nv_rs_uvm_vid_area_lost`).
 #[derive(Clone, Copy)]
 pub(crate) struct PtWindow {
     pci: *mut c_void,
+    /// The accessors' offset 0.
+    base: u64,
     floor: u64,
     top: u64,
 }
@@ -268,7 +296,7 @@ impl PtWindow {
         {
             return None;
         }
-        Some(fb - self.floor)
+        Some(fb - self.base)
     }
 
     /// One 8-byte entry at FB address `fb`; false: not written (`fb` unaligned or outside the area, or the write
@@ -277,9 +305,9 @@ impl PtWindow {
         let Some(rel) = self.check_range(fb, 1) else {
             return false;
         };
-        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose WC window stays mapped until
         // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
-        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[0, top - floor)`.
+        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[floor - base, top - base)`.
         unsafe { nv_rs_pci_bar1_wc_write64(self.pci, rel, v) == 0 }
     }
 
@@ -294,9 +322,9 @@ impl PtWindow {
         let Some(rel) = self.check_range(fb, count) else {
             return false;
         };
-        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose WC window stays mapped until
         // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
-        // `rel` is 8-byte aligned and `[rel, rel + count * 8)` lies within `[0, top - floor)`;
+        // `rel` is 8-byte aligned and `[rel, rel + count * 8)` lies within `[floor - base, top - base)`;
         // `vals` is a valid aligned slice of `count` `u64`s readable for the synchronous C call.
         unsafe { nv_rs_pci_bar1_wc_write64_batch(self.pci, rel, vals.as_ptr(), count) == 0 }
     }
@@ -309,20 +337,20 @@ impl PtWindow {
         let Some(rel) = self.check_range(fb, count) else {
             return false;
         };
-        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose WC window stays mapped until
         // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
-        // `rel` is 8-byte aligned and `[rel, rel + count * 8)` lies within `[0, top - floor)`.
+        // `rel` is 8-byte aligned and `[rel, rel + count * 8)` lies within `[floor - base, top - base)`.
         unsafe { nv_rs_pci_bar1_wc_zero64_batch(self.pci, rel, count) == 0 }
     }
 
-    /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
+    /// One 8-byte entry at FB address `fb`, through the same window as [`Self::wr64`]. `None`: `fb` is
     /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
     pub fn rd64(&self, fb: u64) -> Option<u64> {
         let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;
-        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose WC window stays mapped until
         // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
-        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[0, top - floor)`; `&mut v` is
+        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[floor - base, top - base)`; `&mut v` is
         // a valid, uniquely borrowed `u64` out-parameter for the synchronous C call.
         if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, rel, &mut v) } == 0 {
             Some(v)
@@ -383,7 +411,7 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn register_vas_pages(&mut self, root: u64, initial: &[u64]) -> Result<(), i32> {
+    pub(crate) fn register_vas_pages(&mut self, root: u64, initial: &[u64]) -> Result<(), i32> {
         // Root 0 marks a free slot.
         if root == 0 || self.vas_pages.iter().any(|entry| entry.root == root) {
             return Err(EINVAL);
@@ -620,6 +648,7 @@ impl Ga10xMem {
         self.bar1_mapped = 0;
         self.bar1_doorbell = 0;
         self.pt_wc = false;
+        self.pt_bar2 = 0;
         self.int_pages = int_pages;
         self.int_floor = floor;
         self.int_top = top;
@@ -656,10 +685,8 @@ impl Ga10xMem {
         }
         self.sys_cpu = core::ptr::null_mut();
         self.sys_bytes = 0;
-        if self.pt_wc {
-            unsafe { nv_rs_pci_bar1_wc_unmap(self.regs.0) };
-            self.pt_wc = false;
-        }
+        self.unmap_pt_bar2();
+        self.unmap_pt_bar1();
         if !self.map.is_null() {
             crate::ga10x_gsp::note(
                 self.regs.0,
@@ -688,16 +715,58 @@ impl Ga10xMem {
         }
     }
 
+    /// The path of a page table access that starts at `fb` and covers `bytes`.
+    #[inline(always)]
+    fn pt_path(&self, fb: u64, bytes: u64) -> PtPath {
+        if fb < self.int_floor || !fb.checked_add(bytes).is_some_and(|end| end <= self.int_top) {
+            PtPath::Pramin
+        } else if self.pt_bar2 != 0 && fb >= self.pt_bar2 {
+            PtPath::Bar2
+        } else if self.pt_bar1_covers(fb) {
+            PtPath::Bar1
+        } else {
+            PtPath::Pramin
+        }
+    }
+
+    /// The write-combined accessors' offset of `fb`; `None`: go through PRAMIN. Every page table access asks here
+    /// first. When the access takes another path than the one before, that one is drained: a new table must be in
+    /// memory before an entry written through another window points to it.
     #[inline(always)]
     fn pt_wc_off(&self, fb: u64, bytes: u64) -> Option<u64> {
-        if self.pt_wc
-            && fb >= self.pt_wc_floor
-            && fb.checked_add(bytes).is_some_and(|end| end <= self.int_top)
-        {
-            Some(fb - self.pt_wc_floor)
-        } else {
-            None
+        let path = self.pt_path(fb, bytes);
+        if self.pt_bar2 != 0 {
+            self.drain_other_path(path);
         }
+        (path != PtPath::Pramin).then(|| fb - self.int_floor)
+    }
+
+    /// Makes `path` the last one used, after a read through the last one if that was another.
+    #[inline(never)]
+    fn drain_other_path(&self, path: PtPath) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let last = self.pt_last.load(Relaxed);
+        if last == path as u8 {
+            return;
+        }
+        if last == PtPath::Pramin as u8 {
+            // stock reads PRAMIN to flush PRAMIN writes (`kbusFlushSingle_GV100`, kern_bus_gv100.c:261-275)
+            let _ = self.regs.rd(PRAMIN);
+        } else {
+            self.read_back(if last == PtPath::Bar2 as u8 {
+                self.pt_bar2
+            } else {
+                self.pt_wc_floor
+            });
+        }
+        self.pt_last.store(path as u8, Relaxed);
+    }
+
+    /// A read through the write-combined window at `fb` returns after the writes before it have landed.
+    fn read_back(&self, fb: u64) {
+        let mut dummy = 0u64;
+        // SAFETY: `regs.0` is the GPU's live adapter handle; the accessor checks the offset against its mapping.
+        let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, fb - self.int_floor, &mut dummy) };
     }
 
     // ---- video memory through the BAR0 window ----
@@ -746,6 +815,8 @@ impl Ga10xMem {
         self.regs.try_rd(a)
     }
 
+    /// Through PRAMIN, without the drain of page table writes: not for page tables, and not right after `alloc`, whose
+    /// zeros may still be on their way through BAR1 or BAR2.
     pub fn wr32(&self, fb: u64, v: u32) {
         if self.zero_fb {
             if (fb & 3) == 0
@@ -759,6 +830,7 @@ impl Ga10xMem {
         self.regs.wr(a, v);
     }
 
+    /// Like [`Self::wr32`], with the same limits.
     pub fn try_wr32(&self, fb: u64, v: u32) -> Result<(), i32> {
         if self.zero_fb {
             if (fb & 3) != 0 {
@@ -802,9 +874,9 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
+    /// Drains any posted write-combined page-table writes (matching the `kbusFlushSingle_GV100` readback)
     /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
-    pub fn drain_bar1_wc(&self) {
+    pub fn drain_pt_writes(&self) {
         if self.zero_fb {
             // Match the ARM64 DMA adapter's full-system mb() before MMIO.
             #[cfg(target_arch = "aarch64")]
@@ -816,19 +888,22 @@ impl Ga10xMem {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             return;
         }
-        if self.pt_wc {
-            let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+        if self.pt_bar2 != 0 {
+            // the BAR2 read is needed even if this allocator wrote nothing there: UVM's writes are not in `pt_last`
+            self.drain_other_path(PtPath::Bar2);
+            self.read_back(self.pt_bar2);
+        } else if self.pt_wc {
+            self.read_back(self.pt_wc_floor);
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
+    /// Drains any posted write-combined page-table writes and pulses the direct-MMIO sysmembar flush
     /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
     /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
     /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
     /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
     pub fn fb_flush(&self) -> Result<(), i32> {
-        self.drain_bar1_wc();
+        self.drain_pt_writes();
         let ok = match self.flush_mode {
             fw::SysmembarFlush::XalUflush => {
                 let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
@@ -879,11 +954,84 @@ impl Ga10xMem {
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
     }
 
-    /// The BAR1 write-combined window over `[pt_wc_floor, int_top)`; `None`: the area has none.
+    /// Maps `[floor, int_top)`, which BAR1 shows at `bar1_va`, write-combined. Call this and the four below only while
+    /// nothing holds a [`PtWindow`].
+    pub fn map_pt_bar1(&mut self, floor: u64, bar1_va: u64) -> Result<(), i32> {
+        // SAFETY: `regs.0` is the GPU's live adapter handle; the adapter checks the range against the BAR.
+        match unsafe {
+            nv_rs_pci_bar1_wc_map(
+                self.regs.0,
+                floor - self.int_floor,
+                bar1_va,
+                self.int_top - floor,
+            )
+        } {
+            0 => {
+                self.pt_wc = true;
+                (self.pt_wc_floor, self.pt_wc_bar1) = (floor, bar1_va);
+                Ok(())
+            }
+            e => Err(e),
+        }
+    }
+
+    pub fn unmap_pt_bar1(&mut self) {
+        if core::mem::take(&mut self.pt_wc) {
+            // SAFETY: as in `map_pt_bar1`.
+            unsafe { nv_rs_pci_bar1_wc_unmap(self.regs.0) };
+        }
+    }
+
+    /// Maps the BAR1 window again where it was before [`Self::unmap_pt_bar1`].
+    pub fn remap_pt_bar1(&mut self) -> Result<(), i32> {
+        self.map_pt_bar1(self.pt_wc_floor, self.pt_wc_bar1)
+    }
+
+    /// From now on page tables from `window` up are reached through BAR2, which shows `[window, int_top)` at 0.
+    pub fn map_pt_bar2(&mut self, window: u64) -> Result<(), i32> {
+        self.drain_pt_writes();
+        // SAFETY: as in `map_pt_bar1`.
+        match unsafe {
+            nv_rs_pci_bar2_wc_map(self.regs.0, window - self.int_floor, self.int_top - window)
+        } {
+            0 => {
+                self.pt_bar2 = window;
+                *self.pt_last.get_mut() = PtPath::Bar2 as u8;
+                self.pt_counts = [0; 4];
+                Ok(())
+            }
+            e => Err(e),
+        }
+    }
+
+    /// Back to the paths from before [`Self::map_pt_bar2`]. No GPU access: the caller drains first if the GPU is there.
+    pub fn unmap_pt_bar2(&mut self) {
+        if core::mem::take(&mut self.pt_bar2) != 0 {
+            // SAFETY: as in `map_pt_bar1`.
+            unsafe { nv_rs_pci_bar2_wc_unmap(self.regs.0) };
+        }
+    }
+
+    pub fn pt_bar2_in_use(&self) -> bool {
+        self.pt_bar2 != 0
+    }
+
+    /// Whether page tables from `fb` up are reached through BAR1 when the BAR2 window is not in use.
+    pub fn pt_bar1_covers(&self, fb: u64) -> bool {
+        self.pt_wc && fb >= self.pt_wc_floor
+    }
+
+    /// The write-combined window for page tables: BAR2's part of the pool if it is in use, else BAR1's;
+    /// `None`: neither.
     pub fn pt_window(&self) -> Option<PtWindow> {
-        self.pt_wc.then_some(PtWindow {
+        (self.pt_wc || self.pt_bar2 != 0).then_some(PtWindow {
             pci: self.regs.0,
-            floor: self.pt_wc_floor,
+            base: self.int_floor,
+            floor: if self.pt_bar2 != 0 {
+                self.pt_bar2
+            } else {
+                self.pt_wc_floor
+            },
             top: self.int_top,
         })
     }
@@ -902,7 +1050,11 @@ impl Ga10xMem {
             }
             return;
         }
-        if self.pt_window().is_some_and(|w| w.wr64(fb, v)) {
+        if (fb & 7) == 0
+            && let Some(rel) = self.pt_wc_off(fb, 8)
+            // SAFETY: `rel` is 8-byte aligned and validated within the mapped WC window by `pt_wc_off`.
+            && unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, v) } == 0
+        {
             return;
         }
         let a = self.window(fb);
@@ -930,7 +1082,7 @@ impl Ga10xMem {
             && let Some(rel) = self.pt_wc_off(fb, 8)
         {
             let mut v = 0u64;
-            // SAFETY: `rel` is 8-byte aligned and validated within the mapped BAR1 WC PT window by `pt_wc_off`.
+            // SAFETY: `rel` is 8-byte aligned and validated within the mapped WC window by `pt_wc_off`.
             if unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, rel, &mut v) } != 0 {
                 return Err(status::INVALID_STATE);
             }
@@ -955,7 +1107,7 @@ impl Ga10xMem {
         if (fb & 7) == 0
             && let Some(rel) = self.pt_wc_off(fb, 8)
         {
-            // SAFETY: `rel` is 8-byte aligned and validated within the mapped BAR1 WC PT window by `pt_wc_off`.
+            // SAFETY: `rel` is 8-byte aligned and validated within the mapped WC window by `pt_wc_off`.
             return if unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, value) } == 0 {
                 Ok(())
             } else {
@@ -1184,17 +1336,31 @@ impl Ga10xMem {
     /// large-alignment GR global buffer (such as GB205's 50 MiB Attribute CB) to the next alignment
     /// boundary.
     #[inline(never)]
-    fn alloc_top(&mut self, size: u64, align: u64) -> Option<u64> {
+    pub fn alloc_top(&mut self, size: u64, align: u64) -> Option<u64> {
         self.alloc_inner(size, align, true)
     }
 
-    /// A zeroed 4 KiB page table inside [`Self::pt_window`], the highest free page; `None` when it is full.
+    /// A zeroed page table. With the BAR2 window in use it comes from the window (the top of the pool) while there is
+    /// room, else from below, where BAR1 or PRAMIN reaches it.
     #[inline(never)]
     pub fn alloc_pt(&mut self) -> Option<u64> {
-        if self.map.is_null() || !self.pt_wc {
+        if self.pt_bar2 == 0 {
+            return self.alloc(0x1000, 0x1000);
+        }
+        let pa = self.alloc_top(0x1000, 0x1000)?;
+        self.pt_counts[usize::from(pa < self.pt_bar2)] += 1;
+        Some(pa)
+    }
+
+    /// A zeroed 4 KiB page table for UVM inside [`Self::pt_window`], the highest free page; `None` when it is full. UVM's
+    /// writes do not follow this allocator's order between two windows, so all its tables are in one.
+    #[inline(never)]
+    pub fn alloc_uvm_pt(&mut self) -> Option<u64> {
+        let floor = self.pt_window()?.floor;
+        if self.map.is_null() {
             return None;
         }
-        let first = ((self.pt_wc_floor - self.int_floor) >> 12) as usize;
+        let first = ((floor - self.int_floor) >> 12) as usize;
         let mut end = self.int_pages;
         while end > first {
             // the pages of one bitmap word below `end`
@@ -1210,6 +1376,10 @@ impl Ga10xMem {
                 if self.fill(pa, 0, 0x1000).is_err() {
                     self.free(pa, 0x1000);
                     return None;
+                }
+                if self.pt_bar2 != 0 {
+                    self.pt_counts[0] += 1;
+                    self.pt_counts[2] += 1;
                 }
                 return Some(pa);
             }
@@ -1257,6 +1427,15 @@ impl Ga10xMem {
             let mut i = max_start - (max_start - r) % step;
             let mut res = None;
             loop {
+                let last = i + n - 1;
+                if step == 1
+                    && (last & 63) == 63
+                    && i >= 64
+                    && unsafe { *self.map.add(last / 64) } == u64::MAX
+                {
+                    i -= 64;
+                    continue;
+                }
                 match (i..i + n).rev().find(|&k| self.bit(k)) {
                     None => {
                         res = Some(i);
@@ -1306,7 +1485,7 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn retire_channel_pages(&mut self, ranges: &[(u64, u64)]) {
         if self.zero_fb && ranges.iter().any(|&(pa, len)| pa != 0 && len != 0) {
-            self.drain_bar1_wc();
+            self.drain_pt_writes();
             if self.flush_mode != fw::SysmembarFlush::XalUflush
                 || !evict_sysmem_l2(|reg| self.regs.rd(reg))
             {
@@ -1364,7 +1543,7 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
+    pub fn invalidate_wait(&self) -> Result<(), i32> {
         if crate::ga10x_gsp::poll_busy(200_000, || {
             self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
         }) {
@@ -1384,6 +1563,8 @@ impl Ga10xMem {
         } else {
             VfTlbInvalidate::VideoPdb(pdb)
         };
+        // stock calls `kbusFlush_HAL` before each `gvaspaceInvalidateTlb`
+        self.drain_pt_writes();
         command.issue(
             || self.invalidate_wait(),
             |reg, value| self.regs.wr(reg, value),
@@ -1737,12 +1918,7 @@ impl Ga10xMem {
     #[inline(never)]
     fn map_pt_wc(&mut self, floor: u64, bar1_va: u64) {
         let bytes = self.int_top - floor;
-        // SAFETY: `regs.0` is the live PCI adapter handle; the call checks the range against BAR1.
-        let rc = unsafe { nv_rs_pci_bar1_wc_map(self.regs.0, bar1_va, bytes) };
-        if rc == 0 {
-            self.pt_wc_floor = floor;
-            self.pt_wc = true;
-        }
+        let rc = self.map_pt_bar1(floor, bar1_va).err().unwrap_or(0);
         crate::ga10x_gsp::note(
             self.regs.0,
             b"BAR1 PT pool WC map (floor, bytes, rc, BAR1 offset)\0",
@@ -1940,7 +2116,7 @@ impl Ga10xMem {
             return Err(EINVAL);
         }
         for i in 0..n {
-            match self.alloc(0x1000, 0x1000) {
+            match self.alloc_pt() {
                 Some(p) => pd[i] = p,
                 None => {
                     for &p in pd[..i].iter() {
@@ -2013,7 +2189,7 @@ impl Ga10xMem {
 
     #[inline(never)]
     fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
-        let p = self.alloc(0x1000, 0x1000)?;
+        let p = self.alloc_pt()?;
         self.record_or_free_vas_page(root, p).ok()
     }
 
@@ -2201,7 +2377,7 @@ impl Ga10xMem {
     #[inline(never)]
     fn demote_2m_to_64k(&mut self, root: u64, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
-        let big_pt = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        let big_pt = self.alloc_pt().ok_or(ENOMEM)?;
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let flags = low & !0x003f_ffff_ffff_ff00u64;
@@ -3073,8 +3249,14 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
         self.try_wr64(phys, value)
     }
 
+    /// From the BAR2 window too, so that writing BAR1's tables does not need BAR1.
     fn alloc_pt_page(&mut self) -> Option<u64> {
-        self.alloc_top(0x1000, 0x1000)
+        if self.pt_bar2 == 0 {
+            return self.alloc_top(0x1000, 0x1000);
+        }
+        let pa = self.alloc_pt()?;
+        self.pt_counts[3] += 1;
+        Some(pa)
     }
 
     fn free_pt_page(&mut self, phys: u64) {
@@ -3126,6 +3308,171 @@ mod tests {
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
+    }
+
+    const FLOOR: u64 = 0x200_0000;
+    const WINDOW: u64 = 0x5c0_0000;
+    const TOP: u64 = 0x6c0_0000;
+
+    /// Runs `f` on a pool with the RTX 2080's placement, with page table accesses recorded instead of made.
+    fn with_traced_pool(bar1: bool, f: impl FnOnce(&mut Ga10xMem, &mut dyn FnMut() -> std::vec::Vec<(char, u64)>)) {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_pt_trace(on: bool);
+            fn fixture_pt_trace_take(out: *mut u64) -> u32;
+        }
+        // SAFETY: valid all-zero.
+        let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+        let mem = mem.get();
+        (mem.int_floor, mem.int_top, mem.pt_wc_floor, mem.pt_wc) = (FLOOR, TOP, FLOOR, bar1);
+        // SAFETY: flags of the single-threaded test adapter, reset below.
+        unsafe { (fixture_gsp_regs(true), fixture_pt_trace(true)) };
+        f(mem, &mut || {
+            let mut raw = [0u64; 64];
+            // SAFETY: the adapter records at most 64 accesses.
+            let n = unsafe { fixture_pt_trace_take(raw.as_mut_ptr()) } as usize;
+            raw[..n].iter().map(|e| ((e >> 56) as u8 as char, e & (u64::MAX >> 8))).collect()
+        });
+        // SAFETY: as above.
+        unsafe { (fixture_gsp_regs(false), fixture_pt_trace(false)) };
+    }
+
+    #[test]
+    fn a_window_over_part_of_the_pool_takes_only_that_part() {
+        with_traced_pool(false, |mem, _| {
+            assert_eq!(mem.pt_path(WINDOW, 8), PtPath::Pramin, "no window");
+            mem.map_pt_bar2(WINDOW).unwrap();
+            assert_eq!(mem.pt_path(WINDOW, 8), PtPath::Bar2);
+            assert_eq!(mem.pt_path(TOP - 8, 8), PtPath::Bar2);
+            assert_eq!(mem.pt_path(TOP - 8, 16), PtPath::Pramin);
+            assert_eq!(mem.pt_path(WINDOW - 0x1000, 0x1000), PtPath::Pramin);
+            mem.pt_wc = true;
+            assert_eq!(mem.pt_path(WINDOW - 0x1000, 0x2000), PtPath::Bar1, "the start decides");
+            assert_eq!(mem.pt_path(FLOOR - 8, 8), PtPath::Pramin);
+            let window = mem.pt_window().unwrap();
+            assert_eq!(window.check_range(WINDOW - 8, 1), None);
+            assert_eq!(window.check_range(WINDOW + 8, 1), Some(WINDOW - FLOOR + 8));
+        });
+    }
+
+    /// A pool above BAR1, of which BAR1 shows only the top.
+    #[test]
+    fn a_bar1_window_over_the_top_of_the_pool_is_drained_inside_itself() {
+        let win = WINDOW - FLOOR;
+        with_traced_pool(true, |mem, taken| {
+            mem.pt_wc_floor = WINDOW;
+            assert_eq!(mem.pt_path(WINDOW - 8, 8), PtPath::Pramin);
+            assert_eq!(mem.pt_path(WINDOW, 8), PtPath::Bar1);
+            let window = mem.pt_window().unwrap();
+            assert_eq!(window.check_range(WINDOW - 8, 1), None);
+            assert_eq!(window.check_range(WINDOW, 1), Some(win));
+            mem.wr64(WINDOW, 1);
+            mem.drain_pt_writes();
+            assert_eq!(taken(), [('w', win), ('r', win)]);
+            // a BAR2 window that starts higher: BAR1 keeps the part between
+            mem.map_pt_bar2(WINDOW + 0x1000).unwrap();
+            assert_eq!(taken(), [('r', win), ('m', win + 0x1000)]);
+            mem.wr64(WINDOW, 1);
+            mem.wr64(WINDOW + 0x1000, 1);
+            assert_eq!(taken(), [('r', win + 0x1000), ('w', win), ('r', win), ('w', win + 0x1000)]);
+            assert_eq!(mem.pt_window().unwrap().check_range(WINDOW, 1), None);
+        });
+    }
+
+    #[test]
+    fn a_table_lands_before_an_entry_on_another_path_points_to_it() {
+        let win = WINDOW - FLOOR;
+        with_traced_pool(true, |mem, taken| {
+            mem.wr64(WINDOW, 1);
+            mem.wr64(FLOOR + 8, 1);
+            assert_eq!(taken(), [('w', win), ('w', 8)], "one window: nothing to drain");
+            mem.map_pt_bar2(WINDOW).unwrap();
+            assert_eq!(taken(), [('r', 0), ('m', win)]);
+            mem.wr64(WINDOW + 8, 1);
+            mem.wr64(WINDOW + 16, 1);
+            mem.wr64(FLOOR + 8, 1);
+            mem.wr64(FLOOR + 16, 1);
+            assert_eq!(taken(), [('w', win + 8), ('w', win + 16), ('r', win), ('w', 8), ('w', 16)]);
+            assert!(mem.try_wr64(WINDOW, 1).is_ok());
+            assert_eq!(taken(), [('r', 0), ('w', win)]);
+            // the flush always reads through BAR2, for UVM's writes, and through BAR1 only after a write there
+            mem.drain_pt_writes();
+            assert_eq!(taken(), [('r', win)]);
+            mem.wr64(FLOOR, 1);
+            mem.drain_pt_writes();
+            assert_eq!(taken(), [('r', win), ('w', 0), ('r', 0), ('r', win)]);
+            // a TLB invalidate must not overtake the entries it is for
+            mem.wr64(WINDOW, 1);
+            mem.tlb_invalidate(0).unwrap();
+            assert_eq!(taken(), [('w', win), ('r', win), ('W', u64::from(fw::VF_MMU_INVALIDATE))]);
+            mem.unmap_pt_bar2();
+            mem.wr64(WINDOW, 1);
+            assert_eq!(taken(), [('u', 0), ('w', win)]);
+        });
+        // no BAR1 window: the tables below go through PRAMIN
+        with_traced_pool(false, |mem, taken| {
+            mem.map_pt_bar2(WINDOW).unwrap();
+            mem.wr64(WINDOW, 1);
+            mem.wr64(FLOOR, 1);
+            mem.wr64(WINDOW, 1);
+            let pramin = u64::from(PRAMIN);
+            assert_eq!(
+                taken(),
+                [('m', win), ('w', win), ('r', win), ('W', pramin), ('W', pramin + 4), ('R', pramin), ('w', win)]
+            );
+        });
+    }
+
+    #[test]
+    fn page_tables_fill_the_bar2_window_first_and_uvm_stays_in_it() {
+        use crate::bar1_dynamic_hw::DynBar1Io;
+        use crate::ga10x::{get, with_test_control_gpu};
+        let gpu = 0x7777_0043;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            with_test_control_gpu(gpu, gsp, || {
+                let g = get(gpu).expect("test gpu");
+                // SAFETY: the fixture's handle is owned here until the close below.
+                let pci = unsafe { fixture_pci_create() };
+                g.sys.open(pci, 0x1000).unwrap();
+                g.mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut g.sys, 1 << 20).unwrap();
+                let (floor, top) = (g.mem.int_floor, g.mem.int_top);
+                let window = top - (100 << 12);
+                assert_eq!(g.mem.alloc_pt(), Some(floor), "no window: first fit as before");
+                // set by hand: this pool is in system memory
+                g.mem.pt_bar2 = window;
+                for i in 1..=98 {
+                    assert_eq!(g.mem.alloc_pt(), Some(top - (i << 12)));
+                }
+                g.mem.free(top - 0x5000, 0x1000);
+                assert_eq!(g.mem.alloc_pt(), Some(top - 0x5000), "the highest free page");
+                let uvm = |g: &mut crate::ga10x::Ga10xGpu| {
+                    let used = g.mem.int_used;
+                    let pa = crate::gsp_route::uvm_pt_alloc(gpu, false).map(|(pa, ..)| pa);
+                    (pa, g.mem.int_used - used)
+                };
+                assert_eq!(uvm(g), (Some(window + 0x1000), 0x1000));
+                assert_eq!(uvm(g), (Some(window), 0x1000));
+                g.mem.int_peak = g.mem.int_used;
+                assert_eq!(uvm(g), (None, 0), "the window is full: system memory");
+                assert_eq!(g.mem.int_peak, g.mem.int_used, "nothing allocated and zeroed for it");
+                assert_eq!(g.mem.alloc_pt(), Some(window - 0x1000));
+                assert_eq!(g.mem.pt_counts, [101, 1, 2, 0]);
+                // dynamic BAR1's tables: in the window while it has room, then below it, counted either way
+                g.mem.free(window + 0x3000, 0x1000);
+                assert_eq!(g.mem.alloc_pt_page(), Some(window + 0x3000));
+                assert_eq!(g.mem.alloc_pt_page(), Some(window - 0x2000));
+                assert_eq!(g.mem.pt_counts, [102, 2, 2, 2]);
+                g.mem.pt_bar2 = 0;
+                g.mem.free(top - 0x1000, 0x1000);
+                assert_eq!(g.mem.alloc_pt_page(), Some(top - 0x1000), "no window: the top as before");
+                assert_eq!(g.mem.pt_counts, [102, 2, 2, 2]);
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+                // SAFETY: the pool is gone and the handle is still owned here.
+                assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            });
+        });
     }
 
     #[test]
@@ -3197,19 +3544,19 @@ mod tests {
         mem.free(buf, 0x2000);
 
         // Page tables come from the window only, from its top down, zeroed, until it is full.
-        assert_eq!(mem.alloc_pt(), None);
+        assert_eq!(mem.alloc_uvm_pt(), None);
         let (free, top) = (mem.int_used, mem.int_top);
         mem.pt_wc = true;
         mem.pt_wc_floor = top - (70 << 12);
         mem.fill(top - 0x1000, u32::MAX, 0x1000).unwrap();
         for i in 1..=70u64 {
-            let page = mem.alloc_pt().expect("a page in the window");
+            let page = mem.alloc_uvm_pt().expect("a page in the window");
             assert_eq!(page, top - (i << 12));
             assert_eq!(mem.rd32(page + 0xffc), 0);
         }
-        assert_eq!(mem.alloc_pt(), None);
+        assert_eq!(mem.alloc_uvm_pt(), None);
         mem.free(top - 0x5000, 0x1000);
-        assert_eq!(mem.alloc_pt(), Some(top - 0x5000));
+        assert_eq!(mem.alloc_uvm_pt(), Some(top - 0x5000));
         mem.free(top - (70 << 12), 70 << 12);
         assert_eq!(mem.int_used, free);
         mem.pt_wc = false;

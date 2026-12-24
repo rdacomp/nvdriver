@@ -208,6 +208,9 @@ u64 fixture_ga10x_error_code(void)
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
+static u32 gsp_bar2_window;
+void fixture_gsp_bar2_window(u32 mode) { gsp_bar2_window = mode; }
+u32 nv_rs_gsp_bar2_window_param(void) { return gsp_bar2_window; }
 u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
@@ -758,18 +761,45 @@ UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
+// Page table accesses in order while the trace is on, as `kind << 56 | offset`: 'r' and 'w' through the write-combined
+// window, 'R' and 'W' through PRAMIN, 'm' and 'u' the BAR2 mapping. Off, the write-combined ones abort.
+static bool pt_trace_on;
+static u32 pt_trace_count;
+static u64 pt_trace[64];
+void fixture_pt_trace(bool on) { pt_trace_on = on; pt_trace_count = 0; }
+u32 fixture_pt_trace_take(u64 *out)
+{
+    u32 n = pt_trace_count;
+    for (u32 i = 0; i < n; i++)
+        out[i] = pt_trace[i];
+    pt_trace_count = 0;
+    return n;
+}
+static void pt_trace_add(char kind, u64 offset)
+{
+    if (!pt_trace_on || pt_trace_count == sizeof(pt_trace) / sizeof(*pt_trace)) {
+        fprintf(stderr, "unexpected page table access %c\n", kind);
+        abort();
+    }
+    pt_trace[pt_trace_count++] = (u64)kind << 56 | offset;
+}
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 offset, u64 *value) { (void)pci; pt_trace_add('r', offset); *value = 0; return 0; }
+int nv_rs_pci_bar1_wc_write64(void *pci, u64 offset, u64 value) { (void)pci; (void)value; pt_trace_add('w', offset); return 0; }
+int nv_rs_pci_bar2_wc_map(void *pci, u64 start, u64 bytes) { (void)pci; (void)bytes; pt_trace_add('m', start); return 0; }
+void nv_rs_pci_bar2_wc_unmap(void *pci) { (void)pci; pt_trace_add('u', 0); }
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_map, void *, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64_batch, void *, u64, const u64 *, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_zero64_batch, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar2_map, void *, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar2_unmap, void *)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
@@ -822,6 +852,8 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
     }
+    if (pt_trace_on && offset >> 20 == 7)
+        pt_trace_add('R', offset);
     *value = *gsp_reg(offset);
     return 0;
 }
@@ -830,6 +862,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (pci)
         abort();
     if (gsp_regs_on) {
+        if (pt_trace_on && (offset >> 20 == 7 || offset == 0x00b830b0u)) /* PRAMIN and the TLB invalidate */
+            pt_trace_add('W', offset);
         if (offset == 0x00070000u)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)

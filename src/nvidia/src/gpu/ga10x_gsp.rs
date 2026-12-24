@@ -1039,6 +1039,9 @@ pub enum VfTlbInvalidate {
     SysmemPdb(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
+    /// Stock leaves out the BAR1 downgrade's SYSMEMBAR and ACK for BAR2 (`kgmmuInvalidateTlb_GM107`,
+    /// kern_gmmu_gm107.c:226-236).
+    TuringBar2(u64),
 }
 
 impl VfTlbInvalidate {
@@ -1065,6 +1068,7 @@ impl VfTlbInvalidate {
             Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
+            Self::TuringBar2(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY),
         };
         wait()?;
         if let Some(pdb) = pdb {
