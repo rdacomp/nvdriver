@@ -924,6 +924,27 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
 - **Status:** open.
 
+## InfoROM
+
+### SD-97: the Pascal `RI` InfoROM mount has no SPI object, and refuses some states that stock may accept
+
+- **Stock:** 580.178.04 `_nv037083rm` answers `NOT_SUPPORTED` (0x56) and mounts nothing when `inforom+0x670` is clear or
+  the Spi object (`+0x200`) gives no device. `_nv037150rm` sets the flag and `_nv051519rm` constructs the device at
+  adapter bring-up; an allocation or a construction can fail there. `_nv051772rm` refuses while a reset-in-progress flag is set
+  (`gpu+0x917`, `+0x918`, `+0x926`). When `NV_PMC_BOOT_1` bits 17:16 are 1, `_nv031028rm` reads a VF register to decide.
+  A `0xbad` read of `NV_PMC_BOOT_1` is only logged. The PROM reads toggle bit 0 of `0xe208`.
+- **nvdriver:** reads the PROM window without an SPI object, so the flag and the device count as present
+  (`Gates { spi_flag: true, spi_device: true }`) and their allocation or construction can't fail. The input that depends
+  on the board, the DCB version (0x40 or higher), is checked. The reset flags have no counterpart. The mount is refused
+  when bits 17:16 are 1, when `NV_PMC_BOOT_1` is a PRI fault, and when the DCB pointer or version is absent, out of
+  range or a PRI fault. `0xe208` is only read.
+- **Why:** there is no such object, and this driver does no such reset. Where stock's answer is not known, no mount is
+  the safe answer: the three controls then answer as on a board without an `RI` record.
+- **Stock's likely reason:** guess: stock shares one SPI device object with the firmware update path, which also writes.
+- **Suspect it when:** stock reports no InfoROM on a Pascal board and nvdriver reports one, or the other way round.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`mount_ri_block_fs`), `src/nvidia/src/gpu/inforom_locate.rs` (`admits_mount`).
+- **Status:** open.
+
 ## VBIOS BIT token admission
 
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
