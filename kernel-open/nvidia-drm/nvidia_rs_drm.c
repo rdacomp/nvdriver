@@ -5174,6 +5174,9 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
 	dev->mode_config.preferred_depth = 24;
+	/* As stock (580.178.04 nvidia-drm-drv.c, nv_drm_init_mode_config). Before Linux 6.4 it also makes the console draw
+	 * into a copy and map the video memory only to update it, which nv_rs_drm_detach_kms() relies on. */
+	dev->mode_config.prefer_shadow = 1;
 	dev->mode_config.async_page_flip = true;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0) && !NV_RS_RHEL_RELEASE_GE(9, 8)
 	dev->mode_config.allow_fb_modifiers = true;
@@ -5546,9 +5549,9 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 			nv_gem->kms_disowned = true;
 		} else {
 			/* no new one starts: nv_rs_gem_vmap() finds no device */
-			if (!wait_var_event_timeout(&nv_gem->console_vmaps, !atomic_read(&nv_gem->console_vmaps),
-						    5 * HZ))
-				pr_err("nvidia_rs_drm: console buffer still mapped 5 s after the GPU's removal\n");
+			while (!wait_var_event_timeout(&nv_gem->console_vmaps, !atomic_read(&nv_gem->console_vmaps),
+						       5 * HZ))
+				pr_err("nvidia_rs_drm: the GPU's removal waits for a console draw\n");
 			nv_rs_gem_release_kms(nv_gem, kms);
 		}
 		list_del_init(&nv_gem->dev_link);

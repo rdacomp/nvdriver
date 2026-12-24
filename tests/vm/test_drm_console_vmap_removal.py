@@ -30,9 +30,9 @@ HARNESS = r"""
 #define wait_event(wq, cond) (void)(cond)
 #define complete_all(c) (void)(c)
 #define list_del_init(l) (void)(l)
-/* the draw that is running ends while the removal waits */
+/* the draw that is running ends only during the second wait */
 #define wait_var_event_timeout(var, cond, t) \
-    ({ if (!(cond) && drawing) { drawing = false; nv_rs_gem_vunmap(&the_object->base, &draw_map); } (cond); })
+    ({ if (!(cond) && ++waits == 2 && drawing) { drawing = false; nv_rs_gem_vunmap(&the_object->base, &draw_map); } (cond); })
 typedef struct { int counter; } atomic_t;
 static void atomic_inc(atomic_t *a) { a->counter++; }
 static int atomic_read(atomic_t *a) { return a->counter; }
@@ -54,9 +54,10 @@ struct nv_rs_gem_object {
 static struct nv_rs_gem_object *the_object;
 static struct iosys_map draw_map;
 static bool drawing;
-static int nv_rs_kms_srcu, errors, wakes, freed_while_mapped;
+static int nv_rs_kms_srcu, errors, waits, wakes, freed_while_mapped;
 static char window[16];
 static void wake_up_var(void *v) { (void)v; wakes++; }
+#define nv_rs_kms_pages_prot(mem, prot) (prot)
 static void *vmap(void **p, int n, int f, int prot) { (void)n; (void)f; (void)prot; return p; }
 static int nv_rs_kms_mem_kernel_map(struct nv_rs_drm_device *d, struct nv_rs_kms_memory *m) { (void)d; m->kmap_addr = window; return 0; }
 static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *d) { (void)d; }
@@ -85,7 +86,7 @@ int main(void) {
     CHECK(gem.console_vmaps.counter == 1 && wakes == 0);
     drawing = true;
     nv_rs_drm_detach_kms(&dev);
-    CHECK(!drawing && wakes == 1 && errors == 0);
+    CHECK(!drawing && waits == 2 && wakes == 1 && errors == 1);
     CHECK(freed_while_mapped == 0 && !gem.kms_mem && !dev.kms_dev);
     /* system memory is not counted */
     void *pages[1]; struct nv_rs_kms_memory sys = { .pages = pages, .page_count = 1 };
