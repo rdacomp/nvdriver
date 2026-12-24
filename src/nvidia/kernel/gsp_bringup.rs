@@ -3265,6 +3265,10 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
         let r = crate::ga10x::end(gpu_id, removing);
         // A hibernated card may come back from another OS, a D3cold one with VRAM lost.
         unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+        if r.is_ok() {
+            // SAFETY: `_node_guard` holds `nv_rs_rmapi_node_lock`; the session is gone with GSP-RM stopped.
+            unsafe { crate::rmapi_node::ga10x_return_lent_video(gpu_id) };
+        }
         crate::gsp_route::forget_gpu(gpu_id, None);
         r.err().unwrap_or(0)
     };

@@ -2787,7 +2787,7 @@ pub(crate) fn gr_object_alloc(
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let Some(a) = g.mem.alloc(ctx[k], 0x1000) else {
+            let Some(a) = g.mem.alloc_ctx(ctx[k], 0x1000) else {
                 for (a, sz) in pa.into_iter().zip(ctx) {
                     if a != 0 {
                         g.mem.free(a, sz);
@@ -3059,7 +3059,7 @@ pub(crate) fn media_object_alloc(
             let ch = &g.objs.chan[c];
             (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size)
         } else {
-            let Some(pa) = g.mem.alloc(sz, 0x1000) else {
+            let Some(pa) = g.mem.alloc_ctx(sz, 0x1000) else {
                 return Ok(ST_NO_MEMORY);
             };
             let mut va = 0u64;
