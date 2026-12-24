@@ -369,3 +369,19 @@ fn ga102_bar1_root_rejects_all_ones_in_either_word() {
     assert!(ga102().root_entry_readable(OLD));
     assert!(Bar1Invalidate::AllPdbs.root_entry_readable(u64::MAX));
 }
+
+#[test]
+fn turing_bar2_invalidate_is_hub_only_without_the_bar1_barrier() {
+    let mut writes = Vec::new();
+    super::VfTlbInvalidate::TuringBar2(ROOT)
+        .issue(|| Ok::<(), i32>(()), |reg, value| writes.push((reg, value)))
+        .unwrap();
+    assert_eq!(
+        writes,
+        [
+            (0xb8_30a0, 0x02f1_cac0),
+            (0xb8_30a4, 0),
+            (INVALIDATE, 0x8000_0005)
+        ]
+    );
+}
