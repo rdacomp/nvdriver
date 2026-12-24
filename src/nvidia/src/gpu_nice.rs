@@ -1956,11 +1956,12 @@ impl GpuNiceTable {
         }
     }
 
-    /// Updates a channel's observed preemption modes after a userspace `0x2080_1210` succeeds.
+    /// Updates the observed preemption modes after a userspace `0x2080_1210` succeeds. `handle` names a
+    /// channel, or a group (as CUDA sends it) and then all its channels.
     pub fn observe_channel_preempt_ioctl(
         &mut self,
         client: u32,
-        channel_handle: u32,
+        handle: u32,
         gfx: Option<GfxPreemptMode>,
         compute: Option<ComputePreemptMode>,
     ) {
@@ -1968,7 +1969,8 @@ impl GpuNiceTable {
         while i < MAX_TRACKED_CHANNELS {
             if self.channels[i].active
                 && self.channels[i].client == client
-                && self.channels[i].channel_handle == channel_handle
+                && (self.channels[i].channel_handle == handle
+                    || self.channels[i].tsg_handle == handle)
             {
                 self.channels[i].has_gr_object = true;
                 if let Some(g) = gfx {
@@ -1979,7 +1981,6 @@ impl GpuNiceTable {
                     self.channels[i].applied_compute = Some(c);
                     self.channels[i].compute_unknown = false;
                 }
-                return;
             }
             i += 1;
         }
@@ -3460,42 +3461,39 @@ impl GpuNiceTable {
                             if rep_policy.is_none() {
                                 rep_policy = Some(self.compute_tsg_policy(pe, &self.tsgs[t]));
                             }
-                            if self.tsgs[t].channel_preempt_supported {
-                                let mut c = 0usize;
-                                while c < MAX_TRACKED_CHANNELS {
-                                    let ch = &self.channels[c];
-                                    if ch.active
-                                        && ch.client == self.tsgs[t].client
-                                        && ch.tsg_handle == self.tsgs[t].handle
-                                        && (self.tsgs[t].engine_kind == EngineKind::Graphics
-                                            || ch.has_gr_object)
-                                    {
-                                        let ch_gfx = ch.applied_gfx.unwrap_or(GfxPreemptMode::Wfi);
-                                        let ch_compute =
-                                            ch.applied_compute.unwrap_or(ComputePreemptMode::Wfi);
-                                        applied_preempt = Some(match applied_preempt {
-                                            None => PreemptionHint {
-                                                gfx: ch_gfx,
-                                                compute: ch_compute,
+                            let mut c = 0usize;
+                            while c < MAX_TRACKED_CHANNELS {
+                                let ch = &self.channels[c];
+                                if ch.active
+                                    && ch.client == self.tsgs[t].client
+                                    && ch.tsg_handle == self.tsgs[t].handle
+                                    && (self.tsgs[t].engine_kind == EngineKind::Graphics
+                                        || ch.has_gr_object)
+                                {
+                                    let ch_gfx = ch.applied_gfx.unwrap_or(GfxPreemptMode::Wfi);
+                                    let ch_compute =
+                                        ch.applied_compute.unwrap_or(ComputePreemptMode::Wfi);
+                                    applied_preempt = Some(match applied_preempt {
+                                        None => PreemptionHint {
+                                            gfx: ch_gfx,
+                                            compute: ch_compute,
+                                        },
+                                        Some(cur) => PreemptionHint {
+                                            gfx: if (cur.gfx as u32) <= (ch_gfx as u32) {
+                                                cur.gfx
+                                            } else {
+                                                ch_gfx
                                             },
-                                            Some(cur) => PreemptionHint {
-                                                gfx: if (cur.gfx as u32) <= (ch_gfx as u32) {
-                                                    cur.gfx
-                                                } else {
-                                                    ch_gfx
-                                                },
-                                                compute: if (cur.compute as u32)
-                                                    <= (ch_compute as u32)
-                                                {
-                                                    cur.compute
-                                                } else {
-                                                    ch_compute
-                                                },
+                                            compute: if (cur.compute as u32) <= (ch_compute as u32)
+                                            {
+                                                cur.compute
+                                            } else {
+                                                ch_compute
                                             },
-                                        });
-                                    }
-                                    c += 1;
+                                        },
+                                    });
                                 }
+                                c += 1;
                             }
                             interleave_fallback |= self.tsgs[t].interleave_fallback;
                             match self.tsgs[t].engine_kind {
@@ -6086,6 +6084,41 @@ mod tests {
                 assert!(retry.preempt_now && retry.preempt_wait);
             }
         }
+    }
+
+    #[test]
+    fn group_preempt_ioctl_reaches_every_channel_and_the_summary() {
+        const CLIENT: u32 = 0xc1d0_007e;
+        let mut tbl = GpuNiceTable::new();
+        tbl.register_tsg(
+            77, 770, 1000, b"python3", false, 0, 1, CLIENT, 0x12, 0x20, 1,
+        )
+        .unwrap();
+        tbl.set_tsg_channel_preempt_supported(CLIENT, 0x12, false);
+        for channel in [0x19, 0x1f] {
+            let _ = tbl.attach_channel(CLIENT, 0x12, channel, true).unwrap();
+        }
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt,
+            PreemptionHint::WFI
+        );
+        tbl.observe_channel_preempt_ioctl(CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt.compute,
+            ComputePreemptMode::Cilp
+        );
+        // A request for one channel leaves the other alone; the summary shows the weakest mode.
+        tbl.observe_channel_preempt_ioctl(CLIENT, 0x1f, None, Some(ComputePreemptMode::Cta));
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt.compute,
+            ComputePreemptMode::Cta
+        );
+        assert_eq!(
+            tbl.channel_preempt_state(CLIENT, 0x19)
+                .unwrap()
+                .applied_compute,
+            Some(ComputePreemptMode::Cilp)
+        );
     }
 
     #[test]
