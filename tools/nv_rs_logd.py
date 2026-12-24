@@ -190,6 +190,8 @@ def compress(path):
             with open(path, "rb") as src, gzip.open(tmp, "wb") as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
         os.chmod(tmp, FILE_MODE)
+        age = os.stat(path)
+        os.utime(tmp, ns=(age.st_atime_ns, age.st_mtime_ns))  # the budget deletes the oldest first
         os.replace(tmp, final)
     except Exception:
         try:
@@ -365,15 +367,17 @@ class Gpu:
             off = ring_off + size
             if cap <= 0:
                 continue
-            if lost > self.lost.get(name, lost):
-                notes.append(f"{name} # {lost - self.lost[name]} qwords lost: GSP-RM overwrote them before the driver copied them")
-            self.lost[name] = lost
+            known, self.lost[name] = self.lost.get(name, lost), lost
             if not put:
                 continue
             last = ring_off + g.slot(put - 1, cap)  # the newest record's timestamp
             anchor = self.pread(8, last)
             cur = self.cursor(name, ring_off, size, put)
             seen = cur.seen
+            if not seen and (name in self.state or name in self.saved) and name not in self.held:
+                known = 0  # GSP-RM booted again: the driver counts from 0 again
+            if lost > known:
+                notes.append(f"{name} # {lost - known} qwords lost: GSP-RM overwrote them before the driver copied them")
             floor = max(0, put - cap)
             lo = max(floor, seen - LOOKBACK)
             if put <= max(seen, floor):

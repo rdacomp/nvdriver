@@ -300,8 +300,27 @@ class Drain(unittest.TestCase):
         self.assertTrue(any("overwritten" in n for n in notes), notes)
         self.assertTrue(any("5 qwords lost" in n for n in notes), notes)
         self.assertEqual([(ts, s, a) for _, ts, s, a in recs], packed.written[-len(recs):])
-        gpu.close()
+        gpu.save_state()
+        # the driver counts from 0 again after a boot, whichever count is higher; also for a daemon started later
+        for count, restarted in ((8, gpu), (3, self.gpu())):
+            packed.restart()
+            packed.record(0x3000, [count])
+            packed.lost = count
+            write_stream(self.path, [packed])
+            _, notes = parsed(restarted.poll())
+            self.assertTrue(any(f"{count} qwords lost" in n for n in notes), notes)
+            restarted.save_state()
+            restarted.close()
 
+    def test_a_ring_that_lost_everything_is_reported(self):
+        packed, _ = self.rings()
+        packed.put = packed.lost = 61
+        packed.poison(0, 61)
+        write_stream(self.path, [packed])
+        gpu = self.gpu()
+        notes = [n for _ in range(2) for n in parsed(gpu.poll())[1]]  # the newest record gets a second read
+        self.assertTrue(any("qwords 0..61 not decoded" in n for n in notes), notes)
+        gpu.close()
 
     def test_records_below_a_poison_gap_are_kept(self):
         for packed, n_below in ((True, 20), (False, 20), (True, 0), (False, 0)):
@@ -533,12 +552,14 @@ class RotationBudget(unittest.TestCase):
             for p in (src, tmp):
                 with open(p, "w") as f:
                     f.write("hello\n")
+            os.utime(src, (1000, 1000))
             # the listing order that names the segment first
             listing = [(root, [], [os.path.basename(src), os.path.basename(tmp)])]
             with unittest.mock.patch.object(d.os, "walk", return_value=listing):
                 d.finish_leftovers(root)
             (done,) = os.listdir(root)
             self.assertEqual(list(tl.open_text(os.path.join(root, done))), ["hello"])
+            self.assertEqual(os.stat(os.path.join(root, done)).st_mtime, 1000)  # the budget goes by age
 
     def test_compress_hides_the_archive_until_it_is_complete(self):
         saved = d.ZSTD

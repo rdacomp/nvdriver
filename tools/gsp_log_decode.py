@@ -222,7 +222,7 @@ class RingCursor:
         A walk that stops early, at slots the driver filled with LOG_LOST_POISON for records GSP-RM overwrote
         before it copied them, resumes below the poison (their lower edge was an earlier `put`, so a record
         boundary) and below a packed record that lost arguments; the (lo, hi) qword spans it could not decode are
-        returned, except the ring's oldest edge when no record is known to begin there (its overwritten tail, or a start after losses)."""
+        returned, except an unmarked rest at the ring's oldest edge when no record is known to begin there."""
         if put < self.seen:  # the ring started over (GSP-RM booted again)
             self.seen = 0
         stop = max(self.seen, floor)
@@ -245,7 +245,7 @@ class RingCursor:
             hi = end
         if hi > stop:
             spans.append((stop, hi))
-        if spans and spans[-1][0] == stop and start is None:
+        if spans and spans[-1][0] == stop and start is None and LOG_LOST_POISON not in map(q, range(*spans[-1])):
             spans.pop()
         if not packed:
             for _, _, site, args in recs:
