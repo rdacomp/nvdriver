@@ -25,8 +25,8 @@
 # Exit status: 0 the reload completed. A failure before the teardown changes nothing and exits 1. A failure after it
 # restores the removed modules and exits 1 when the stack (and a display manager that was running) is back, 2 when the
 # stack is incomplete, 3 when the stack is back but the display manager did not start; the installed module files are
-# put back too. A completed load whose display manager does not start exits 3 as well, with the new files installed, and
-# one after which udev's exec queue could not be restarted exits 4: no device event is handled until it runs again.
+# put back too. A completed load whose display manager does not start exits 3 as well, with the new files installed.
+# 4 instead of 0 or 1: the same, but udev's exec queue could not be restarted; no device event is handled until it runs.
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -565,7 +565,7 @@ unload_core() {
 # finish_recovery FAILED: restarts the display manager only on a complete stack, and says what was restored. The reload
 # failed either way; the exit status tells the operator what is left: 1 the stack and the display manager are back
 # (or the display manager was not running), 2 the stack is incomplete, 3 the stack is back but the display manager
-# did not start.
+# did not start, 4 as 1, but udev's queue is still stopped.
 finish_recovery() {
     if [ "$1" -eq 1 ]; then
         echo "  not restarting ${DM_SERVICE}: the stack is incomplete; boot the stock entry" >&2
@@ -583,6 +583,7 @@ finish_recovery() {
         fi
         echo "  ${DM_SERVICE} restarted" >&2
     fi
+    start_udev_queue || exit 4
     exit 1
 }
 
@@ -621,16 +622,18 @@ rollback_stage2_from_installed() {
     fi
 }
 
-load_core() { # load_core KO
+load_core() { # load_core KO [SWITCH...]
     # uvm_sysfs_compat: libcuda checks /sys/module/nvidia_uvm/initstate before it opens /dev/nvidia-uvm and otherwise
     # asks nvidia-modprobe -u for the stock module (masked in step 3): without it cuInit fails with 999
-    insmod "$1" \
+    local ko="$1"
+    shift
+    insmod "${ko}" \
         compat_chardev_major=1 \
         uvm_sysfs_compat=1 \
         pci_target="${PCI_BDF}" \
         runtime_engines=1 \
         "${RELEASE_ARGS[@]}" \
-        "${EXTRA_ARGS[@]}" \
+        "$@" \
         "${SAVED_DEVFILE_ARGS[@]}"
 }
 
@@ -652,7 +655,8 @@ post_load_failed() { # post_load_failed REASON: exits 1
     fi
     if [ ! -e /sys/module/nvidia_rs ]; then
         echo "error: ${reason}; loading the nvidia_rs that was installed before" >&2
-        if [ ! -f "${STAGE}/installed-nvidia_rs.ko" ] || ! load_core "${STAGE}/installed-nvidia_rs.ko"; then
+        if [ ! -f "${STAGE}/installed-nvidia_rs.ko" ] \
+            || ! load_core "${STAGE}/installed-nvidia_rs.ko" "${LIVE_EXTRA_ARGS[@]}"; then
             echo "error: nvidia_rs is not loaded, so no module can be restored" >&2
             finish_recovery 1
         fi
@@ -693,6 +697,14 @@ done
 REMOVED_MODS=()
 UNBOUND_NVIDIA_RS=0
 SAVED_MODESET_ARGS=()
+# the diagnostic switches the running core has, for a restore of the core that was installed
+LIVE_EXTRA_ARGS=()
+for _allowed in "${RS_EXTRA_ALLOWED[@]}"; do
+    _name="${_allowed%%=*}"
+    if _value="$(cat "/sys/module/nvidia_rs/parameters/${_name}" 2>/dev/null)"; then
+        LIVE_EXTRA_ARGS+=("${_name}=${_value}")
+    fi
+done
 if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
     case "$(cat /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat 2>/dev/null || true)" in
         Y|y|1) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=1") ;;
@@ -727,7 +739,7 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-load_core "${RS_KO}" || post_load_failed "loading nvidia_rs failed"
+load_core "${RS_KO}" "${EXTRA_ARGS[@]}" || post_load_failed "loading nvidia_rs failed"
 
 bind_nvidia_rs || post_load_failed "binding ${PCI_BDF} to nvidia_rs failed"
 
