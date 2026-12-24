@@ -642,8 +642,9 @@ a new entry starts at SD-26.
 - **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
   `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`). It starts
   over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now. A new log
-  that has already lapped that qword at the first look cannot be told from the old one going on: the mirror then
-  keeps what is left of the old log below the new one.
+  that has already lapped that qword at the first look cannot be told from the old one going on, and neither can one
+  after a drain whose second read of `put` failed, because that drain marked the qword as lost. The mirror then keeps
+  what is left of the old log below the new one, and the old loss count.
 - **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
 - **Status:** open.
