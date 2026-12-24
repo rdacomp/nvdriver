@@ -367,6 +367,31 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
+### SD-3: KMS memory gets BAR1 on first CPU use and keeps it until free
+- **Stock:** nvidia-drm maps dumb buffers up front at creation (`nv_drm_dumb_create`: "Always map dumb buffer
+  memory up front", `nvidia-drm-gem-nvkms-memory.c:491-498`); other NVKMS memory is CPU-mapped through `mapMemory`
+  when a mapping is requested and unmapped with it.
+- **nvdriver:** dumb buffers as stock, with system memory as the fallback when BAR1 is full. Other memory takes no BAR1
+  in `kms_alloc_memory` or at import: `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap, vmap or prime fence
+  context. Either mapping stays until the memory is freed.
+- **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
+  arena with the greeter's buffers.
+- **Stock's likely reason (guess):** an up-front dumb-buffer map turns mmap failure into creation failure, which
+  userspace handles better than a failing mmap.
+- **Suspect it when:** an mmap/vmap of a DRM buffer fails with -ENOMEM (`kms_map_bar1: ... no BAR1 mapping`);
+  arena use grows with buffers that were once CPU-mapped.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_map_bar1`), `kernel-open/nvidia-drm/nvidia_rs_drm.c`
+  (`nv_rs_kms_mem_bar1`).
+- **Status:** open; planned: unmap with the last CPU mapping.
+
+### SD-6: block-linear KMS memory carries a kind hint
+- **Stock:** `nvKmsKapiAllocateVideoMemory` (`nvkms-kapi.c:761-837`) sends no PTE kind; RM picks it from the attr bits.
+- **nvdriver:** passes `caps.generic_page_kind` for block-linear allocations.
+- **Why:** kept from before the request was aligned with stock; not re-derived.
+- **Suspect it when:** block-linear or compressed surfaces show corruption or fail to allocate.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `req_pte_kind`).
+- **Status:** open, to be checked against REA.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -976,6 +1001,33 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: one import serves every later use of the surface.
 - **Suspect it when:** `ENABLE_VBLANK_SEM_CONTROL` fails on a surface that was registered without an error.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (comment `stock divergence SD-99`).
+- **Status:** open.
+
+### SD-9: OR pixel depth follows the surface at modeset time
+- **Stock:** derives the output depth from the dpy colour attributes (`nvkms-modeset.c:1570`, `:2986`), independent of the framebuffer format.
+- **nvdriver:** uses the surface depth at modeset; a later format-only flip keeps it.
+- **Suspect it when:** colour banding or wrong depth after switching between 8- and 10-bit surfaces.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose"); `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_crtc_atomic_check_kms` validates the new format only on a modeset).
+- **Status:** open.
+
+### SD-23: a sysmem DRM framebuffer gets a ContextDma attempt instead of no NVKMS surface
+- **Stock:** `nv_drm_framebuffer_init` (`nvidia-drm-fb.c:167,236`, 620.85.02) creates no NVKMS surface
+  (`pSurface = NULL`) when a plane's memory is not vidmem and the device has video memory. ADDFB2 still
+  succeeds; the plane check (`nvidia-drm-crtc.c:1241`, cursor `:317`) returns -EINVAL on commit.
+- **nvdriver:** ADDFB2 calls `prepare_scanout`, which tries an NV01_CONTEXT_DMA over the sysmem and binds it.
+  If that bind fails, or sysmem is missing an RM handle, slot, or confirmed ContextDma cleanup, the memory
+  is marked `no_scanout` and ADDFB2 still succeeds; the plane check returns -EINVAL. The user-visible
+  result matches stock. Our own forced-sysmem fbdev fallback buffers rely on the same path to scan out
+  when they are DMA-contiguous; stock would refuse them.
+- **Why:** the fbdev console fallback (fbdev=1 without vidmem) needs sysmem scanout.
+- **Stock's likely reason (guess):** a pre-C9 ContextDma is base plus limit, so display cannot reach
+  non-contiguous sysmem; stock does not try.
+- **Suspect it when:** dmesg shows `no sysmem pages`, `sysmem ContextDma alloc/bind failed; not scannable`,
+  `sysmem missing scanout prerequisites; not scannable`, or `fb N memory cannot be scanned out` for a
+  client that rendered without a modifier (e.g. `kmscube -A` without `-m`; NVIDIA GBM places linear
+  surfaces in PCI memory, stock as well). That client also fails on stock.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_prepare_scanout`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`).
 - **Status:** open.
 
 ## DRM

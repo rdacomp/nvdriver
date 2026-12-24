@@ -44,6 +44,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/wait_bit.h>
 
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
 #include <linux/aperture.h>
@@ -498,6 +499,8 @@ struct nv_rs_gem_object {
 	bool kms_disowned;
 	/* NVKMS memory backing */
 	struct nv_rs_kms_memory *kms_mem;
+	/* Kernel mappings of an in-kernel client's video memory in use (nv_rs_gem_vmap); the removal waits for them. */
+	atomic_t console_vmaps;
 	struct nv_rs_kms_bar1_revoker bar1_revoker;
 	bool bar1_revoker_attached;
 	void __iomem *prime_bar1_io;
@@ -709,6 +712,47 @@ static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
 		iounmap(io);
 }
 
+/* Vidmem has no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset).
+ * The mapping stays until free (stock divergence SD-3). The caller may already be inside
+ * a KMS section; a nested srcu_read_lock is valid. */
+static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_kms_device *kms;
+	int idx;
+	int rc;
+
+	if (!nv_dev || !mem)
+		return -ENODEV;
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	if (!kms || !nv_kms.map_bar1) {
+		nv_rs_kms_exit(idx);
+		return -ENODEV;
+	}
+	rc = nv_kms.map_bar1(kms, mem);
+	nv_rs_kms_exit(idx);
+	return rc;
+}
+
+/* Map BAR1 and cache the kernel ioremap. In-kernel clients need this before
+ * accepting vidmem; later vmap reuses kmap_addr. */
+static int nv_rs_kms_mem_kernel_map(struct nv_rs_drm_device *nv_dev,
+				    struct nv_rs_kms_memory *mem)
+{
+	int rc;
+
+	if (!mem)
+		return -EINVAL;
+	rc = nv_rs_kms_mem_bar1(nv_dev, mem);
+	if (rc)
+		return rc;
+	mutex_lock(&mem->bar1_lock);
+	if (!mem->kmap_addr && !mem->bar1_revoked && mem->bar1_phys)
+		mem->kmap_addr = (void __force *)ioremap_wc(mem->bar1_phys,
+							    mem->size);
+	mutex_unlock(&mem->bar1_lock);
+	return mem->kmap_addr ? 0 : -ENOMEM;
+}
+
 static void nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 {
 	struct nv_rs_gem_object *nv_gem =
@@ -745,8 +789,7 @@ static void nv_rs_gem_attach_bar1_revoker_fn(
 	struct nv_rs_gem_object *nv_gem,
 	void (*revoke_fn)(struct nv_rs_kms_bar1_revoker *))
 {
-	if (!nv_gem || !nv_gem->kms_mem ||
-	    !(nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys))
+	if (!nv_gem || !nv_gem->kms_mem || !nv_gem->kms_mem->is_vidmem)
 		return;
 	INIT_LIST_HEAD(&nv_gem->bar1_revoker.link);
 	nv_gem->bar1_revoker.revoke = revoke_fn;
@@ -946,12 +989,23 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
 		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
-		if (mem->is_vidmem && mem->bar1_phys) {
+		if (mem->is_vidmem) {
 			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
 			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
 			 * to prevent unrevocable ioremap pointers from outliving GPU removal
-			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops. */
-			return -EOPNOTSUPP;
+			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops.
+			 * In-kernel client buffers are the exception (see kernel_map);
+			 * kms_free_memory_entry() iounmaps kmap_addr. */
+			int rc;
+
+			if (!mem->kernel_map)
+				return -EOPNOTSUPP;
+			rc = nv_rs_kms_mem_kernel_map(nv_gem->nv_dev, mem);
+			if (rc)
+				return rc;
+			atomic_inc(&nv_gem->console_vmaps);
+			iosys_map_set_vaddr_iomem(map, (void __iomem __force *)mem->kmap_addr);
+			return 0;
 		}
 		if (mem->pages) {
 			if (!mem->kmap_addr) {
@@ -971,7 +1025,11 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 
 static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
-	(void)obj;
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
+	/* only an in-kernel client's video memory is mapped as I/O memory */
+	if (map->is_iomem && atomic_dec_and_test(&nv_gem->console_vmaps))
+		wake_up_var(&nv_gem->console_vmaps);
 	iosys_map_clear(map);
 }
 #endif
@@ -1105,11 +1163,21 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 		mem = nv_gem->kms_mem;
 		if (!mem) {
 			ret = -EINVAL;
-		} else if (mem->is_vidmem && mem->bar1_phys) {
+		} else if (mem->is_vidmem) {
 			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
 			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
 			u64 off_bytes;
+			int rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem);
+
+			if (rc) {
+				ret = rc;
+				goto nvkms_out;
+			}
+			if (!mem->bar1_phys) {
+				ret = -ENODEV;
+				goto nvkms_out;
+			}
 
 			if (vma->vm_pgoff < node_start) {
 				ret = -EINVAL;
@@ -2934,7 +3002,14 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->kind = NV_RS_GEM_PRIME_FENCE_CTX;
 	nv_gem->kms_mem = mem;
 
-	if (mem->is_vidmem && mem->bar1_phys) {
+	if (mem->is_vidmem) {
+		ret = nv_rs_kms_mem_bar1(nv_dev, mem);
+		if (ret) {
+			kfree(nv_gem);
+			goto err_free_mem;
+		}
+	}
+	if (mem->is_vidmem) {
 		void __iomem *io;
 
 		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_prime_fence_revoke_bar1);
@@ -3865,8 +3940,10 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_gem_object *nv_gem;
+	bool in_kernel = !file_priv || !file_priv->filp;
+	bool usable = false;
 	u64 pitch, size;
-	int ret;
+	int idx, ret;
 
 	if (!args->width || !args->height || !args->bpp)
 		return -EINVAL;
@@ -3875,11 +3952,35 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	size = PAGE_ALIGN(pitch * args->height);
 
 	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
-	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
-	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
-	nv_gem = nv_rs_gem_create_nvkms(
-		nv_dev, size, 0, 0,
-		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	 * file_priv->filp == NULL) need a kernel vmap(). Like stock (SCANOUT vidmem +
+	 * nvKms->mapMemory, nvidia-drm-crtc.c:455-460) back them with video memory
+	 * marked kernel_map and establish the kernel CPU mapping before accepting it.
+	 * Userspace draws into its dumb buffers with the CPU too: like stock
+	 * (nvidia-drm-gem-nvkms-memory.c:491-498) BAR1 is mapped here, where another
+	 * backing can still be chosen, and not at the mmap.
+	 * Page-backed sysmem is the fallback when the first allocation fails or that
+	 * mapping does, and for in-kernel clients when vidmem is unavailable (pre-C9 it
+	 * scans out only when DMA-contiguous, which a 4K console never is). */
+	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0U);
+	if (!IS_ERR(nv_gem)) {
+		struct nv_rs_kms_memory *mem;
+
+		/* the GPU's removal gives kms_mem back */
+		mem = nv_rs_kms_enter(nv_dev, &idx) ? nv_gem->kms_mem : NULL;
+		if (mem && !mem->is_vidmem) {
+			usable = !in_kernel;
+		} else if (mem && in_kernel) {
+			mem->kernel_map = 1;
+			usable = nv_rs_kms_mem_kernel_map(nv_dev, mem) == 0;
+		} else if (mem) {
+			usable = nv_rs_kms_mem_bar1(nv_dev, mem) == 0;
+		}
+		nv_rs_kms_exit(idx);
+		if (!usable)
+			drm_gem_object_put(&nv_gem->base);
+	}
+	if (!usable)
+		nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM);
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 
@@ -4146,6 +4247,9 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
+	struct nv_rs_gem_object *nv_gem;
+	bool no_scanout;
+	int idx;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
@@ -4157,6 +4261,17 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	    nv_rs_has_window(to_nv_drm_dev(plane->dev)) &&
 	    to_nv_fb(new_state->fb)->nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -EINVAL;
+	/* Stock refuses every sysmem fb here (pSurface NULL); we only refuse sysmem whose
+	 * ContextDma failed (stock divergence SD-23). */
+	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
+	no_scanout = nv_rs_kms_enter(to_nv_drm_dev(plane->dev), &idx) && nv_gem && nv_gem->kms_mem &&
+		     nv_gem->kms_mem->no_scanout;
+	nv_rs_kms_exit(idx);
+	if (no_scanout) {
+		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",
+				    plane->base.id, new_state->fb->base.id);
+		return -EINVAL;
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
@@ -4434,25 +4549,20 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				return -EINVAL;
 		}
 		if (kms && nv_kms.validate_mode) {
-			u32 fb_format = 0U, old_fb_format = 0U;
+			u32 fb_format = 0U;
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
 
+			/* Format-only updates keep the last modeset's OR depth
+			 * (stock divergence SD-9). Validate the new format only
+			 * on a modeset, which is what reprograms the link. */
 			if (crtc->primary) {
 				struct drm_plane_state *ps =
 					drm_atomic_get_new_plane_state(state, crtc->primary);
-				struct drm_plane_state *old_ps =
-					drm_atomic_get_old_plane_state(state, crtc->primary);
 
 				if (!ps)
 					ps = crtc->primary->state;
-				if (!old_ps)
-					old_ps = crtc->primary->state;
 				if (ps && ps->fb && ps->fb->format)
 					fb_format = ps->fb->format->format;
-				if (old_ps && old_ps->fb && old_ps->fb->format)
-					old_fb_format = old_ps->fb->format->format;
-				if (fb_format != old_fb_format)
-					need_validate = true;
 			}
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;
@@ -5064,6 +5174,9 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
 	dev->mode_config.preferred_depth = 24;
+	/* As stock (580.178.04 nvidia-drm-drv.c, nv_drm_init_mode_config). Before Linux 6.4 it also makes the console draw
+	 * into a copy and map the video memory only to update it, which nv_rs_drm_detach_kms() relies on. */
+	dev->mode_config.prefer_shadow = 1;
 	dev->mode_config.async_page_flip = true;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0) && !NV_RS_RHEL_RELEASE_GE(9, 8)
 	dev->mode_config.allow_fb_modifiers = true;
@@ -5403,10 +5516,12 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
  * find. Called after drm_dev_unplug() and the display shutdown: no section sees the device any more once the running
  * ones are waited for, every GEM object gives back its KMS memory, then the device is closed.
  *
- * No kernel BAR1 mapping of video memory can outlive this: nv_rs_gem_vmap() refuses one (#1525), and the removal
- * revokes the static BAR1 kernel mappings of the modeset side (kms_revoke_bar1). System memory that an exported
- * DMA-BUF's importer or a kernel vmap may still use is disowned instead of freed: it stays with the GEM object until
- * its final release, as stock keeps a GEM object's pages until then (nvidia-drm-gem-nvkms-memory.c:39-76).
+ * No kernel BAR1 mapping of video memory can outlive this: nv_rs_gem_vmap() refuses one (#1525) except to an in-kernel
+ * client, whose running draw is waited for (while a program holds /dev/fb0 open, drm_dev_unplug() leaves the console's
+ * damage worker alive), and the removal revokes the static BAR1 kernel mappings of the modeset side (kms_revoke_bar1).
+ * System memory that an exported DMA-BUF's importer or a kernel vmap may still use is disowned instead of freed: it
+ * stays with the GEM object until its final release, as stock keeps a GEM object's pages until then
+ * (nvidia-drm-gem-nvkms-memory.c:39-76).
  */
 static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 {
@@ -5433,6 +5548,10 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 			nv_kms.disown_memory(kms, nv_gem->kms_mem);
 			nv_gem->kms_disowned = true;
 		} else {
+			/* no new one starts: nv_rs_gem_vmap() finds no device */
+			while (!wait_var_event_timeout(&nv_gem->console_vmaps, !atomic_read(&nv_gem->console_vmaps),
+						       5 * HZ))
+				pr_err("nvidia_rs_drm: the GPU's removal waits for a console draw\n");
 			nv_rs_gem_release_kms(nv_gem, kms);
 		}
 		list_del_init(&nv_gem->dev_link);
