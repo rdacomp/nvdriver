@@ -3631,6 +3631,241 @@ unsafe fn publish_vbios_thermal_device(
     }
 }
 
+/// RW-synchronized static slot pool for `rmapi_node` per-GPU VBIOS tables (`rw`: `0` = free,
+/// `u32::MAX` = exclusive writer, `1..=u32::MAX-1` = concurrent readers), enforcing aliasing and
+/// race-free access even if a copied [`nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef`] outlives
+/// `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+struct SyncVbiosPool<T, const N: usize> {
+    rw: core::sync::atomic::AtomicU32,
+    owners: core::cell::UnsafeCell<[u32; N]>,
+    slots: [core::cell::UnsafeCell<T>; N],
+}
+
+// SAFETY: Every read and write to `owners`/`slots` acquires `rw` (`AtomicU32` RW lock).
+#[cfg(not(nv_rs_edu_guest))]
+unsafe impl<T: Sync, const N: usize> Sync for SyncVbiosPool<T, N> {}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct VbiosPoolReadGuard<'a, T, const N: usize>(&'a SyncVbiosPool<T, N>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl<T, const N: usize> Drop for VbiosPoolReadGuard<'_, T, N> {
+    fn drop(&mut self) {
+        self.0
+            .rw
+            .fetch_sub(1, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct VbiosPoolWriteGuard<'a, T, const N: usize>(&'a SyncVbiosPool<T, N>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl<T, const N: usize> Drop for VbiosPoolWriteGuard<'_, T, N> {
+    fn drop(&mut self) {
+        self.0.rw.store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl<T, const N: usize> SyncVbiosPool<T, N> {
+    const fn from_slots(slots: [core::cell::UnsafeCell<T>; N]) -> Self {
+        Self {
+            rw: core::sync::atomic::AtomicU32::new(0),
+            owners: core::cell::UnsafeCell::new([0; N]),
+            slots,
+        }
+    }
+
+    fn lock_read(&self) -> VbiosPoolReadGuard<'_, T, N> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        loop {
+            let cur = self.rw.load(Relaxed);
+            if cur < u32::MAX - 1
+                && self
+                    .rw
+                    .compare_exchange_weak(cur, cur + 1, Acquire, Relaxed)
+                    .is_ok()
+            {
+                return VbiosPoolReadGuard(self);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn lock_write(&self) -> VbiosPoolWriteGuard<'_, T, N> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        loop {
+            if self
+                .rw
+                .compare_exchange_weak(0, u32::MAX, Acquire, Relaxed)
+                .is_ok()
+            {
+                return VbiosPoolWriteGuard(self);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn with_gpu(&self, gpu_id: u32, cb: &mut dyn FnMut(Option<&T>)) {
+        let _guard = self.lock_read();
+        // SAFETY: `VbiosPoolReadGuard` guarantees shared read-only access with no concurrent writer.
+        unsafe {
+            let owners = &*self.owners.get();
+            let found = owners
+                .iter()
+                .zip(self.slots.iter())
+                .find(|&(&owner, _)| owner == gpu_id)
+                .map(|(_, slot)| &*slot.get());
+            cb(found);
+        }
+    }
+
+    fn reset_gpu(&self, gpu_id: u32, reset_slot: impl Fn(&mut T)) {
+        let _guard = self.lock_write();
+        // SAFETY: `VbiosPoolWriteGuard` guarantees exclusive access to `owners` and `slots`.
+        unsafe {
+            let owners = &mut *self.owners.get();
+            for (owner, slot) in owners.iter_mut().zip(self.slots.iter()) {
+                if *owner == gpu_id {
+                    reset_slot(&mut *slot.get());
+                    *owner = 0;
+                }
+            }
+        }
+    }
+
+    fn publish(&self, gpu_id: u32, src: &T, copy_slot: impl FnOnce(&mut T, &T)) -> bool {
+        let _guard = self.lock_write();
+        // SAFETY: `VbiosPoolWriteGuard` guarantees exclusive access to `owners` and `slots`.
+        unsafe {
+            let owners = &mut *self.owners.get();
+            let Some(idx) = owners
+                .iter()
+                .position(|&o| o == gpu_id)
+                .or_else(|| owners.iter().position(|&o| o == 0))
+            else {
+                return false;
+            };
+            copy_slot(&mut *self.slots[idx].get(), src);
+            owners[idx] = gpu_id;
+            true
+        }
+    }
+
+    #[cfg(all(test, feature = "host"))]
+    fn contains_owner(&self, gpu_id: u32) -> bool {
+        let _guard = self.lock_read();
+        // SAFETY: `VbiosPoolReadGuard` serializes against any writer.
+        unsafe { (&*self.owners.get()).contains(&gpu_id) }
+    }
+
+    #[cfg(all(test, feature = "host"))]
+    fn all_owners_empty(&self) -> bool {
+        let _guard = self.lock_read();
+        // SAFETY: `VbiosPoolReadGuard` serializes against any writer.
+        unsafe { (&*self.owners.get()).iter().all(|&o| o == 0) }
+    }
+}
+
+/// Per-GPU decoded VBIOS Thermal Channel Table slots, RW-synchronized internally and updated
+/// under `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+static VBIOS_THERMAL_CHANNEL: SyncVbiosPool<
+    nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel,
+    GP100_INFOROM_SLOTS,
+> = SyncVbiosPool::from_slots([const {
+    core::cell::UnsafeCell::new(nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY)
+}; GP100_INFOROM_SLOTS]);
+
+#[cfg(not(nv_rs_edu_guest))]
+fn with_live_vbios_thermal_channel(
+    gpu_id: u32,
+    cb: &mut dyn FnMut(Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel>),
+) {
+    VBIOS_THERMAL_CHANNEL.with_gpu(gpu_id, cb);
+}
+
+/// Decodes a GPU's VBIOS Thermal Channel Table into heap scratch outside `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+fn decode_vbios_thermal_channel(
+    mut try_rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<crate::nvdec_bringup::Storage> {
+    use nv_rs_core::rmapi::nvml_ctrl::{
+        VbiosThermalChannel, read_prom_vbios_thermal_channel_into, reset_vbios_thermal_channel,
+    };
+    let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<VbiosThermalChannel>())
+        .filter(|storage| storage.aligned_for::<VbiosThermalChannel>())?;
+    // SAFETY: `scratch` is exclusively owned, sized, and aligned for `VbiosThermalChannel`.
+    let tmp = unsafe { scratch.pointer.cast::<VbiosThermalChannel>().as_mut() };
+    reset_vbios_thermal_channel(tmp);
+    let mut read_failed = false;
+    let decoded = read_prom_vbios_thermal_channel_into(
+        |off| match try_rd(off) {
+            Some(v) => v,
+            None => {
+                read_failed = true;
+                0
+            }
+        },
+        tmp,
+    );
+    (!read_failed && decoded).then_some(scratch)
+}
+
+/// Releases a GPU's VBIOS thermal channel slot while `nv_rs_rmapi_node_lock` is held and after
+/// any referencing `GpuFacts::vbios_thermal_channel` has been cleared or retired.
+#[cfg(not(nv_rs_edu_guest))]
+fn reset_vbios_thermal_channel_slot_locked(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    VBIOS_THERMAL_CHANNEL.reset_gpu(
+        gpu_id,
+        nv_rs_core::rmapi::nvml_ctrl::reset_vbios_thermal_channel,
+    );
+}
+
+/// Publishes (or clears) `GpuFacts::vbios_thermal_channel` and the shared slot table atomically
+/// under `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn publish_vbios_thermal_channel(
+    node: *mut Node,
+    gpu_id: u32,
+    decoded: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel>,
+) {
+    // SAFETY: `nv_rs_rmapi_node_lock` is held by `_node_guard` for `facts_mut` and owner publication.
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    if gpu_id == 0 || node.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `node` points to a valid `Node` guarded by `RmapiNodeLockGuard`.
+    let Some(facts) = (unsafe { (*node).gpus.facts_mut(gpu_id) }) else {
+        // GPU was removed concurrently: never claim a slot for a departed GPU.
+        return;
+    };
+    facts.vbios_thermal_channel = None;
+    match decoded {
+        Some(src) => {
+            if VBIOS_THERMAL_CHANNEL.publish(
+                gpu_id,
+                src,
+                nv_rs_core::rmapi::nvml_ctrl::copy_vbios_thermal_channel,
+            ) {
+                facts.vbios_thermal_channel =
+                    Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Live {
+                        gpu_id,
+                        with_table: with_live_vbios_thermal_channel,
+                    });
+            }
+        }
+        None => {
+            reset_vbios_thermal_channel_slot_locked(gpu_id);
+        }
+    }
+}
+
 /// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
@@ -3993,6 +4228,203 @@ mod recovery_tests {
                 .iter()
                 .all(|&o| o == 0));
         }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn vbios_thermal_channel_slot_rejects_failed_reads_and_zero_gpu() {
+        use super::{
+            add_test_gpu, decode_vbios_thermal_channel, nv_rs_rmapi_gpu_remove,
+            publish_vbios_thermal_channel, reset_vbios_thermal_channel_slot_locked,
+            test_after_next_node_lock, test_node_locks, test_rmapi_node, VBIOS_THERMAL_CHANNEL,
+        };
+        use nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel;
+
+        assert!(decode_vbios_thermal_channel(|_| None).is_none());
+        let node = test_rmapi_node();
+        let raw = node.node;
+
+        let mut rom = [0u32; 0xc0];
+        let mut hdr = [0u8; 0x300];
+        hdr[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        hdr[0x108] = 12;
+        hdr[0x109] = 6;
+        hdr[0x10a] = 1;
+        hdr[0x10c..0x112].copy_from_slice(&[b'P', 0x02, 0x4c, 0x00, 0x80, 0x01]);
+        let mut csum = 0u8;
+        for b in &hdr[0x100..0x10c] {
+            csum = csum.wrapping_add(*b);
+        }
+        hdr[0x10b] = csum.wrapping_neg();
+        for (i, w) in rom.iter_mut().enumerate() {
+            let off = i * 4;
+            *w = u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
+        }
+        let rd_empty = |addr: u64| -> Option<u32> {
+            let off = addr.checked_sub(0x0030_0000)? as usize;
+            Some(rom.get(off / 4).copied().unwrap_or(0))
+        };
+        let storage = decode_vbios_thermal_channel(rd_empty).expect("valid empty table");
+        // SAFETY: test helper `storage` is initialized and exclusively owned.
+        let decoded = unsafe { &*storage.pointer.cast::<VbiosThermalChannel>().as_ptr() };
+
+        // gpu_id=0 and absent/removed GPUs never claim a slot; publication takes the node lock.
+        let locks_before = test_node_locks();
+        // SAFETY: test harness `raw` node pointer is valid and single-threaded under test lock.
+        unsafe { publish_vbios_thermal_channel(raw, 0, Some(decoded)) };
+        assert_eq!(test_node_locks(), locks_before + 1);
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, 0x4141, Some(decoded)) };
+        assert_eq!(test_node_locks(), locks_before + 2);
+        assert!(!VBIOS_THERMAL_CHANNEL.contains_owner(0x4141));
+
+        // Simulate concurrent removal during decode: `publish_vbios_thermal_channel` takes the
+        // node lock and observes the removed GPU is gone before claiming a slot.
+        let race_id = add_test_gpu(raw, 40, 0x1bb3, 0x1340_00a1);
+        static mut RACE_NODE: *mut super::Node = core::ptr::null_mut();
+        // SAFETY: single-threaded unit test stores `raw` before arming hook below.
+        unsafe { RACE_NODE = raw };
+        // SAFETY: hook runs while test holds exclusive access to `RACE_NODE`.
+        test_after_next_node_lock(|| unsafe {
+            let _ = (*RACE_NODE).gpus.remove(40u32 << 8);
+        });
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, race_id, Some(decoded)) };
+        assert!(!VBIOS_THERMAL_CHANNEL.contains_owner(race_id));
+
+        // Fill all 32 slots, verify a 33rd GPU fails before slot release, then verify reuse via
+        // `nv_rs_rmapi_gpu_remove` succeeds.
+        let n = super::GP100_INFOROM_SLOTS as u8;
+        for bus in 1..=n {
+            let gid = add_test_gpu(raw, bus, 0x1bb3, 0x1340_00a1);
+            // SAFETY: `raw` and `decoded` remain valid for the duration of this test.
+            unsafe { publish_vbios_thermal_channel(raw, gid, Some(decoded)) };
+            // SAFETY: `raw` is a valid test `Node` pointer.
+            assert!(unsafe { (*raw).gpus.facts(gid) }
+                .and_then(|f| f.vbios_thermal_channel)
+                .is_some());
+        }
+        // Remove bus 1 from `node.gpus` without releasing its thermal slot to test pool exhaustion.
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert_eq!(unsafe { (*raw).gpus.remove(1u32 << 8) }, Ok(()));
+        let extra = add_test_gpu(raw, n + 1, 0x1bb3, 0x1340_00a1);
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, extra, Some(decoded)) };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert!(unsafe { (*raw).gpus.facts(extra) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_none());
+
+        reset_vbios_thermal_channel_slot_locked(1u32 << 8);
+        // Live table lookup must never re-acquire `nv_rs_rmapi_node_lock` (RM ioctl already holds it).
+        let locks_before_read = test_node_locks();
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        let bus2_ref = unsafe { (*raw).gpus.facts(2u32 << 8) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .unwrap();
+        bus2_ref.with_table(|ch| assert!(ch.is_some()));
+        assert_eq!(test_node_locks(), locks_before_read);
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, extra, Some(decoded)) };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert!(unsafe { (*raw).gpus.facts(extra) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_some());
+
+        // Real `nv_rs_rmapi_gpu_remove` retires `GpuFacts` and frees the thermal slot.
+        // SAFETY: `raw` is a valid test `Node` pointer and no other thread touches `raw`.
+        assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, 2, 0) }, 0);
+        assert!(!VBIOS_THERMAL_CHANNEL.contains_owner(2u32 << 8));
+        let extra2 = add_test_gpu(raw, n + 2, 0x1bb3, 0x1340_00a1);
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, extra2, Some(decoded)) };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert!(unsafe { (*raw).gpus.facts(extra2) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_some());
+
+        // Failed decode (`None`) on an existing GPU clears facts and frees its slot under lock.
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, extra2, None) };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert!(unsafe { (*raw).gpus.facts(extra2) }
+            .and_then(|f| f.vbios_thermal_channel)
+            .is_none());
+
+        for bus in 3..=n + 2 {
+            // SAFETY: `raw` is a valid test `Node` pointer.
+            assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, bus, 0) }, 0);
+        }
+        assert!(VBIOS_THERMAL_CHANNEL.all_owners_empty());
+
+        // Regression (`gpt-6.3-astra`): copied `VbiosTableRef::Live` handle read/formatted from
+        // another thread during rapid publication and reset stays race-free.
+        let copy_gid = add_test_gpu(raw, 1, 0x1bb3, 0x1340_00a1);
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_channel(raw, copy_gid, Some(decoded)) };
+        let live_copy =
+            // SAFETY: `raw` is a valid test `Node` pointer.
+            unsafe { (*raw).gpus.facts(copy_gid) }
+                .and_then(|f| f.vbios_thermal_channel)
+                .unwrap();
+        let stop = core::sync::atomic::AtomicBool::new(false);
+        let reader_iters = core::sync::atomic::AtomicUsize::new(0);
+        struct StopOnDrop<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, core::sync::atomic::Ordering::Release);
+            }
+        }
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                while !stop.load(core::sync::atomic::Ordering::Acquire) {
+                    live_copy.with_table(|ch| {
+                        if let Some(c) = ch {
+                            assert_eq!(c.channel_mask, 0);
+                        }
+                    });
+                    let _ = std::format!("{live_copy:?}");
+                    reader_iters.fetch_add(1, core::sync::atomic::Ordering::Release);
+                }
+            });
+            let _stop_guard = StopOnDrop(&stop);
+            let start = std::time::Instant::now();
+            let timeout = std::time::Duration::from_secs(5);
+            while reader_iters.load(core::sync::atomic::Ordering::Acquire) == 0 {
+                assert!(
+                    start.elapsed() < timeout,
+                    "concurrent reader thread did not start within 5s"
+                );
+                std::thread::yield_now();
+            }
+            let iters_before_writes = reader_iters.load(core::sync::atomic::Ordering::Acquire);
+            for _ in 0..64 {
+                // SAFETY: `raw` is a valid test `Node` pointer.
+                unsafe {
+                    publish_vbios_thermal_channel(raw, copy_gid, Some(decoded));
+                    publish_vbios_thermal_channel(raw, copy_gid, None);
+                }
+            }
+            while reader_iters.load(core::sync::atomic::Ordering::Acquire) == iters_before_writes {
+                assert!(
+                    start.elapsed() < timeout,
+                    "concurrent reader thread made no progress during publish/reset within 5s"
+                );
+                // SAFETY: `raw` is a valid test `Node` pointer.
+                unsafe {
+                    publish_vbios_thermal_channel(raw, copy_gid, Some(decoded));
+                    publish_vbios_thermal_channel(raw, copy_gid, None);
+                }
+                std::thread::yield_now();
+            }
+            let iters_before_stop = reader_iters.load(core::sync::atomic::Ordering::Acquire);
+            assert!(iters_before_stop > iters_before_writes);
+            stop.store(true, core::sync::atomic::Ordering::Release);
+            reader.join().unwrap();
+        });
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, 1, 0) }, 0);
+        assert!(VBIOS_THERMAL_CHANNEL.all_owners_empty());
     }
 
     #[test]
@@ -4654,6 +5086,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_pci_dev_id = 0u32;
         let mut bios = None;
         let mut decoded_thermal_device = None;
+        let mut decoded_thermal_channel = None;
         let mut legacy_arch = if profile.id.is_pascal() { 0x130u32 } else { 0x120u32 };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
@@ -4685,6 +5118,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.perf_test_spec = None;
             facts.vbios_fan_cooler_built = None;
             facts.volt_legacy_block = None;
+            facts.vbios_thermal_channel = None;
             let mut vbios_pwr_limits = None;
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
@@ -4695,6 +5129,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 decoded_thermal_device = decode_vbios_thermal_device(try_rd);
+                decoded_thermal_channel = decode_vbios_thermal_channel(try_rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
@@ -4847,6 +5282,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
                                     try_rd,
                                 );
                         }
+                        decoded_thermal_channel = decode_vbios_thermal_channel(|addr| {
+                            let v = acpi_cache.read32(addr, acpi_fetch);
+                            if acpi_cache.take_read_failure() {
+                                None
+                            } else {
+                                Some(v)
+                            }
+                        })
+                        .or_else(|| decode_vbios_thermal_channel(try_rd));
                     }
                 }
                 if bios.is_none() {
@@ -4856,6 +5300,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                     if decoded_thermal_device.is_none() {
                         decoded_thermal_device = decode_vbios_thermal_device(try_rd);
+                    }
+                    if decoded_thermal_channel.is_none() {
+                        decoded_thermal_channel = decode_vbios_thermal_channel(try_rd);
                     }
                     facts.vbios_volt_pwm =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
@@ -4954,6 +5401,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         if let Err(err) = retired_pages {
             publish_vbios_thermal_device(node_ptr, gpu_id, None);
+            publish_vbios_thermal_channel(node_ptr, gpu_id, None);
             let _ = deactivate_runtime(pci);
             return Err(err);
         }
@@ -4966,6 +5414,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 &*storage
                     .pointer
                     .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice>()
+                    .as_ptr()
+            }),
+        );
+        publish_vbios_thermal_channel(
+            node_ptr,
+            gpu_id,
+            decoded_thermal_channel.as_ref().map(|storage| {
+                // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalChannel`.
+                &*storage
+                    .pointer
+                    .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel>()
                     .as_ptr()
             }),
         );
@@ -7840,6 +8299,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                 {
                     clear_live_fan_slot(None, gpu_id);
                     reset_vbios_thermal_device_slot_locked(gpu_id);
+                    reset_vbios_thermal_channel_slot_locked(gpu_id);
                 }
                 0
             }
