@@ -635,11 +635,14 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: the RM log is what a bug report contains, and the RM has the format strings at hand.
 - **Not mirrored:** a GMC profile (`LOGS_GMC`, eight rings, would cost 64 MiB of mirrors per GPU) and a ring
   whose mirror could not be allocated. There debugfs serves the live ring: only the last ring's worth (64 KiB,
-  4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten (slots lost during the read are marked in
-  the data), and nothing is left once GSP-RM is torn down.
+  4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten, and nothing is left once GSP-RM is torn
+  down. Slots overwritten during a read are marked per chunk of the read only, so a saved copy can hold newer data
+  that is not marked: decode the debugfs file itself where possible (`tools/gsp_log_decode.py`).
 - **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
   `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`). It starts
-  over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now.
+  over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now. A new log
+  that has already lapped that qword at the first look cannot be told from the old one going on: the mirror then
+  keeps what is left of the old log below the new one.
 - **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
 - **Status:** open.
