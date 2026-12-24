@@ -298,6 +298,40 @@ a new entry starts at SD-26.
   `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
+### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
+- **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
+  into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
+  whatever an importer's map left placed; with nothing placed it fails with `-EINVAL` ("Could not find first map
+  page"). A VMA does not keep the placement. A failed importer map reaches the importer as `-ENOMEM`.
+- **nvdriver:** the first importer map or the first CPU mmap places the export, each map and each VMA holds the
+  placement, and the last of them releases it. A failure says why: `-ENOSPC` for a full dynamic window, `-ENOMEM` for
+  host memory, `-ENODEV` once the runtime or GPU is gone.
+- **Why:** a CPU mapping has to work without an importer, and must not outlive the BAR1 range it points to.
+- **Stock's likely reason:** guess: mmap of such an export was added for the static BAR1 case.
+- **Suspect it when:** BAR1 stays in use while no importer has the buffer mapped (a VMA still holds it), or an mmap
+  that fails on stock works here.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
+- **Status:** open.
+
+### SD-45: a doubtful PCIe path to a dma-buf importer is a warning, not a refusal
+- **Stock:** 580.178.04 refuses a PCI importer on three chipsets (Grace TH500, Ampere Altra and AmpereOne,
+  `osinit.c:1857-1871`), unless it shares an upstream bridge with the GPU; it skips the check for passed-through GPUs
+  and on coherent platforms, and `NVreg_GrdmaPciTopoCheckOverride` overrides it (`nv-dmabuf.c:1042`,
+  `nv-pci.c:2156-2195`). From 615 on RM's chipset table decides instead (620.85.02 `osinit.c:2051-2056`,
+  `chipset_pcie.c` `pciePeerAccessCaps`), and a chipset it does not list is refused.
+- **nvdriver:** warns when `pci_p2pdma_distance()` finds no supported path, and allows the importer. `1` allows without
+  the warning, `2` refuses all, with `-EOPNOTSUPP` like the neighbouring checks where stock returns `-ENOTSUPP`. That
+  includes coherent platforms, where stock allows the importer before it reads the override (`nv-pci.c:2161-2168`).
+- **Why:** the kernel's list leaves out platforms that work and that stock allows, most Intel desktops among them, so
+  refusing would break them. The warning names the likely cause where data does get lost. nvdriver does not identify
+  the chipset the way RM does.
+- **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
+- **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
+  dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
+  `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
+- **Status:** open.
+
 ### SD-24: the Turing membar WAR is set on every client TLB invalidate, not only on downgrades
 - **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
   `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop). On Turing
@@ -332,40 +366,6 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
   (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
 - **Status:** open (Hopper and GB10x).
-
-### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
-- **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
-  into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
-  whatever an importer's map left placed; with nothing placed it fails with `-EINVAL` ("Could not find first map
-  page"). A VMA does not keep the placement. A failed importer map reaches the importer as `-ENOMEM`.
-- **nvdriver:** the first importer map or the first CPU mmap places the export, each map and each VMA holds the
-  placement, and the last of them releases it. A failure says why: `-ENOSPC` for a full dynamic window, `-ENOMEM` for
-  host memory, `-ENODEV` once the runtime or GPU is gone.
-- **Why:** a CPU mapping has to work without an importer, and must not outlive the BAR1 range it points to.
-- **Stock's likely reason:** guess: mmap of such an export was added for the static BAR1 case.
-- **Suspect it when:** BAR1 stays in use while no importer has the buffer mapped (a VMA still holds it), or an mmap
-  that fails on stock works here.
-- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
-- **Status:** open.
-
-### SD-45: a doubtful PCIe path to a dma-buf importer is a warning, not a refusal
-- **Stock:** 580.178.04 refuses a PCI importer on three chipsets (Grace TH500, Ampere Altra and AmpereOne,
-  `osinit.c:1857-1871`), unless it shares an upstream bridge with the GPU; it skips the check for passed-through GPUs
-  and on coherent platforms, and `NVreg_GrdmaPciTopoCheckOverride` overrides it (`nv-dmabuf.c:1042`,
-  `nv-pci.c:2156-2195`). From 615 on RM's chipset table decides instead (620.85.02 `osinit.c:2051-2056`,
-  `chipset_pcie.c` `pciePeerAccessCaps`), and a chipset it does not list is refused.
-- **nvdriver:** warns when `pci_p2pdma_distance()` finds no supported path, and allows the importer. `1` allows without
-  the warning, `2` refuses all, with `-EOPNOTSUPP` like the neighbouring checks where stock returns `-ENOTSUPP`. That
-  includes coherent platforms, where stock allows the importer before it reads the override (`nv-pci.c:2161-2168`).
-- **Why:** the kernel's list leaves out platforms that work and that stock allows, most Intel desktops among them, so
-  refusing would break them. The warning names the likely cause where data does get lost. nvdriver does not identify
-  the chipset the way RM does.
-- **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
-- **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
-  dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
-  `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
-- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
-- **Status:** open.
 
 ## UVM
 
@@ -549,6 +549,24 @@ a new entry starts at SD-26.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
 
+### SD-93: with `ga10x_gsp=0`, MAP_MEMORY_DMA is forwarded to GSP-RM
+
+- **Stock:** on a GSP GPU, CPU-RM writes the page tables itself (`virtmemMapTo_IMPL`). It sends the RPC
+  `MAP_MEMORY_DMA` only when the split VA space management is off (580.178.04 `inc/kernel/vgpu/rpc.h:154`), and it is
+  on unless `RMSplitVasMgmtServerClientRm` says otherwise (`gpu_registry.c:171-182`). CPU-RM applies `flags2` (GPU
+  cache snoop) and checks `kindOverride` before it maps. The 580 RPC carries neither. The 620 RPC
+  (`rpcMapMemoryDma_v2C_05`) carries the PTE kind at 0x24.
+- **nvdriver:** the older session path (`gsp_bringup::forward_escape`, only with `ga10x_gsp=0`) sends the RPC in the
+  580 layout for each `NV_ESC_RM_MAP_MEMORY_DMA`. `flags2` and `kindOverride` are dropped without an error, also with
+  `gsp_abi=620`. `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`) is not forwarded: GSP-RM keeps such a mapping until its objects
+  are freed. The default path (`gsp_route.rs`) maps on the CPU side as stock does.
+- **Why:** that path passes a session's RM calls on to GSP-RM instead of doing CPU-RM's part of them.
+- **Stock's likely reason:** guess: CPU-RM owns the client's page tables, so a map needs no round trip.
+- **Suspect it when:** with `ga10x_gsp=0`, a map is refused by GSP-RM, or a mapping that asks for a PTE kind or a snoop
+  mode shows corrupt data.
+- **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
+- **Status:** open.
+
 ### SD-59: GSP-RM's `NOT_SUPPORTED` for the ECC status is remembered
 
 - **Stock:** 580.178.04 asks GSP-RM on every call. `0x2080_012f` (`QUERY_ECC_STATUS`) has flags `0x50158`
@@ -605,24 +623,6 @@ a new entry starts at SD-26.
   `ecc_status_all_disabled`, `ecc_block_key`), `src/nvidia/src/gpu/chip_arch.rs` (`may_have_mig`),
   `src/nvidia/kernel/ga10x.rs` (`static_info`), `src/nvidia/kernel/gsp_route.rs` (`gr_info_v2_cached`,
   `class_list_v2`, `forward_r620_resized_gsp`).
-- **Status:** open.
-
-### SD-93: with `ga10x_gsp=0`, MAP_MEMORY_DMA is forwarded to GSP-RM
-
-- **Stock:** on a GSP GPU, CPU-RM writes the page tables itself (`virtmemMapTo_IMPL`). It sends the RPC
-  `MAP_MEMORY_DMA` only when the split VA space management is off (580.178.04 `inc/kernel/vgpu/rpc.h:154`), and it is
-  on unless `RMSplitVasMgmtServerClientRm` says otherwise (`gpu_registry.c:171-182`). CPU-RM applies `flags2` (GPU
-  cache snoop) and checks `kindOverride` before it maps. The 580 RPC carries neither. The 620 RPC
-  (`rpcMapMemoryDma_v2C_05`) carries the PTE kind at 0x24.
-- **nvdriver:** the older session path (`gsp_bringup::forward_escape`, only with `ga10x_gsp=0`) sends the RPC in the
-  580 layout for each `NV_ESC_RM_MAP_MEMORY_DMA`. `flags2` and `kindOverride` are dropped without an error, also with
-  `gsp_abi=620`. `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`) is not forwarded: GSP-RM keeps such a mapping until its objects
-  are freed. The default path (`gsp_route.rs`) maps on the CPU side as stock does.
-- **Why:** that path passes a session's RM calls on to GSP-RM instead of doing CPU-RM's part of them.
-- **Stock's likely reason:** guess: CPU-RM owns the client's page tables, so a map needs no round trip.
-- **Suspect it when:** with `ga10x_gsp=0`, a map is refused by GSP-RM, or a mapping that asks for a PTE kind or a snoop
-  mode shows corrupt data.
-- **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
 - **Status:** open.
 
 ## PCIe
@@ -951,6 +951,82 @@ a new entry starts at SD-26.
   `kms_restore_disp_instmem`).
 - **Status:** open.
 
+### SD-16: no WINIM channels, and windows not owned before a head is used
+- **Stock:** 580/620 `nvRMSetupEvoChannels` allocates every window immediate channel (C57B) next to each window
+  channel, and `EvoInitWindowMappingC3` assigns windows to heads (`win >> 1`) at init.
+- **nvdriver:** allocates window channels only, and gives a window an owner when its head is first modeset (in a
+  core update of its own, before the interlocked modeset update; see the comment at the `!hs->hw_active` push).
+- **Why:** nothing here uses immediate point-in updates; ownership at modeset was enough. Allocating WINIM and
+  assigning owners early did not change the cursor failure that led here (dumps in nv620-spike/dispdump-winim,
+  -owner).
+- **Stock's likely reason (guess):** WINIM exists for cursor-like point updates that do not wait for a flip, and
+  init-time ownership lets the first modeset interlock without a separate mapping update.
+- **Suspect it when:** a window update fails INVALID_STATE right after a head is enabled, or a window point-in
+  (cursor-like plane move) is needed.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_init_rm_display_session`, `kms_hw_commit_head`).
+- **Status:** open.
+
+### SD-17: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused, LUTs and CTM adjusted
+- **Stock:** sets `HEAD_SET_DITHER_CONTROL` (0x221 on a TU104 8 bpc DP head) and core window format usage
+  bounds 0x7. `nvEvoSetLut` waits for the LUT notifier before reusing one of a head's three LUT buffers, and the
+  NVKMS `SET_LUT` ioctl programs client LUTs.
+- **nvdriver:** the default LUT, the three LUT buffers per head and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT`
+  properties follow stock per class (C37E: UNORM14 LUTs by ctxdma, no default LUT; C57E..C67E: FP16 ILUT / UNORM16
+  OLUT by ctxdma; C97E+: the same by vidmem address). Dither is left at 0, except 0x11 for a 10 bpc framebuffer on a
+  CA7D head with `ca_rgb8`. Format bounds are 0xe (the packed RGB formats the primary plane advertises), 0x3ffff on
+  C37D. The NVKMS `SET_LUT` ioctl still refuses real LUTs (`-ENODEV`); only DRM
+  drives them. No notifier wait: one commit per vblank per head is assumed, which
+  async flips do not keep. Only the C57E path has run on
+  hardware (TU104); C37E and C97E+ are built from stock's code and headers alone.
+  A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's life
+  (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels not
+  idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the next flip
+  from video memory tries the LUT again; a flip from system memory cannot, because it is not interlocked with the core
+  (SD-68). When the core's ring has no room for a modeset or a cursor change of the same commit either, the commit
+  returns `-EBUSY` without a flip.
+  A DRM LUT with fewer than 1024 entries is resampled (580 `color_mgmt_config_copy_lut` refuses it with `-EINVAL`;
+  620.85.02 reads 1024 entries without checking). A `CTM` value outside the window's coefficient (4.0 on C37E, 16.0 on
+  later classes) is clamped; stock drops the high bits (`DRF_NUM` in `SetCscMatrixC3` and `SetCsc11MatrixC5`), and its
+  own `ctm_val_to_csc_val` notes that clamping would be better. The legacy gamma ramp starts as a straight line, where
+  stock keeps the DRM helper's `i << 8`, which starts over every 256 of the 1024 entries.
+  A commit without a primary framebuffer turns the window off, as stock does (`EvoFlipC3Common`), but that update is
+  not interlocked with the core either, so its colours also wait for the next flip from video memory.
+- **Why:** dither and bounds are cosmetic for 8 bpc RGB scanout; no NVKMS client sets LUTs yet. BAR1 windows are
+  revoked at suspend here and are scarce on a 256 MiB BAR1, so a LUT must not depend on keeping one. The DRM
+  documentation asks drivers to resample LUTs smaller than the published size (`drm_color_mgmt.c`).
+- **Stock's likely reason (guess):** dither hides banding when the pipe is wider than the panel, and the LUT
+  notifier is how stock knows a buffer is no longer scanned out.
+- **Suspect it when:** banding on 8 bpc panels; a format outside 0xe refused by the window; a gamma change that
+  tears or flashes during fast night-light transitions, or that shows up one commit late after `LUT not written` in
+  the log; on Volta or Blackwell, any `CMDre` at a LUT/CSC method
+  (C37: 0x2b0..0x2ec window, 0x20a4..0x20ac head; C97: 0x688/0x68c window, 0x2158/0x215c head) or a cursor
+  enable refused with `CMDre 0 200 1 5 43`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`, `kms_lut_fill_begin`, format usage bounds, `nv_rs_modeset_set_lut`).
+- **Status:** open.
+
+### SD-68: a framebuffer in system memory is flipped, not refused
+- **Stock:** on a GPU with video memory, nvidia-drm does not register a framebuffer in system memory with NVKMS
+  (620.85.02 `nvidia-drm-fb.c:167-238`) and fails a commit that shows it with `-EINVAL`
+  (`nvidia-drm-crtc.c:1241-1244`). NVKMS refuses such a surface from its own clients too (580.178.04
+  `nvkms-surface.c:376-453`, "cannot scan out sysmem"). Neither rule depends on the display class; only a display on
+  an SoC is exempt.
+- **nvdriver:** the fbdev console (`fbdev=1`), and a buffer that found no BAR1 window, live in system memory and are
+  flipped all the same, on every class without the core interlock. Exception: from C97E on the flip needs a DMA
+  address. A dumb buffer in system memory has none, nor does an fbdev buffer whose mapping failed or has several
+  segments: `commit_head` then returns `-EINVAL` without a flip and nvidia-drm logs a warning. The DRM commit itself
+  reports success in all these cases, except an async flip to such a buffer, which the atomic check refuses with
+  `-EINVAL`. DRM colour state
+  waits for the next flip from video memory, so a client that shows only system memory keeps the previous colours.
+- **Why:** the kernel console needs a CPU mapping, and system memory is what has one without BAR1. A TU104 refuses the
+  flip (`CMDre 1 200 1 5 1d`); a core update interlocked with it waits forever, and with it every later modeset.
+- **Stock's likely reason:** guess: the display hardware cannot do it. Only the TU104 refusal above was seen.
+- **Suspect it when:** the text console is black, or the previous picture stays after a switch to it, and each of
+  its flips logs `CMDre 1 200 1 5 1d`; or a gamma change has no effect.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`, `interlock`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_dumb_create`).
+- **Status:** open. The console needs video memory with a CPU mapping. The refusal was seen on C57E only. A GPU
+  without video memory (GB20B), where stock allows system memory, has not driven a display with this driver.
+
 ### SD-15: SET_FLIPLOCK_GROUP is refused
 - **Stock:** 580 `SetFlipLockGroup` (`nvkms.c:4753-4840`) validates the request (devices, disps, active heads, modeset ownership) and `nvSetFlipLockGroup` enables hardware fliplock across the requested heads.
 - **nvdriver:** returns `-EINVAL` for every request, with a one-time warning. Stock's own failures are also `-EINVAL`, so only a valid request differs.
@@ -1020,14 +1096,12 @@ a new entry starts at SD-26.
   try if the channel does not read its methods, and roughly 100 to 350 ms if it reads them but the surface stays armed.
   The last close of the device (`kms_put_device_locked`) detaches the heads that use DSC or whose detach is still
   pending. It does so without that lock, because no commit can come any more.
-- **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because DRM
-  frees the framebuffer after the disable.
+- **Why:** nvdriver interlocks a window with the core only for a flip, not for a window-off yet. The head has to go off
+  in any case, because DRM frees the framebuffer after the disable.
 - **Stock's likely reason:** guess: no dark frame between the two steps, and the core never sees an active head without
   its window.
 - **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is
-  turned off or changes its mode, or dmesg has `window not off before the detach`. The channels keep their interlock
-  words, and nvdriver does not write those of the window. A bit that the firmware left there makes the window wait for
-  another channel and is one possible reason for the warning.
+  turned off or changes its mode, or dmesg has `window not off before the detach`.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
