@@ -625,6 +625,30 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
 - **Status:** open.
 
+### SD-13: GSP logs go to a host mirror, not to the kernel log
+- **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
+- **nvdriver:** copies the raw rings at the same points, and once more at teardown, into a fixed 128-ring host mirror,
+  read out by tools; nothing at frame rate reaches dmesg. The mirrors stay readable through debugfs after GSP-RM
+  teardown until the GPU is removed or GSP-RM boots again. A saved copy of a mirror can hold unmarked newer data too:
+  the driver may copy new records into it between two chunks of the read.
+- **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_decode.py`,
+  `tools/gsp_log_sites.tsv`).
+- **Stock's likely reason:** guess: the RM log is what a bug report contains, and the RM has the format strings at hand.
+- **Not mirrored:** a GMC profile (`LOGS_GMC`, eight rings, would cost 64 MiB of mirrors per GPU) and a ring
+  whose mirror could not be allocated. There debugfs serves the live ring: only the last ring's worth (64 KiB,
+  4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten, and nothing is left once GSP-RM is torn
+  down. Slots overwritten during a read are marked per chunk of the read only, so a saved copy can hold newer data
+  that is not marked: decode the debugfs file itself where possible (`tools/gsp_log_decode.py`).
+- **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
+  `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`). It starts
+  over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now. A new log
+  that has already lapped that qword at the first look cannot be told from the old one going on, and neither can one
+  after a drain whose second read of `put` failed, because that drain marked the qword as lost. The mirror then keeps
+  what is left of the old log below the new one, and the old loss count.
+- **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
