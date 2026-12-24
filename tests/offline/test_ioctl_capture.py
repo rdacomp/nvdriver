@@ -1114,8 +1114,10 @@ int main(void) {
                 "#include <fcntl.h>\n"
                 "#include <sys/file.h>\n"
                 "#include <sys/wait.h>\n"
+                "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+                'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
                 "int main(void) {\n"
-                "    open_capture_out();\n"
+                "    pthread_once(&out_once, open_capture_out);\n"
                 "    if (!out || capture_fd < 0) return 3;\n"
                 "    if (flock(capture_fd, LOCK_EX) != 0) return 4;\n"
                 "    pid_t pid = fork();\n"
@@ -1125,16 +1127,26 @@ int main(void) {
                 "        int fd = inherited_out ? fileno(inherited_out) : -1;\n"
                 "        if (fd < 0) _exit(6);\n"
                 "        if (fcntl(fd, F_GETFD) != -1 || errno != EBADF) _exit(7);\n"
-                "        _exit(0);\n"
+                "        /* its first ioctl opens the output again, under its own name */\n"
+                "        unsigned char arg[32] = {0};\n"
+                "        pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+                "        real_ioctl = fake_ioctl;\n"
+                "        ioctl(0, 0xc020462aUL, arg);\n"
+                "        _exit(out ? 0 : 12);\n"
                 "    }\n"
                 "    int status = 0;\n"
                 "    if (waitpid(pid, &status, 0) != pid) return 8;\n"
                 "    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 9;\n"
+                "    char name[4096];\n"
+                "    struct stat st;\n"
+                "    snprintf(name, sizeof name, \"%s/out-%d.jsonl\", getenv(\"PROBE_DIR\"), (int)pid);\n"
+                "    if (stat(name, &st) != 0 || st.st_size == 0) return 13;\n"
                 "    /* Parent still holds the lock; closing it must release the description. */\n"
                 "    close(capture_fd);\n"
                 "    capture_fd = -1;\n"
                 "    out = NULL;\n"
-                "    int other = open(getenv(\"NV_CAPTURE_OUT\"), O_RDWR);\n"
+                "    snprintf(name, sizeof name, \"%s/out-%d.jsonl\", getenv(\"PROBE_DIR\"), (int)getpid());\n"
+                "    int other = open(name, O_RDWR);\n"
                 "    if (other < 0) return 10;\n"
                 "    if (flock(other, LOCK_EX | LOCK_NB) != 0) return 11;\n"
                 "    close(other);\n"
@@ -1144,7 +1156,7 @@ int main(void) {
             subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
             result = subprocess.run(
                 [str(probe_bin)],
-                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out.jsonl")),
+                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out-%p.jsonl"), PROBE_DIR=str(root)),
                 capture_output=True,
                 text=True,
             )
