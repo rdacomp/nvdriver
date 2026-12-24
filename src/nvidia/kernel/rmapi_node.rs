@@ -3662,28 +3662,44 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     inforom_slot_for(owners, gpu_id)
 }
 
-/// The InfoROM `ECC` v4.1 slot of `gpu_id`: its own, else a free one (claimed). Runs under the
-/// RM API lock; released by `release_inforom_slots` once `gpus.remove` drops `GpuFacts`.
+/// Returns `slot` owned by `gpu_id` inside `(occupied, owners)`, claiming a free slot when
+/// `claim` is true (`gpu_id == u32::MAX` is reserved as invalid).
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn inforom_ecc_v41_slot(gpu_id: u32) -> Option<usize> {
+fn occupied_slot_for(
+    occupied: &mut [bool],
+    owners: &mut [u32],
+    gpu_id: u32,
+    claim: bool,
+) -> Option<usize> {
     if gpu_id == u32::MAX {
         return None;
     }
-    // SAFETY: Caller holds the RM API lock serializing access to `INFOROM_ECC_V41_*`.
-    let occupied = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OCCUPIED) };
-    // SAFETY: Same RM API lock exclusivity covers `INFOROM_ECC_V41_OWNER`.
-    let owners = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OWNER) };
+    let len = occupied.len().min(owners.len());
     let mut i = 0usize;
-    while i < GP100_INFOROM_SLOTS {
+    while i < len {
         if occupied[i] && owners[i] == gpu_id {
             return Some(i);
         }
         i += 1;
     }
-    let slot = occupied.iter().position(|&used| !used)?;
+    if !claim {
+        return None;
+    }
+    let slot = occupied[..len].iter().position(|&used| !used)?;
     occupied[slot] = true;
     owners[slot] = gpu_id;
     Some(slot)
+}
+
+/// The InfoROM `ECC` v4.1 slot of `gpu_id`: its own, else a free one (claimed). Runs under the
+/// RM API lock; released by `release_inforom_slots` once `gpus.remove` drops `GpuFacts`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn inforom_ecc_v41_slot(gpu_id: u32) -> Option<usize> {
+    // SAFETY: Caller holds the RM API lock serializing access to `INFOROM_ECC_V41_*`.
+    let occupied = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OCCUPIED) };
+    // SAFETY: Same RM API lock exclusivity covers `INFOROM_ECC_V41_OWNER`.
+    let owners = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OWNER) };
+    occupied_slot_for(occupied, owners, gpu_id, true)
 }
 
 /// Releases any InfoROM slots owned by `gpu_id` after `gpus.remove(gpu_id)` has removed its
@@ -5937,27 +5953,11 @@ static mut LIVE_ECC_EXPECTED_MASKS: [u32; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
 
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn live_ecc_slot_for(gpu_id: u32, claim: bool) -> Option<usize> {
-    if gpu_id == u32::MAX {
-        return None;
-    }
     // SAFETY: Caller holds `nv_rs_live_ecc_lock` protecting all `LIVE_ECC_*` globals.
     let occupied = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_OCCUPIED) };
     // SAFETY: Same lock protects `LIVE_ECC_OWNER`.
     let owners = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_OWNER) };
-    let mut i = 0usize;
-    while i < LIVE_ECC_SLOTS {
-        if occupied[i] && owners[i] == gpu_id {
-            return Some(i);
-        }
-        i += 1;
-    }
-    if !claim {
-        return None;
-    }
-    let slot = occupied.iter().position(|&used| !used)?;
-    occupied[slot] = true;
-    owners[slot] = gpu_id;
-    Some(slot)
+    occupied_slot_for(occupied, owners, gpu_id, claim)
 }
 
 /// Validates generation monotonicity for `slot` under `nv_rs_live_ecc_lock`:
@@ -6190,40 +6190,61 @@ unsafe fn set_live_ecc_expected_mask(gpu_id: u32, generation: u64, expected_mask
     unsafe { nv_rs_live_ecc_lock_release() };
 }
 
-/// Clears live BAR0 FBPA DRAM ECC counts and releases the telemetry slot on teardown.
+/// Clears live BAR0 FBPA DRAM ECC counts and releases the telemetry slot on teardown if
+/// `pci` still belongs to the active generation owning the slot.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn clear_live_ecc(pci: *mut core::ffi::c_void) {
     if pci.is_null() {
         return;
     }
-    // SAFETY: Caller passes a live `nv_rs_pci` token during runtime teardown.
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return;
+    };
+    // SAFETY: `generation_for_pci` verified `pci` is an active registered device.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    // SAFETY: Safe to release the slot for `gpu_id` during teardown.
-    unsafe { release_live_ecc_slot(gpu_id) };
+    // SAFETY: Only releases the slot if it still holds `generation`.
+    unsafe { release_live_ecc_slot_for_generation(gpu_id, Some(generation)) };
 }
 
-/// Releases any live ECC slot owned by `gpu_id` during GPU removal or worker teardown.
+/// Releases any live ECC slot owned by `gpu_id` unconditionally (`expected_generation == None`,
+/// under `nv_rs_rmapi_lock` during GPU removal) or only when the slot generation matches
+/// `Some(expected)` (deferred worker teardown).
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn release_live_ecc_slot(gpu_id: u32) {
-    if gpu_id == u32::MAX {
+unsafe fn release_live_ecc_slot_for_generation(gpu_id: u32, expected_generation: Option<u64>) {
+    if gpu_id == u32::MAX || expected_generation == Some(0) {
         return;
     }
     // SAFETY: Acquires leaf spinlock `nv_rs_live_ecc_lock`.
     unsafe { nv_rs_live_ecc_lock_acquire() };
     // SAFETY: `nv_rs_live_ecc_lock` protects all `LIVE_ECC_*` globals.
     if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
-        // SAFETY: Same lock exclusivity covers clearing slot arrays.
-        unsafe {
-            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
-            (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
-            (&mut *ptr::addr_of_mut!(LIVE_ECC_GENERATION))[slot] = 0;
-            (&mut *ptr::addr_of_mut!(LIVE_ECC_OWNER))[slot] = 0;
-            (&mut *ptr::addr_of_mut!(LIVE_ECC_OCCUPIED))[slot] = false;
+        // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+        let gens = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_GENERATION) };
+        let should_release = match expected_generation {
+            None => true,
+            Some(expected) => gens[slot] == 0 || gens[slot] == expected,
+        };
+        if should_release {
+            // SAFETY: Same lock exclusivity covers clearing slot arrays.
+            unsafe {
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
+                gens[slot] = 0;
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_OWNER))[slot] = 0;
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_OCCUPIED))[slot] = false;
+            }
         }
     }
     // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
     unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Releases any live ECC slot owned by `gpu_id` during GPU removal.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn release_live_ecc_slot(gpu_id: u32) {
+    // SAFETY: Unconditional release under GPU removal lock.
+    unsafe { release_live_ecc_slot_for_generation(gpu_id, None) };
 }
 
 /// Copies the synchronized `LIVE_ECC_STATES` outputs into `GpuFacts` under `nv_rs_rmapi_lock`,
@@ -14106,14 +14127,16 @@ mod live_ecc_tests {
         let mut stale_gen1 = FbpaEccSnapshot::zero();
         stale_gen1.valid_subp_mask = 0xff;
         stale_gen1.per_subp_sbe[0] = [99, 99];
-        // SAFETY: Serialized test holds `_pool`; delayed generation-1 worker must not overwrite gen 2.
+        // SAFETY: Serialized test holds `_pool`; delayed generation-1 worker poll OR teardown must not wipe gen 2.
         unsafe {
             set_live_ecc_expected_mask(gpu_id, 1, 0x03);
             update_live_ecc_with_generation(gpu_id, 1, &stale_gen1);
+            release_live_ecc_slot_for_generation(gpu_id, Some(1));
             sync_live_ecc_into_facts(gpu_id, 2, &mut facts);
         }
         assert!(facts.live_ecc.valid);
         assert_eq!(facts.live_ecc.dram_sbe, 0);
+        assert!(unsafe { live_ecc_slot_for(gpu_id, false) }.is_some());
         // SAFETY: Serialized test holds `_pool`; syncing under wrong generation (3 != 2) clears live_ecc.
         unsafe {
             sync_live_ecc_into_facts(gpu_id, 3, &mut facts);

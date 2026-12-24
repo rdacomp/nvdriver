@@ -1707,9 +1707,9 @@ fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
 /// `+0x20` and `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
 /// Maps logical partition index `p` to its physical FBPA slot via `active_subp_mask` so
 /// floorswept holes never drop higher active partitions.
-/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable or when
-/// `dram_ecc_enabled` is true without a valid live FBPA sample; GP100 volatile LTC counts
-/// follow stock IRQ-driven zero initialization (`_nv044627rm` / `_nv044860rm`).
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, when
+/// `dram_ecc_enabled` is true without a valid live FBPA sample, or when `ltc_ecc_enabled` is true
+/// (stock divergence SD-99: volatile GP100 LTC ECC counters are not wired yet, so fail closed).
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_counts(
     geo: C0e1EccGeometry,
@@ -1722,7 +1722,8 @@ pub fn fb_c0e1_get_ecc_counts(
     if params.len() < 0x410 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if !geo.geometry_valid || (geo.dram_ecc_enabled && !live_ecc_valid) {
+    // stock divergence SD-99: fail closed instead of returning fabricated zero volatile LTC counts on GP100.
+    if !geo.geometry_valid || geo.ltc_ecc_enabled || (geo.dram_ecc_enabled && !live_ecc_valid) {
         return status::NOT_SUPPORTED;
     }
     let in_slices = get(params, 0x00);
@@ -1782,6 +1783,12 @@ pub fn fb_c0e1_get_ecc_addresses(
         return status::INVALID_ARGUMENT;
     }
     let phys = nth_active_phys_fbpa(active_subp_mask, partition as usize);
+    if active_subp_mask != 0
+        && (active_subp_mask & (1u32 << (phys * 2 + subpartition as usize))) == 0
+    {
+        return status::INVALID_ARGUMENT;
+    }
+    // stock divergence SD-99: fault-address entries are not tracked; fail closed when nonzero ECC errors exist.
     if !live_ecc_valid || per_subp_counts[phys][subpartition as usize] != 0 {
         return status::NOT_SUPPORTED;
     }
@@ -1860,6 +1867,7 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
         let mut s = 0usize;
         while s < subps {
             if active_subp_mask == 0 || (active_subp_mask & (1u32 << (phys * 2 + s))) != 0 {
+                // stock divergence SD-99: latest fault-address entries are not tracked; fail closed on nonzero errors.
                 if per_subp_sbe[phys][s] != 0 || per_subp_dbe[phys][s] != 0 {
                     return status::NOT_SUPPORTED;
                 }
@@ -1975,14 +1983,12 @@ pub fn fb_c0e1_get_ltc_ecc_counts(
     if params.len() < 520 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if !geo.geometry_valid || (aggregate && !inforom_ecc_v41_valid) || (!aggregate && !geo.is_gp100)
-    {
+    // stock divergence SD-99: volatile GP100 LTC ECC counters are not wired yet, so fail closed
+    // (`NV_ERR_NOT_SUPPORTED`) on both non-GP100 and volatile GP100 `0xc0e1010a` queries.
+    if !geo.geometry_valid || !aggregate || !inforom_ecc_v41_valid {
         return status::NOT_SUPPORTED;
     }
     zero_slice(&mut params[..520]);
-    if !aggregate {
-        return status::OK;
-    }
     let parts = geo.partition_count.min(16) as usize;
     let slices = geo.ltc_slice_count.min(2) as usize;
     let mut count = 0usize;

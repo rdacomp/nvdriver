@@ -29741,6 +29741,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     assert_eq!(word(&counts, p1_entry + 0x30), 65335);
     // GP100 (`_nv044860rm` / `_nv045005rm`): returns OK when live DRAM sample is valid (0 LTC errors)
     // and NOT_SUPPORTED when live_ecc_valid is false.
+    // 1. GP100 volatile 0xc0e10101 / 0xc0e1010a with live LTC ECC enabled fail closed (SD-91);
+    // DRAM-only geometry succeeds when live DRAM counts are valid.
     let gp100_geo = crate::rmapi::nvml_ctrl::C0e1EccGeometry {
         partition_count: 16,
         subpartition_count: 2,
@@ -29760,6 +29762,19 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
             gp100_geo,
             0,
+            true,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::NOT_SUPPORTED
+    );
+    let mut gp100_dram_only = gp100_geo;
+    gp100_dram_only.ltc_ecc_enabled = false;
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_dram_only,
+            0,
             false,
             &gp100_dram_sbe,
             &[[0; 2]; 16],
@@ -29769,7 +29784,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     );
     assert_eq!(
         crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
-            gp100_geo,
+            gp100_dram_only,
             0,
             true,
             &gp100_dram_sbe,
@@ -29788,10 +29803,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             &[[0; 8]; 16],
             &mut gp100_ltc,
         ),
-        status::OK
+        status::NOT_SUPPORTED
     );
-    assert_eq!(word(&gp100_ltc, 0), 0);
-    assert_eq!(word(&gp100_ltc, 0x204), 0);
     // Floorswept partition (partition 1 absent -> active_subp_mask = 0xf3, bus_width = 192)
     // and half-width FBPA (partition 3 half -> active_subp_mask = 0x7f, bus_width = 224):
     // partition_count matches active FBPAs, and logical index packs physical slots without dropping P3.
@@ -29921,6 +29934,33 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         );
         assert_eq!(word(&half_counts, 0x10 + 3 * 0x40 + 0x20), 5);
         assert_eq!(word(&half_counts, 0x10 + 3 * 0x40 + 0x30), 0);
+
+        // Disabled subpartition (3, 1) under half-width mask 0x7f must fail closed INVALID_ARGUMENT
+        // in fb_c0e1_get_ecc_addresses, while enabled (3, 0) with 0 counts succeeds.
+        let mut half_addrs = [0u8; 76];
+        half_addrs[0..4].copy_from_slice(&3u32.to_le_bytes());
+        half_addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &[[0; 2]; 16],
+                &mut half_addrs,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        half_addrs[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &[[0; 2]; 16],
+                &mut half_addrs,
+            ),
+            status::OK
+        );
 
         // Unavailable non-GP100 fb_geo: expected_live_ecc_subp_mask requires all 32 subpartitions,
         // and 0xc0e1 count/address controls fail closed instead of guessing 4 partitions.

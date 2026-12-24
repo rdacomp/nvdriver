@@ -2779,6 +2779,57 @@ impl LiveEccState {
             valid: false,
         }
     }
+}
+
+struct LiveEccOutputs<'a> {
+    per_subp_sbe: &'a mut [[u16; 2]; 16],
+    per_subp_dbe: &'a mut [[u16; 2]; 16],
+    per_fbpa_sbe: &'a mut [u32; 16],
+    per_fbpa_dbe: &'a mut [u32; 16],
+    dram_sbe: &'a mut u64,
+    dram_dbe: &'a mut u64,
+    valid_subp_mask: &'a mut u32,
+}
+
+impl LiveEccState {
+    #[inline(never)]
+    fn publish_subpartition_outputs(
+        out: LiveEccOutputs<'_>,
+        effective_valid: u32,
+        mut read_subp: impl FnMut(usize, usize, u32) -> (u16, u16),
+    ) -> (u64, u64) {
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let mut part_sbe = 0u64;
+            let mut part_dbe = 0u64;
+            let mut s = 0usize;
+            while s < 2 {
+                let bit = 1u32 << (i * 2 + s);
+                if (effective_valid & bit) != 0 {
+                    let (subp_s, subp_d) = read_subp(i, s, bit);
+                    out.per_subp_sbe[i][s] = core::hint::black_box(subp_s);
+                    out.per_subp_dbe[i][s] = core::hint::black_box(subp_d);
+                    part_sbe += u64::from(subp_s);
+                    part_dbe += u64::from(subp_d);
+                } else {
+                    out.per_subp_sbe[i][s] = core::hint::black_box(0);
+                    out.per_subp_dbe[i][s] = core::hint::black_box(0);
+                }
+                s += 1;
+            }
+            out.per_fbpa_sbe[i] = core::hint::black_box(part_sbe.min(u64::from(u32::MAX)) as u32);
+            out.per_fbpa_dbe[i] = core::hint::black_box(part_dbe.min(u64::from(u32::MAX)) as u32);
+            total_sbe = total_sbe.saturating_add(part_sbe);
+            total_dbe = total_dbe.saturating_add(part_dbe);
+            i += 1;
+        }
+        *out.dram_sbe = total_sbe;
+        *out.dram_dbe = total_dbe;
+        *out.valid_subp_mask = effective_valid;
+        (total_sbe, total_dbe)
+    }
 
     /// Updates volatile per-subpartition and aggregate ECC deltas from a BAR0 snapshot.
     /// Known-inactive (`expected_subp_mask` bit `0`) and unreadable (`snap.valid_subp_mask` bit `0`)
@@ -2786,7 +2837,6 @@ impl LiveEccState {
     /// never contribute to DRAM totals. If no active subpartition is valid, any expected active
     /// subpartition is missing, or any previously established active subpartition failed in this
     /// poll, `self.valid` becomes `false`.
-    #[inline(never)]
     pub fn update_from_snapshot(
         &mut self,
         snap: &crate::gpu::hbm_clock::FbpaEccSnapshot,
@@ -2799,54 +2849,37 @@ impl LiveEccState {
         };
         self.reconcile_expected_mask(expected_subp_mask);
         let effective_valid = snap.valid_subp_mask & active_subps;
-        let mut total_sbe = 0u64;
-        let mut total_dbe = 0u64;
-        let mut i = 0usize;
-        while i < 16 {
-            let mut part_sbe = 0u64;
-            let mut part_dbe = 0u64;
-            let mut s = 0usize;
-            while s < 2 {
-                let bit = 1u32 << (i * 2 + s);
-                if (effective_valid & bit) != 0 {
-                    let raw_s = core::hint::black_box(snap.per_subp_sbe[i][s]);
-                    let raw_d = core::hint::black_box(snap.per_subp_dbe[i][s]);
-                    if (self.established_subp_mask & bit) == 0 {
-                        self.base_subp_sbe[i][s] = core::hint::black_box(raw_s);
-                        self.base_subp_dbe[i][s] = core::hint::black_box(raw_d);
-                        self.per_subp_sbe[i][s] = core::hint::black_box(0);
-                        self.per_subp_dbe[i][s] = core::hint::black_box(0);
-                        self.established_subp_mask |= bit;
-                    } else {
-                        if raw_s < self.base_subp_sbe[i][s] {
-                            self.base_subp_sbe[i][s] = core::hint::black_box(0);
-                        }
-                        if raw_d < self.base_subp_dbe[i][s] {
-                            self.base_subp_dbe[i][s] = core::hint::black_box(0);
-                        }
-                        let ds = raw_s - self.base_subp_sbe[i][s];
-                        let dd = raw_d - self.base_subp_dbe[i][s];
-                        self.per_subp_sbe[i][s] = core::hint::black_box(ds);
-                        self.per_subp_dbe[i][s] = core::hint::black_box(dd);
-                        part_sbe += u64::from(ds);
-                        part_dbe += u64::from(dd);
-                    }
-                } else {
-                    self.per_subp_sbe[i][s] = core::hint::black_box(0);
-                    self.per_subp_dbe[i][s] = core::hint::black_box(0);
+        let out = LiveEccOutputs {
+            per_subp_sbe: &mut self.per_subp_sbe,
+            per_subp_dbe: &mut self.per_subp_dbe,
+            per_fbpa_sbe: &mut self.per_fbpa_sbe,
+            per_fbpa_dbe: &mut self.per_fbpa_dbe,
+            dram_sbe: &mut self.dram_sbe,
+            dram_dbe: &mut self.dram_dbe,
+            valid_subp_mask: &mut self.valid_subp_mask,
+        };
+        let established = &mut self.established_subp_mask;
+        let base_sbe = &mut self.base_subp_sbe;
+        let base_dbe = &mut self.base_subp_dbe;
+        let _ = Self::publish_subpartition_outputs(out, effective_valid, |i, s, bit| {
+            let raw_s = core::hint::black_box(snap.per_subp_sbe[i][s]);
+            let raw_d = core::hint::black_box(snap.per_subp_dbe[i][s]);
+            if (*established & bit) == 0 {
+                base_sbe[i][s] = core::hint::black_box(raw_s);
+                base_dbe[i][s] = core::hint::black_box(raw_d);
+                *established |= bit;
+                (0, 0)
+            } else {
+                if raw_s < base_sbe[i][s] {
+                    base_sbe[i][s] = core::hint::black_box(0);
                 }
-                s += 1;
+                if raw_d < base_dbe[i][s] {
+                    base_dbe[i][s] = core::hint::black_box(0);
+                }
+                (raw_s - base_sbe[i][s], raw_d - base_dbe[i][s])
             }
-            self.per_fbpa_sbe[i] = core::hint::black_box(part_sbe.min(u64::from(u32::MAX)) as u32);
-            self.per_fbpa_dbe[i] = core::hint::black_box(part_dbe.min(u64::from(u32::MAX)) as u32);
-            total_sbe = total_sbe.saturating_add(part_sbe);
-            total_dbe = total_dbe.saturating_add(part_dbe);
-            i += 1;
-        }
-        self.dram_sbe = total_sbe;
-        self.dram_dbe = total_dbe;
+        });
         self.established_subp_mask &= active_subps;
-        self.valid_subp_mask = effective_valid;
         let missing_expected =
             expected_subp_mask != 0 && (expected_subp_mask & !effective_valid) != 0;
         self.valid = effective_valid != 0
@@ -2914,37 +2947,21 @@ impl LiveEccState {
             expected_subp_mask
         };
         let effective_valid = src.valid_subp_mask & active_subps;
-        let mut total_sbe = 0u64;
-        let mut total_dbe = 0u64;
-        let mut i = 0usize;
-        while i < 16 {
-            let mut part_sbe = 0u64;
-            let mut part_dbe = 0u64;
-            let mut s = 0usize;
-            while s < 2 {
-                let bit = 1u32 << (i * 2 + s);
-                if (effective_valid & bit) != 0 {
-                    let subp_s = core::hint::black_box(src.per_subp_sbe[i][s]);
-                    let subp_d = core::hint::black_box(src.per_subp_dbe[i][s]);
-                    self.per_subp_sbe[i][s] = core::hint::black_box(subp_s);
-                    self.per_subp_dbe[i][s] = core::hint::black_box(subp_d);
-                    part_sbe += u64::from(subp_s);
-                    part_dbe += u64::from(subp_d);
-                } else {
-                    self.per_subp_sbe[i][s] = core::hint::black_box(0);
-                    self.per_subp_dbe[i][s] = core::hint::black_box(0);
-                }
-                s += 1;
-            }
-            self.per_fbpa_sbe[i] = core::hint::black_box(part_sbe.min(u64::from(u32::MAX)) as u32);
-            self.per_fbpa_dbe[i] = core::hint::black_box(part_dbe.min(u64::from(u32::MAX)) as u32);
-            total_sbe = total_sbe.saturating_add(part_sbe);
-            total_dbe = total_dbe.saturating_add(part_dbe);
-            i += 1;
-        }
-        self.dram_sbe = total_sbe;
-        self.dram_dbe = total_dbe;
-        self.valid_subp_mask = effective_valid;
+        let out = LiveEccOutputs {
+            per_subp_sbe: &mut self.per_subp_sbe,
+            per_subp_dbe: &mut self.per_subp_dbe,
+            per_fbpa_sbe: &mut self.per_fbpa_sbe,
+            per_fbpa_dbe: &mut self.per_fbpa_dbe,
+            dram_sbe: &mut self.dram_sbe,
+            dram_dbe: &mut self.dram_dbe,
+            valid_subp_mask: &mut self.valid_subp_mask,
+        };
+        let _ = Self::publish_subpartition_outputs(out, effective_valid, |i, s, _| {
+            (
+                core::hint::black_box(src.per_subp_sbe[i][s]),
+                core::hint::black_box(src.per_subp_dbe[i][s]),
+            )
+        });
         let missing_expected =
             expected_subp_mask != 0 && (expected_subp_mask & !effective_valid) != 0;
         self.valid = src.valid && effective_valid != 0 && !missing_expected;
