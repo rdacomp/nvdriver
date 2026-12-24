@@ -312,6 +312,39 @@ class Drain(unittest.TestCase):
             restarted.save_state()
             restarted.close()
 
+    def test_a_boot_during_a_held_poll_starts_the_loss_count_again(self):
+        packed, _ = self.rings()
+        gpu = self.gpu()
+        packed.record(0x1000, [])
+        packed.lost = 2  # from before this daemon's first poll
+        write_stream(self.path, [packed])
+        self.assertIn("2 qwords lost", parsed(gpu.poll())[1][0])
+        for booted, lost, want in ((False, 5, None), (True, 8, "8 qwords lost")):
+            lo = packed.put
+            packed.record(0x2000, [1])
+            packed.poison(lo, packed.put)
+            packed.lost = 5 if not booted else packed.lost + 1
+            write_stream(self.path, [packed])
+            notes = parsed(gpu.poll())[1]  # the newest record is lost: read once more
+            self.assertEqual(len(notes), 1, notes)
+            if booted:
+                packed.restart()
+                for _ in range(4):
+                    packed.record(0x3000, [2])
+                packed.lost = lost
+                write_stream(self.path, [packed])
+            notes = [n for n in parsed(gpu.poll())[1] if "qwords lost" in n]
+            self.assertEqual([want in n for n in notes] if want else notes, [True] if want else [])
+            self.assertEqual(gpu.poll(), [])
+        gpu.save_state()
+        gpu.close()
+        gpu = self.gpu()  # a later daemon does not report them again
+        packed.record(0x3000, [3])
+        packed.lost += 1
+        write_stream(self.path, [packed])
+        self.assertIn("1 qwords lost", parsed(gpu.poll())[1][0])
+        gpu.close()
+
     def test_a_ring_that_lost_everything_is_reported(self):
         packed, _ = self.rings()
         packed.put = packed.lost = 61
@@ -659,12 +692,12 @@ class RotationBudget(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path, link = os.path.join(root, "state.json"), os.path.join(root, "link")
             os.symlink(path, link)
-            for text, good in (('{"LOGRM": [7, 9]}', True), ("[1, 2]", False), ('{"LOGRM": 7}', False),
-                               ('{"LOGRM": [7]}', False), ('{"LOGRM": [7, -1]}', False), ('{"LOGRM": ["7", 9]}', False)):
+            for text, good in (('{"LOGRM": [7, 9, 0]}', True), ("[1, 2]", False), ('{"LOGRM": 7}', False),
+                               ('{"LOGRM": [7, 9]}', False), ('{"LOGRM": [7, -1, 0]}', False), ('{"LOGRM": ["7", 9, 0]}', False)):
                 with open(path, "w") as f:
                     f.write(text)
                 if good:
-                    self.assertEqual(d.load_state(path), {"LOGRM": [7, 9]})
+                    self.assertEqual(d.load_state(path), {"LOGRM": [7, 9, 0]})
                     self.assertRaises(OSError, d.load_state, link)
                 else:
                     self.assertRaises(ValueError, d.load_state, path)
@@ -686,10 +719,23 @@ class RotationBudget(unittest.TestCase):
             path = os.path.join(root, "state.json")
             os.symlink(os.path.join(root, "elsewhere"), path + ".tmp")
             gpu = d.Gpu("0000:01:00.0", "", root, None, None, None)
-            gpu.state = {"LOGRM": [7, 9]}
+            gpu.state = {"LOGRM": [7, 9, 0]}
             gpu.save_state()
-            self.assertEqual(d.load_state(path), {"LOGRM": [7, 9]})
+            self.assertEqual(d.load_state(path), {"LOGRM": [7, 9, 0]})
             self.assertFalse(os.path.lexists(os.path.join(root, "elsewhere")))
+
+    def test_a_state_that_cannot_be_saved_is_kept_and_tried_again(self):
+        with tempfile.TemporaryDirectory() as root:
+            gpu = d.Gpu("0000:01:00.0", "", root, None, None, None)
+            gpu.state = {"LOGRM": [7, 9, 0]}
+            with unittest.mock.patch.object(d, "open_private", side_effect=OSError("disk full")), \
+                    unittest.mock.patch.object(d, "log") as log:
+                gpu.save_state()
+                gpu.save_state()
+            self.assertEqual(log.call_count, 1)
+            self.assertEqual(gpu.last("LOGRM"), [7, 9, 0])
+            gpu.save_state()
+            self.assertEqual(d.load_state(gpu.state_path), {"LOGRM": [7, 9, 0]})
 
     def test_an_archive_is_locked_until_the_last_recorder_ends(self):
         with tempfile.TemporaryDirectory() as root:

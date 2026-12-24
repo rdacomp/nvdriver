@@ -161,11 +161,11 @@ def lock_root(root):
 
 
 def load_state(path):
-    """{ring: [put, timestamp before it]} as saved by an earlier run."""
+    """{ring: [put, timestamp before it, qwords lost until then]} as saved by an earlier run."""
     with os.fdopen(open_regular(path, os.O_RDONLY)) as f:
         state = json.load(f)
     if not isinstance(state, dict) or not all(
-            isinstance(v, list) and len(v) == 2 and all(type(n) is int and 0 <= n < 1 << 64 for n in v) for v in state.values()):
+            isinstance(v, list) and len(v) == 3 and all(type(n) is int and 0 <= n < 1 << 64 for n in v) for v in state.values()):
         raise ValueError("not a saved state")
     return state
 
@@ -296,8 +296,9 @@ class Gpu:
             log(f"{self.state_path}: unreadable ({e!r}), starting from each ring's oldest record")
             self.saved = {}
         self.fd = None
-        self.cursors, self.lost, self.state = {}, {}, {}
-        self.held = set()  # rings whose newest record the last poll could not decode
+        self.cursors, self.state = {}, {}
+        self.held = {}  # ring whose newest record the last poll could not decode: its state then
+        self.unsaved = None  # why the last save_state failed
 
     def close(self):
         self.segs.close()
@@ -332,18 +333,21 @@ class Gpu:
         the timestamp before that `put` is unchanged; otherwise GSP-RM booted again since and it starts over. A
         `put` that the ring has lapped since cannot be checked and is kept (the qwords count as skipped)."""
         cur = self.cursors.setdefault(name, g.RingCursor())
-        saved = self.state.get(name) or self.saved.get(name)
-        if not saved:
-            cur.seen = 0
-        elif saved[0] > put:
-            cur.seen = 0
-        else:
-            # the timestamp slot must still be intact after it was read; if not, keep the saved position
-            ts = struct.unpack("<Q", self.pread(8, ring_off + g.slot(saved[0] - 1, size // 8 - 1)))[0]
-            put_after = struct.unpack("<Q", self.pread(8, ring_off))[0]
-            lapped = saved[0] - 1 < g.log_intact_from(size, put, put_after)
-            cur.seen = saved[0] if lapped or ts == saved[1] else 0
+        saved = self.last(name)
+        cur.seen = saved[0] if saved and self.same_boot(saved, ring_off, size, put) else 0
         return cur
+
+    def last(self, name):
+        return self.state.get(name) or self.saved.get(name)
+
+    def same_boot(self, then, ring_off, size, put):
+        """Whether the ring still goes on from its state `then`."""
+        if then[0] > put:
+            return False
+        # the timestamp slot must still be intact after it was read; if not, nothing speaks against it
+        ts = struct.unpack("<Q", self.pread(8, ring_off + g.slot(then[0] - 1, size // 8 - 1)))[0]
+        put_after = struct.unpack("<Q", self.pread(8, ring_off))[0]
+        return then[0] - 1 < g.log_intact_from(size, put, put_after) or ts == then[1]
 
     def poll(self):
         """Lines for the records written since the previous poll, all rings, by GSP timestamp. The file is open
@@ -367,17 +371,12 @@ class Gpu:
             off = ring_off + size
             if cap <= 0:
                 continue
-            known, self.lost[name] = self.lost.get(name, lost), lost
             if not put:
                 continue
             last = ring_off + g.slot(put - 1, cap)  # the newest record's timestamp
             anchor = self.pread(8, last)
             cur = self.cursor(name, ring_off, size, put)
             seen = cur.seen
-            if not seen and (name in self.state or name in self.saved) and name not in self.held:
-                known = 0  # GSP-RM booted again: the driver counts from 0 again
-            if lost > known:
-                notes.append(f"{name} # {lost - known} qwords lost: GSP-RM overwrote them before the driver copied them")
             floor = max(0, put - cap)
             lo = max(floor, seen - LOOKBACK)
             if put <= max(seen, floor):
@@ -387,8 +386,15 @@ class Gpu:
             lap = g.log_intact_from(size, put, put_after)
             if put_after < put or (lap < put and self.pread(8, last) != anchor):
                 continue  # GSP-RM booted again while we read; the next poll starts over
+            # what was reported of this boot's losses: the driver counts from 0 again at each boot
+            told = self.held.get(name)
+            if not (told and self.same_boot(told, ring_off, size, put)):
+                told = self.last(name) if seen else None
+            known = told[2] if told else 0
+            if lost > known:
+                notes.append(f"{name} # {lost - known} qwords lost: GSP-RM overwrote them before the driver copied them")
             q = lambda i: struct.unpack_from("<Q", data, 8 * (i - lo))[0] if lo <= i < put else 0
-            done = [put, q(put - 1)]
+            done = [put, q(put - 1), lost]
             try:
                 # `lap` is at most the `put` this poll is committing: a later lap is charged on the next poll.
                 batch, skipped, spans = cur.advance(q, put, max(lo, lap), lost)
@@ -399,9 +405,9 @@ class Gpu:
                 notes.append(f"{name} # decode error over qwords {seen}..{put}: {e!r}")
                 continue
             if cur.tail_lost and name not in self.held:
-                self.held.add(name)
+                self.held[name] = done
                 continue  # nothing of it was logged or saved, so the next poll reads the same qwords again
-            self.held.discard(name)
+            self.held.pop(name, None)
             self.state[name] = done
             if skipped:
                 notes.append(f"{name} # {skipped} qwords overwritten in the host mirror before this daemon read them")
@@ -418,19 +424,27 @@ class Gpu:
         return lines
 
     def save_state(self):
+        """A failure is logged and tried again at the next poll: the other GPUs' rings must not wait for it."""
         if not self.state:
             return
-        self.saved.update(self.state)
-        self.state = {}
         tmp = self.state_path + ".tmp"
         try:
-            os.unlink(tmp)  # whatever is left there must not keep the state from being saved
-        except FileNotFoundError:
-            pass
-        with open_private(tmp, "w") as f:
-            json.dump(self.saved, f)
-        os.replace(tmp, self.state_path)
-        os.chmod(self.state_path, FILE_MODE)
+            try:
+                os.unlink(tmp)  # whatever is left there must not keep the state from being saved
+            except FileNotFoundError:
+                pass
+            with open_private(tmp, "w") as f:
+                json.dump({**self.saved, **self.state}, f)
+            os.replace(tmp, self.state_path)
+            os.chmod(self.state_path, FILE_MODE)
+        except OSError as e:
+            if str(e) != self.unsaved:
+                log(f"{self.state_path}: not saved, a restart would log records again: {e}")
+            self.unsaved = str(e)
+            return
+        self.unsaved = None
+        self.saved.update(self.state)
+        self.state = {}
 
 
 class TraceRecorder:
