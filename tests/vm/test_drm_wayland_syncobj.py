@@ -2385,7 +2385,6 @@ static inline void kvfree(void *p) { free(p); }
 static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
-struct sg_table { int dummy; };
 
 struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
 struct nv_rs_modeset_vram_alloc {
