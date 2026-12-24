@@ -3,14 +3,16 @@
 # Void Linux (runit; modules signed only when a key is there or the kernel requires it).
 # - NEVER overwrites the installed stock driver's modules (580: /lib/modules/$(uname -r)/kernel/nvidia-580-open/*)
 # - Keeps the distribution's entry with the stock nvidia as permanent default GRUB entry 0
-# - Adds GRUB entries for Stage 1 and (580 only) Stage 2: one-shot via `sudo grub-reboot` on Ubuntu, picked in the
-#   GRUB menu elsewhere (GRUB_DEFAULT stays as it is and nothing writes grubenv)
+# - Adds GRUB entries for Stage 1 and, where the form has it (580 and 620), Stage 2: one-shot via `sudo grub-reboot`
+#   on Ubuntu, picked in the GRUB menu elsewhere (GRUB_DEFAULT stays as it is and nothing writes grubenv)
 # - Starts its boot hook from a systemd unit (systemd) or from a core service of its own, before the services (runit)
 # - The installed driver release (tools/desktop_release.sh: 580.x or a compiled-in driver profile's release such as
 #   615.71.09, NV_RS_DRIVER_VERSION overrides) selects what Stage 1 loads; for a driver profile build the bridge with
-#   `make modeset-bridge NV_RS_MODESET_RELEASE=<release>` first. Stage 2 is 580-only: on a host whose installed
-#   release is not 580.x, NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack (its Stage 2 entry needs no stock
-#   module; its Stage 1 entry needs the 580 stock modules)
+#   `make modeset-bridge NV_RS_MODESET_RELEASE=<release>` first. Stage 2 is for 580 and form 620 (nvidia_rs_modeset.ko
+#   serves 620 userspace); a profile form without Stage 2 can still install the 580 stack with
+#   NV_RS_DRIVER_VERSION=580.178.04 (its Stage 2 entry needs no stock module; its Stage 1 entry needs the 580 stock
+#   modules)
+# - The menu entries come from nv_rs_grub_entry (tools/desktop_release.sh), which prints an entry without installing
 # - The modules must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh). On a
 #   machine without Secure Boot, module.sig_enforce or lockdown, NV_RS_ALLOW_UNSIGNED=1 accepts unsigned modules,
 #   unless an entry this install publishes (GRUB_CMDLINE_LINUX*) or one the menu already offers enforces signatures
@@ -51,8 +53,10 @@ fi
 # order as grub-mkconfig, keeping their assignments inside this subshell.
 KERNEL_CMDLINE="$(
     set +u
+    # shellcheck source=/dev/null # the machine's GRUB defaults
     . /etc/default/grub >&2
     for config in /etc/default/grub.d/*.cfg; do
+        # shellcheck source=/dev/null
         if [ -f "$config" ]; then . "$config" >&2; fi
     done
     printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
@@ -66,10 +70,10 @@ fi
 
 KERNEL_OPEN="${REPO_ROOT}/kernel-open"
 BRIDGE_KO="${KERNEL_OPEN}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
-# Stage 2 (own nvidia_rs_modeset.ko / nvidia_rs_drm.ko) speaks 580's nvkms-api.h: 580 only.
+# Stage 2 (own nvidia_rs_modeset.ko / nvidia_rs_drm.ko): 580 and form 620 (nv_rs_form_has_stage).
 STAGE2_MODULES=(nvidia_rs_modeset nvidia_rs_drm)
 desktop_modules=("${KERNEL_OPEN}/nvidia_rs.ko")
-if [ "${NV_RS_FORM}" = 580 ]; then
+if nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
     for module in "${STAGE2_MODULES[@]}"; do
         desktop_modules+=("${KERNEL_OPEN}/${module}.ko")
     done
@@ -116,19 +120,12 @@ if [ "${NV_RS_FORM}" != 580 ]; then
     fi
     # the checkout compiles the release in (nv_rs_desktop_release); the staged core must have been built with it too
     nv_rs_check_core_profile "${STAGE}/nvidia_rs.ko" "${NV_RS_RELEASE}" || exit 1
-    # Stage 1 is a driver profile's only entry, and its hook reads the stock modules' dependencies from these files and loads
-    # them for this kernel: each must be in its module tree (or built in) before the earlier entries are withdrawn.
+    # Stage 1 is every profile form's default entry, and its hook reads the stock modules' dependencies from these
+    # files and loads them for this kernel: each must be in its module tree (or built in) before the earlier
+    # entries are withdrawn.
     for module in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         nv_rs_stock_deps_installed "${KVER}" "${module}" || exit 1
     done
-    # Stage 1 cannot boot the GPU without the release's GSP-RM firmware: checked before the entries are withdrawn
-    # (1b), so the operator can install it and run again with the earlier desktop entry still offered.
-    MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${NV_RS_RELEASE}")"
-    if [ -n "${MISSING_RELEASE_FW}" ]; then
-        echo "error: GSP-RM ${NV_RS_RELEASE} firmware not usable under /lib/firmware:${MISSING_RELEASE_FW}" \
-            "(installed by the ${NV_RS_RELEASE} driver itself); Stage 1 cannot boot the GPU without it" >&2
-        exit 1
-    fi
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
 else
     # The bridge Stage 1 loads must be of the 580 form (NV_RS_MODESET_RELEASE 580.x, its MODULE_VERSION): a bridge built
@@ -159,9 +156,18 @@ else
 fi
 
 # What a Stage 1 boot needs besides the release files, checked before any entry is withdrawn (1b) so that the earlier
-# desktop entry stays offered while the operator fixes it: the chip's cold-boot ucodes, and the target kernel's image
-# and initramfs, which the entries name (Debian/Ubuntu: initrd.img-KVER; the generic path also takes initramfs-KVER.img).
-nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${NV_RS_RELEASE}" "${REPO_ROOT}" "withdrawing the desktop entries" || exit 1
+# desktop entry stays offered while the operator fixes it: the chip's cold-boot ucodes, the release's GSP-RM firmware,
+# and the target kernel's image and initramfs, which the entries name (Debian/Ubuntu: initrd.img-KVER; the generic
+# path also takes initramfs-KVER.img).
+nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${NV_RS_RELEASE}" "${REPO_ROOT}" "withdrawing the desktop entries" \
+    "${STAGE}/nvidia_rs.ko" || exit 1
+# After the check above: installing a driver profile's GSP-RM firmware does not help a chip that profile does not boot.
+MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${PCI_BDF}")"
+if [ -n "${MISSING_RELEASE_FW}" ]; then
+    echo "error: GSP-RM ${NV_RS_RELEASE} firmware not usable under /lib/firmware:${MISSING_RELEASE_FW}" \
+        "(installed by the ${NV_RS_RELEASE} driver itself); Stage 1 cannot boot the GPU without it" >&2
+    exit 1
+fi
 # the kernel image the entries name (linux ${BOOT_PREFIX}/vmlinuz-KVER)
 if [ ! -f "/boot/vmlinuz-${KVER}" ]; then
     echo "error: no kernel image /boot/vmlinuz-${KVER}, which the entries boot" >&2
@@ -216,8 +222,8 @@ withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
 nv_rs_finish_uninterrupted /run/nvidia-rs-install.log || exit 1
 # Signing above changes no boot state, so a missing signing key stops the install before this point.
 # Entries an earlier install published keep running its boot hook until this install replaces it, and that hook
-# refuses what this install puts in place of a module it shares (it checks the bridge's release; a driver profile's
-# hook refuses Stage 2). They are withdrawn from the menu first, before any module, hook or rule changes: if this fails or is
+# refuses what this install puts in place of a module it shares (it checks the bridge's release; a profile form
+# without Stage 2 refuses Stage 2). They are withdrawn from the menu first, before any module, hook or rule changes: if this fails or is
 # interrupted the earlier install stays complete, and once it succeeded no menu offers an entry its hook would refuse.
 # The published menu is checked too: an interrupted run (or uninstall) may have changed or removed the source without
 # regenerating the menu, which then still offers entries the hook installed below would refuse.
@@ -243,9 +249,9 @@ if nv_rs_entries_withdrawn "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${KVER}" "${PCI_B
         echo "=== 1b. Regenerating the GRUB menu without the nvidia_rs entries (${HOOK_DESC}) ==="
         nv_rs_grub_update
     fi
-elif [ "${NV_RS_FORM}" != 580 ]; then
+elif ! nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
     if [ -f /etc/grub.d/42_nvidia_rs ] && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
-        echo "=== 1b. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
+        echo "=== 1b. Withdrawing the Stage 2 entry from the GRUB menu ==="
         withdraw_entries ".* \\(Stage 2\\)'"
     elif published_has "nv_rs_desktop=stage2"; then
         # The source no longer offers Stage 2 (withdrawn or removed by an interrupted run) but the menu still does.
@@ -346,9 +352,10 @@ MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 EOF
     printf 'PCI_BDF=%q\nFORM=%q\nINSTALL_KVER=%q\n' "${PCI_BDF}" "${NV_RS_FORM}" "${KVER}"
     # the shared rules, copied from tools/desktop_release.sh
-    declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
+    declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps nv_rs_form_has_stage
     if [ "${NV_RS_FORM}" = 580 ]; then
-        declare -f nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists nv_rs_gsp_image_present
+        declare -f nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists nv_rs_fw_container \
+            nv_rs_chip_family nv_rs_gsp_image_present
         cat <<'EOF'
 if [ "$STAGE" = "stage2" ]; then
     STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
@@ -386,13 +393,16 @@ if [ "$KVER" != "$INSTALL_KVER" ]; then
     exit 1
 fi
 if [ "$STAGE" = "stage2" ]; then
-    echo "nvidia-rs-boot: Stage 2 (nvidia_rs_modeset.ko) is 580-only; this install is for ${DRIVER_VER}" >&2
-    exit 1
+    if ! nv_rs_form_has_stage "$FORM" 2; then
+        echo "nvidia-rs-boot: Stage 2 (nvidia_rs_modeset.ko) is not available for ${DRIVER_VER}" >&2
+        exit 1
+    fi
+else
+    # Load nothing unless the stock modules and the bridge are still this release (no driver update since install).
+    for ko in "$STOCK_MODESET" "$STOCK_DRM" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
+        nv_rs_check_release "$ko" "$DRIVER_VER" || exit 1
+    done
 fi
-# Load nothing unless the stock modules and the bridge are still this release (no driver update since install).
-for ko in "$STOCK_MODESET" "$STOCK_DRM" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
-    nv_rs_check_release "$ko" "$DRIVER_VER" || exit 1
-done
 EOF
     fi
     cat <<'EOF'
@@ -471,7 +481,10 @@ else
     check_nvidia_rs_param pci_target "${PCI_BDF}"
     check_nvidia_rs_param runtime_engines __BOOL_TRUE__
     for arg in "${RELEASE_ARGS[@]}" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"; do
-        check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
+        case "${arg}" in
+            ga10x_gsp=1) check_nvidia_rs_param ga10x_gsp __BOOL_TRUE__ ;; # a bool reads back as Y
+            *) check_nvidia_rs_param "${arg%%=*}" "${arg#*=}" ;;
+        esac
     done
 fi
 
@@ -508,7 +521,8 @@ elif [ "$STAGE" = "stage2" ]; then
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
         ln -sf nvidia-rs-modeset /dev/nvidia-modeset
     fi
-    insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1
+    # fbdev=1: stock nvidia-drm's default (nv_drm_fbdev_module_param = true)
+    insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 fbdev=1 compat_drm_name=1
 else
     echo "nvidia-rs-boot: unknown stage '$STAGE'" >&2
     exit 1
@@ -586,37 +600,9 @@ if [ "${GRUB_STYLE}" = generic ]; then
     done
     GRUB_INSMODS="${GRUB_INSMODS}	insmod $(grub-probe --target=fs /boot)"
 fi
-STAGE_CMDLINE="modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
-
-grub_entry() { # grub_entry N: the menu entry for Stage N
-    if [ "${GRUB_STYLE}" = generic ]; then
-        cat <<EOF
-menuentry '${GRUB_DIST} — nvidia_rs Desktop (Stage $1)' --class gnu-linux --class gnu --class os {
-	load_video
-	set gfxpayload=keep
-	insmod gzio
-${GRUB_INSMODS}
-	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} ${STAGE_CMDLINE} nv_rs_desktop=stage$1
-	initrd	${BOOT_PREFIX}/${INITRD}
-}
-EOF
-        return
-    fi
-    cat <<EOF
-menuentry 'Ubuntu — nvidia_rs Desktop (Stage $1)' --class ubuntu --class gnu-linux --class gnu --class os {
-	recordfail
-	load_video
-	set gfxpayload=\$linux_gfx_mode
-	insmod gzio
-	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
-	insmod part_gpt
-	insmod ext2
-	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} ${STAGE_CMDLINE} nv_rs_desktop=stage$1
-	initrd	${BOOT_PREFIX}/${INITRD}
-}
-EOF
+grub_entry() { # grub_entry N: the menu entry for Stage N (nv_rs_grub_entry)
+    nv_rs_grub_entry "$1" "${GRUB_STYLE}" "${GRUB_DIST}" "${KVER}" "${BOOT_PREFIX}" "${BOOT_UUID}" "${ROOT_UUID}" \
+        "${INITRD}" "${KERNEL_CMDLINE}" "${GRUB_INSMODS:-}"
 }
 {
     cat <<'EOF'
@@ -625,7 +611,7 @@ exec tail -n +3 $0
 # Managed by tools/install_desktop_boot.sh — do not edit manually.
 EOF
     grub_entry 1
-    if [ "${NV_RS_FORM}" = 580 ]; then
+    if nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
         echo ""
         grub_entry 2
     fi
@@ -636,9 +622,10 @@ nv_rs_grub_update
 if [ "${GRUB_STYLE}" = debian ]; then
     grub-set-default 0
 fi
-if [ "${NV_RS_FORM}" != 580 ]; then
-    # No Stage 2 modules from an earlier 580 install next to a Stage 1 of another release. Its menu entry was withdrawn
-    # in step 0, before anything else changed; the modules go only now, after the menu was regenerated again.
+if ! nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
+    # No Stage 2 modules from an earlier 580 or 620 install next to a Stage 1 of a form without Stage 2. Its menu
+    # entry was withdrawn in step 0, before anything else changed; the modules go only now, after the menu was
+    # regenerated again.
     for module in "${STAGE2_MODULES[@]}"; do
         rm -f -- "${DEST_DIR}/${module}.ko"
     done
@@ -654,17 +641,17 @@ if [ "${GRUB_STYLE}" = generic ]; then
     # of /boot/grub. Picking the entry by hand never writes grubenv and falls back to entry 0 on the next boot.
     echo "To boot into nvidia_rs Stage 1 once, pick it in the GRUB menu at the next boot:"
     echo "  '${GRUB_DIST} — nvidia_rs Desktop (Stage 1)'"
-    if [ "${NV_RS_FORM}" = 580 ]; then
+    if nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
         echo "  Stage 2 (zero stock modules): '${GRUB_DIST} — nvidia_rs Desktop (Stage 2)'"
     fi
 else
     echo "To boot once into nvidia_rs Stage 1:"
     echo "  sudo grub-reboot 'Ubuntu — nvidia_rs Desktop (Stage 1)'"
-    if [ "${NV_RS_FORM}" = 580 ]; then
+    if nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
         echo "To boot once into nvidia_rs Stage 2 (zero stock modules):"
         echo "  sudo grub-reboot 'Ubuntu — nvidia_rs Desktop (Stage 2)'"
     fi
 fi
-if [ "${NV_RS_FORM}" != 580 ]; then
-    echo "No Stage 2 entry: Stage 2 (own nvidia_rs_modeset.ko) is 580-only (NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack instead)."
+if ! nv_rs_form_has_stage "${NV_RS_FORM}" 2; then
+    echo "No Stage 2 entry: Stage 2 serves 580 and 620 clients (NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack instead)."
 fi
