@@ -345,6 +345,30 @@ class Drain(unittest.TestCase):
         self.assertIn("1 qwords lost", parsed(gpu.poll())[1][0])
         gpu.close()
 
+    def test_a_daemon_restarted_during_a_held_poll_does_not_report_the_loss_again(self):
+        packed, _ = self.rings()
+        gpu = self.gpu()
+        packed.record(0x1000, [])
+        packed.lost = 2
+        write_stream(self.path, [packed])
+        gpu.poll()
+        gpu.save_state()
+        lo = packed.put
+        packed.record(0x2000, [1])
+        packed.poison(lo, packed.put)
+        packed.lost = 5
+        write_stream(self.path, [packed])
+        self.assertIn("3 qwords lost", parsed(gpu.poll())[1][0])
+        gpu.save_state()
+        gpu.close()
+        gpu = self.gpu()
+        self.assertEqual(gpu.poll(), [])  # still held, and nothing to report again
+        self.assertEqual([n for n in parsed(gpu.poll())[1] if "qwords lost" in n], [])
+        packed.record(0x3000, [3])
+        write_stream(self.path, [packed])
+        self.assertEqual(parsed(gpu.poll())[0], [("LOGINIT", packed.ts, 0x3000, [3])])
+        gpu.close()
+
     def test_a_ring_that_lost_everything_is_reported(self):
         packed, _ = self.rings()
         packed.put = packed.lost = 61
@@ -654,6 +678,20 @@ class RotationBudget(unittest.TestCase):
                 d.Segments(out, "gsp", 300, lambda: None)
             self.assertEqual(e.exception.errno, errno.ELOOP)
             self.assertEqual(os.stat(target).st_mode & 0o777, 0o644)
+
+    def test_a_log_another_user_may_still_read_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = os.path.join(root, "current.log")
+            with open(log, "w") as f:
+                f.write("keep\n")
+            os.link(log, os.path.join(root, "second-name"))
+            with self.assertRaises(PermissionError):
+                d.Segments(root, "gsp", 300, lambda: None)
+            os.unlink(os.path.join(root, "second-name"))
+            with unittest.mock.patch.object(d.os, "geteuid", return_value=os.geteuid() + 1), self.assertRaises(PermissionError):
+                d.open_private(log)
+            with open(log) as f:
+                self.assertEqual(f.read(), "keep\n")
 
     def test_a_segment_is_not_compressed_through_a_link(self):
         for zstd in {d.ZSTD, None}:

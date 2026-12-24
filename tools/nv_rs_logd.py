@@ -126,9 +126,16 @@ def open_regular(path, flags):
 
 
 def open_private(path, mode="a"):
-    """Open `path` for writing with mode 0600, including an existing file that was more open."""
-    fd = open_regular(path, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC))
+    """Open `path` for writing with mode 0600, including an existing file that was more open. A file that belongs to
+    another user or has a second name is an error: the mode would not keep that user from reading it."""
+    fd = open_regular(path, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else 0))
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or st.st_nlink != 1:
+        os.close(fd)
+        raise PermissionError(errno.EPERM, "file of another user, or with a second name", path)
     os.fchmod(fd, FILE_MODE)
+    if "a" not in mode:
+        os.ftruncate(fd, 0)
     return os.fdopen(fd, mode)
 
 
@@ -406,7 +413,9 @@ class Gpu:
                 continue
             if cur.tail_lost and name not in self.held:
                 self.held[name] = done
-                continue  # nothing of it was logged or saved, so the next poll reads the same qwords again
+                if seen:  # the loss is reported: a daemon started before the retry must not report it again
+                    self.state[name] = [*self.last(name)[:2], lost]
+                continue  # no record of it was logged or saved, so the next poll reads the same qwords again
             self.held.pop(name, None)
             self.state[name] = done
             if skipped:
