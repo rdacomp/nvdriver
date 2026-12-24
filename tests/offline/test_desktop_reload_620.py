@@ -64,7 +64,7 @@ modinfo() {
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class Reload620Tests(unittest.TestCase):
-    def reload(self, loaded, rmmod_hang="", insmod_reject="", absent="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0"):
+    def reload(self, loaded, rmmod_hang="", insmod_reject="", absent="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0", running=RELEASE):
         """Reload with the build's modules, each holding its own name, over installed ones that hold "old NAME"
         (ABSENT was not installed). The udevadm command line UDEVADM_FAIL fails the first UDEVADM_FAILS times. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,6 +93,7 @@ class Reload620Tests(unittest.TestCase):
             (work / "sys/module/nvidia_rs/parameters").mkdir()
             for switch in ("gsp_strict", "open_trace"):
                 (work / "sys/module/nvidia_rs/parameters" / switch).write_text("Y\n")
+            (work / "sys/module/nvidia_rs/parameters/ga10x_gsp_rm").write_text(f"{running}\n")
             retained = work / "sys/bus/pci/drivers/nvidia_rs/release_retained"
             retained.touch()
             result = subprocess.run(
@@ -169,6 +170,14 @@ class Reload620Tests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"{stock} is loaded", result.stderr)
                 self.assertEqual(ops, [], ops)
+
+    def test_another_running_release_is_refused_before_anything_changes(self):
+        for running in ("620.85.02", ""):
+            with self.subTest(running=running):
+                result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], running=running)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"the running nvidia_rs has GSP-RM {running or '<unknown>'}", result.stderr)
+                self.assertEqual((ops, self.installed), ([], OLD))
 
     def test_a_hanging_rmmod_stops_without_a_rollback(self):
         start = time.monotonic()

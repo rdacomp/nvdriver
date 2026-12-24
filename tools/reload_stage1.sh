@@ -180,6 +180,15 @@ if [ "${RELOAD_STAGE}" = 2 ]; then
             exit 1
         fi
     done
+    # No module version tells the running release here; a rollback loads the old core with this reload's release arguments.
+    if module_loaded nvidia_rs; then
+        RUNNING_VER="$(cat /sys/module/nvidia_rs/parameters/ga10x_gsp_rm 2>/dev/null || true)"
+        if [ "${RUNNING_VER}" != "${DRIVER_VER}" ]; then
+            echo "error: the running nvidia_rs has GSP-RM ${RUNNING_VER:-<unknown>}, this reload loads ${DRIVER_VER}; a" \
+                "failed teardown could not restore the running stack. Boot the Stage 2 entry instead." >&2
+            exit 1
+        fi
+    fi
 elif [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
     if [ "${NV_RS_FORM}" != 580 ] || [ ! -f "${MOD_DIR}/nvidia_rs_modeset.ko" ] || [ ! -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
         echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
