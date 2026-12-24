@@ -8556,7 +8556,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
     for (cmd, size) in [
         (0x2080_0102u32, 580usize),
         (0x2080_9019, 12_336),
+        (0x2080_90b0, 1_056),
         (0x2080_a0a7, 17_676),
+        (0x2080_a0a8, 23_180),
         (0x2080_a0a8, 32_908),
         (0x2080_a06e, 12),
         (0x2080_a613, 79_936),

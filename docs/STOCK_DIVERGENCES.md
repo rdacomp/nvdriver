@@ -1007,4 +1007,20 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`evict_sysmem_from_l2`, `uflush_checked_pci`),
   `src/nvidia/src/rmapi/memory.rs` (`release`, the eviction's only caller, through the engine the
   caller holds).
+
+## RM control translation
+
+### SD-100: the 595/610 clock and power replies are rebuilt from the 580 ones
+- **Stock:** its own driver answers `0x2080_9019` (12,336 B), `0x2080_a0a7` (17,676 B), `0x2080_a613`
+  (79,936 B), `0x2080_90b0` (1,056 B) and `0x2080_a0a8` (23,180 B) in the caller's layout (recorded from 595.112.07 on a Quadro RTX 6000).
+- **nvdriver:** asks 580 GSP-RM and copies each record to its place at the wider stride. Only the part of a record
+  (and of the `0x2080_a613` tail) seen populated in both layouts is copied: bytes past it are left zero and the
+  reply is still `OK`. In `0x2080_a613`, if channel 9 is empty, `+0x1558` holds the board total from the header.
+- **Why:** the layouts are not in the open headers, and only one card's replies are recorded.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** `nvidia-smi` of 595 or 610 shows N/A or an error for power, energy or clocks on a card
+  other than a TU102, or a different board power than 580 on the same card. A field missing on another card is
+  the first thing to suspect: check the 580 reply for non-zero bytes past the copied part.
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`widen_records`, `decode_single_reply`).
+
 - **Status:** open.
