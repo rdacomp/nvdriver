@@ -4255,6 +4255,10 @@ struct nv_rs_kms_head_commit {{
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
 
+static bool mock_vram_unresolved;
+static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem) {{
+    return mem && mem->is_vidmem && mock_vram_unresolved;
+}}
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
 static bool mock_core_room_ok = true;
@@ -4562,7 +4566,8 @@ int main(void) {{
      * on a modeset and on the fast path, through a ContextDma or (C97E+) a surface address. */
     {{
         static const u32 win_class[] = {{ 0xc37eU, 0xc67eU, 0xc97eU, 0xca7eU }};
-        struct nv_rs_kms_memory fb = {{ .is_vidmem = 1U, .vram_offset = 0x100000U, .rm_ctxdma_handle = 0x1234U }};
+        /* offset 0 is a valid video memory address */
+        struct nv_rs_kms_memory fb = {{ .is_vidmem = 1U, .vram_offset = 0U, .rm_ctxdma_handle = 0x1234U }};
         u32 i, trained;
 
         for (i = 0; i < sizeof(win_class) / sizeof(win_class[0]); i++) {{
@@ -4612,6 +4617,21 @@ int main(void) {{
                 assert(dev.heads[0].hw_cursor_handle_id == 0U);
                 assert(win_log_n == 0U && !wait_ctrl);
                 mock_win_room_ok = true;
+            }}
+            /* Video memory without a resolved address is refused before anything is sent. */
+            if (addr) {{
+                u32 kicks = kick_log_n = 0U, core_put = dev.core_put;
+
+                c.primary_mem = &fb;
+                c.fb_width = 1920U;
+                c.fb_height = 1080U;
+                mock_vram_unresolved = true;
+                win_log_n = 0U;
+                assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+                assert(win_log_n == 0U && kick_log_n == kicks && dev.core_put == core_put);
+                mock_vram_unresolved = false;
+                c.primary_mem = NULL;
+                c.fb_width = c.fb_height = 0U;
             }}
             /* So does a disable and a modeset without a framebuffer: neither gives the window a surface. */
             c.enable = 0U;
