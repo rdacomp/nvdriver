@@ -876,20 +876,20 @@ mod test_locks {
 /// Called after the GP107 owner has blocked restart, joined the worker and
 /// verified PCI DMA quiescence. No runtime engine lookup is needed afterward.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_gpu_dma_retired(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_uvm_iface_gpu_dma_retired(gpu_id: u32, device_lifetime: u64) {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         let _guard = LockGuard::acquire();
-        retire_gpu_channels_locked(gpu_id);
+        retire_gpu_channels_locked(gpu_id, device_lifetime);
     }
     #[cfg(nv_rs_edu_guest)]
-    let _ = gpu_id;
+    let _ = (gpu_id, device_lifetime);
 }
 
 /// The caller holds the RM API lock and has confirmed channel retirement.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn retire_gpu_channels_locked(gpu_id: u32) {
-    unsafe { iface_mut().retire_gpu_channels(gpu_id) };
+pub(crate) unsafe fn retire_gpu_channels_locked(gpu_id: u32, device_lifetime: u64) {
+    unsafe { iface_mut().retire_gpu_channels(gpu_id, device_lifetime) };
     schedule_retirement_retry(true);
 }
 
@@ -905,6 +905,7 @@ pub(crate) unsafe fn retire_gpu_channels_locked(gpu_id: u32) {
 unsafe fn register_live_gpu_inner(
     gpu_id: u32,
     uuid: [u8; 16],
+    device_lifetime: u64,
     pci_device_id: u32,
     fb_size_bytes: u64,
     legacy_arch: Option<(nv_rs_core::gpu::chip_arch::ArchFamily, u32, u32, bool)>,
@@ -916,6 +917,7 @@ unsafe fn register_live_gpu_inner(
 ) {
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
+        desc.device_lifetime = device_lifetime;
         if let Some((family, gpu_arch, gpu_implementation, ecc_enabled)) = legacy_arch {
             desc.family = family;
             desc.gpu_arch = gpu_arch;
@@ -952,6 +954,7 @@ unsafe fn register_live_gpu_inner(
 pub(crate) unsafe fn register_live_gv100(
     gpu_id: u32,
     uuid: [u8; 16],
+    device_lifetime: u64,
     pci_device_id: u32,
     fb_size_bytes: u64,
     pci_dev_cookie: usize,
@@ -964,6 +967,7 @@ pub(crate) unsafe fn register_live_gv100(
         register_live_gpu_inner(
             gpu_id,
             uuid,
+            device_lifetime,
             pci_device_id,
             fb_size_bytes,
             None,
@@ -988,6 +992,7 @@ pub(crate) unsafe fn register_live_gv100(
 pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_id: u32,
     uuid: [u8; 16],
+    device_lifetime: u64,
     pci_device_id: u32,
     fb_size_bytes: u64,
     family: nv_rs_core::gpu::chip_arch::ArchFamily,
@@ -1002,6 +1007,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
         register_live_gpu_inner(
             gpu_id,
             uuid,
+            device_lifetime,
             pci_device_id,
             fb_size_bytes,
             Some((family, gpu_arch, gpu_implementation, ecc_enabled)),

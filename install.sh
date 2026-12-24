@@ -1756,6 +1756,7 @@ reload_module() {
 restore_gpu_binding() {
   local dev=$1 minor=$2 bdf=${1##*/} driver=${1%/*}
   local attempt attempts=5 next_minor actual_minor verified_binding after_binding
+  bind_issued=0
   # Legacy PF probe can be rejected while deferred teardown drains.
   for ((attempt=1; attempt<=attempts; attempt++)); do
     if [ -e "$dev" ]; then
@@ -1776,6 +1777,10 @@ restore_gpu_binding() {
       echo "Leaving $bdf unbound: its original GPU minor $minor is not the next free minor." >&2
       return 1
     fi
+    # Record the bind write separately from its verification: the kernel can
+    # bind the device and queue a udev add event even when the write reports
+    # failure or the following identity/minor check rejects it.
+    bind_issued=1
     if printf '%s\n' "$bdf" | sudo tee "$driver/bind" >/dev/null; then
       if [ ! -e "$dev" ]; then
         echo "Could not restore $bdf: PCI bind returned success but the device is no longer bound." >&2
@@ -1828,10 +1833,17 @@ restore_gpu_binding() {
 # nv_rs_gpu_owner_remove logs the same phrase when retirement fails.
 # A drain or a busy stop does not, and installation can be retried.
 driver_reports_reboot_required() {
-  local bdf=$1 log line
-  log=$(journalctl -k -o cat --no-pager 2>/dev/null || true)
+  local bdf=$1 log line read=0
+  if log=$(sudo journalctl -k -o cat --no-pager 2>/dev/null); then
+    read=1
+  fi
   if [ -z "$log" ]; then
-    log=$(dmesg 2>/dev/null || true)
+    if log=$(sudo dmesg 2>/dev/null); then
+      read=1
+    fi
+  fi
+  if [ "$read" != 1 ]; then
+    return 2
   fi
   while IFS= read -r line; do
     case "$line" in
@@ -1853,7 +1865,7 @@ restore_prepared_devices() {
   local i dev bdf alias alias_dev name loaded minor mounted_alias expected_vfs actual_vfs
   local snap_dev snap_bdf
   local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
-  local layout_conflict=0 restored_binding_any=0
+  local layout_conflict=0 restored_binding_any=0 bind_issued_any=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
   local alias_pins=() alias_bind_args=() pin
   local -A restore_by_minor=() draining_prepared=() layout_changed=()
@@ -1867,10 +1879,18 @@ restore_prepared_devices() {
     return
   fi
   if [ -n "$preparing" ]; then
-    if driver_reports_reboot_required "${preparing##*/}"; then
+    local prepare_state=0
+    driver_reports_reboot_required "${preparing##*/}" || prepare_state=$?
+    if [ "$prepare_state" = 0 ]; then
       echo "Could not confirm removal preparation for $preparing. The driver reports that a reboot is required before binding this GPU again or unloading the module." >&2
       if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
         echo "Leave nvidia-persistenced stopped until the reboot; afterwards run 'sudo systemctl start nvidia-persistenced' if it is not active." >&2
+      fi
+    elif [ "$prepare_state" = 2 ]; then
+      echo "Could not confirm removal preparation for $preparing: the kernel log is unreadable, so the driver's retirement state is unknown." >&2
+      echo "Check the kernel log for a quarantine message: if retirement failed, reboot before binding this GPU again or unloading the module; otherwise close GPU clients and retry installation." >&2
+      if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+        echo "Keep nvidia-persistenced stopped while removal preparation is unknown; start it only after the reboot or a successful retry." >&2
       fi
     else
       echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
@@ -1954,11 +1974,18 @@ restore_prepared_devices() {
     unset 'draining_prepared[$dev]'
     bind_status=0
     restore_gpu_binding "$dev" "$minor" || bind_status=$?
+    if [ "${bind_issued:-0}" = 1 ]; then
+      bind_issued_any=1
+    fi
     if [ "$bind_status" = 0 ]; then
       restored_binding_any=1
     fi
     if [ "$bind_status" != 0 ]; then
-      if [ "$bind_status" = 2 ]; then unverified_binding=1; fi
+      # Any bind write whose verification failed, not only a draining device,
+      # stays out of alias publication and persistence startup.
+      if [ "${bind_issued:-0}" = 1 ] || [ "$bind_status" = 2 ]; then
+        unverified_binding=1
+      fi
       if [ "$bind_status" = 3 ]; then
         layout_changed[$dev]=1
         layout_conflict=1
@@ -2078,7 +2105,7 @@ restore_prepared_devices() {
   # Alias publication can create native major-195 nodes or capability nodes;
   # wait for udev's add events for any rebound nodes, then replay and verify
   # every saved policy regardless of earlier rollback failures.
-  if [ "$restored_binding_any" = 1 ] || [ "$node_policy_recovered_binding" = 1 ]; then
+  if [ "$restored_binding_any" = 1 ] || [ "$bind_issued_any" = 1 ] || [ "$node_policy_recovered_binding" = 1 ]; then
     if ! settle_restored_node_udev; then
       nodes_ok=0
     fi

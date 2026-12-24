@@ -3009,6 +3009,11 @@ fn serve_gp107_runtime(
             return if crate::rmapi_node::legacy_bar1_retained(pci) {
                 Err(Gp107RuntimeError::Uncertain(error))
             } else {
+                // Clean activation failure leaves no retained BAR1: request the
+                // deferred timing restore, which the caller runs only after the
+                // firmware cycle stops and only while not quarantined.
+                *restore_gddr5x = profile.id.is_pascal()
+                    && load_retained_gddr5x_baseline(pci).is_some();
                 Err(Gp107RuntimeError::Clean(error))
             };
         }
@@ -3028,9 +3033,11 @@ fn serve_gp107_runtime(
         }
         let stopped = park_legacy_runtime(pci, clock, None);
         let abandoned = stopped == Ok(false);
-        if events {
-            crate::gp102_events::stop(pci, abandoned);
-        }
+        let irq_close = if events {
+            crate::gp102_events::stop(pci, abandoned)
+        } else {
+            0
+        };
         // Retire the engines first: while their retirement is unconfirmed, memory
         // users may still be active and changing the GDDR5X timing registers is not
         // safe. On an abandoned or unconfirmed retirement the retained baseline
@@ -3042,7 +3049,15 @@ fn serve_gp107_runtime(
         *restore_gddr5x = !abandoned
             && profile.id.is_pascal()
             && load_retained_gddr5x_baseline(pci).is_some();
-        stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
+        if let Err(error) = stopped {
+            return Err(Gp107RuntimeError::Clean(error));
+        }
+        if irq_close != 0 {
+            // The vector handle stayed on the slot for the next start to retry:
+            // do not report clean deactivation while it is still retained.
+            return Err(Gp107RuntimeError::Clean(irq_close));
+        }
+        Ok(())
     }
 }
 
@@ -4138,6 +4153,16 @@ fn restore_retained_gddr5x_baseline(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn gddr5x_timings_quarantined(pci: *mut core::ffi::c_void) -> bool {
+    crate::gp107_firmware::is_quarantined(pci)
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn gddr5x_timings_quarantined(_pci: *mut core::ffi::c_void) -> bool {
+    false
+}
+
 /// Applies the opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (#171) after
 /// restoring any baseline retained from an earlier failed restore or rollback.
 /// Returns `Err(-5)` when a pending or new baseline cannot be restored.
@@ -4145,6 +4170,11 @@ fn apply_opt_in_pascal_gddr5x_timings(
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
 ) -> Result<(), i32> {
+    // An unconfirmed NVDEC scrub or another retained firmware obligation keeps
+    // the GPU quarantined: do not restore the baseline or rewrite timings.
+    if gddr5x_timings_quarantined(pci) {
+        return Err(-16);
+    }
     restore_retained_gddr5x_baseline(pci, guard)?;
     match apply_opt_in_gddr5x_timings(pci, guard) {
         Gddr5xApplyOutcome::Unchanged => {}
@@ -4922,11 +4952,28 @@ mod pm_verify_tests {
             .find("deactivate_runtime_checked(pci, abandoned)")
             .expect("engine retirement");
         let signal = serve
-            .find("*restore_gddr5x =")
+            .rfind("*restore_gddr5x =")
             .expect("timing restore signal");
         assert!(
             retire < signal,
             "GDDR5X restore must wait for confirmed engine retirement"
+        );
+        let clean_activation = serve
+            .find("Gp107RuntimeError::Clean(error))")
+            .expect("clean activation failure");
+        let clean_request = serve[..clean_activation]
+            .rfind("*restore_gddr5x =")
+            .expect("clean activation requests deferred restore");
+        assert!(
+            clean_request < retire,
+            "clean activation failure requests restoration before teardown"
+        );
+        let uncertain_activation = serve
+            .find("Gp107RuntimeError::Uncertain(error))")
+            .expect("uncertain activation failure");
+        assert!(
+            !serve[..uncertain_activation].contains("*restore_gddr5x ="),
+            "uncertain retirement must not request a timing restore"
         );
         assert!(
             !serve.contains("restore_retained_gddr5x_baseline"),
@@ -4961,6 +5008,56 @@ mod pm_verify_tests {
                 "{entry}: GDDR5X timings must be restored after PMU teardown completes"
             );
         }
+    }
+
+    #[test]
+    fn quarantined_scrub_blocks_timing_restore_and_baseline_rewrite() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn apply_opt_in_pascal_gddr5x_timings(")
+            .expect("timing helper");
+        let body = &source[start..];
+        let end = body.find("\n#[cfg(test)]").unwrap_or(body.len());
+        let body = &body[..end];
+        let gate = body
+            .find("if gddr5x_timings_quarantined(pci)")
+            .expect("quarantine gate");
+        assert!(
+            source.contains(
+                "fn gddr5x_timings_quarantined(pci: *mut core::ffi::c_void) -> bool {\n    crate::gp107_firmware::is_quarantined(pci)\n}"
+            ),
+            "the quarantine helper consults the firmware owner state"
+        );
+        let restore = body
+            .find("restore_retained_gddr5x_baseline(pci, guard)?;")
+            .expect("baseline restore");
+        assert!(
+            gate < restore,
+            "an unconfirmed scrubber or retained firmware must block timing writes"
+        );
+    }
+
+    #[test]
+    fn runtime_stop_propagates_a_retained_irq_close_failure() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn serve_gp107_runtime(")
+            .expect("signed runtime callback");
+        let serve = &source[start..];
+        let end = serve
+            .find("\n#[cfg(not(nv_rs_edu_guest))]\nfn note_gp107_firmware(")
+            .expect("next function");
+        let serve = &serve[..end];
+        assert!(
+            serve.contains("let irq_close = if events {"),
+            "the events stop result is captured"
+        );
+        assert!(
+            serve.contains(
+                "if irq_close != 0 {\n            // The vector handle stayed on the slot for the next start to retry:\n            // do not report clean deactivation while it is still retained.\n            return Err(Gp107RuntimeError::Clean(irq_close));\n        }"
+            ),
+            "a failed IRQ close is propagated instead of reporting clean deactivation"
+        );
     }
 
     #[test]

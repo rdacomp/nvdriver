@@ -332,7 +332,13 @@ operation, and a quarantined runtime requires a reboot. If another privileged
 operation replaces the binding between the installer's check and its
 `prepare_remove` write, the preparation can apply to the replacement binding.
 Verify which binding was affected, stop GPU clients, and complete its removal
-and rebind before restarting workloads.
+and rebind before restarting workloads. An interruption after preparation or a
+failed detach can likewise leave the original GP107 binding present and
+unusable. When retirement was not quarantined, close GPU clients, retry the
+`prepare_remove` write, then unbind the device from `nvidia_rs` and bind it
+again to recover it without a reboot. If the driver reports that a reboot is
+required or logs a quarantine reason, reboot instead; retrying preparation does
+not clear a quarantine.
 
 #### Common `./install.sh` options
 
@@ -642,7 +648,11 @@ to the driver's `unbind` file. Preparation stops the runtime worker and
 blocks new runtime starts until the next bind. Only proceed with unbind if
 preparation succeeds. If preparation is interrupted or times out, the driver
 keeps the device bound while the worker retires, and the write can be retried.
-A retry does not clear a quarantine.
+If an interrupted preparation or failed detach left the original binding in
+place, retry this preparation and then complete the unbind and bind to
+`nvidia_rs` to recover a nonquarantined GPU; a retry does not clear a
+quarantine, so a runtime the driver reports as quarantined still requires a
+reboot.
 
 If firmware retirement fails and the driver reports that a reboot is required,
 `dmesg` shows the quarantine reason (`GP107 runtime quarantined` and the stored

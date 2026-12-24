@@ -1032,26 +1032,60 @@ pub(crate) unsafe fn scrub_protected_video(
     chip: ChipId,
 ) -> Result<(), ScrubFailure> {
     use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
+    let pci = lease.pci_token();
+    let reservation = match FirmwareReservation::claim_scrub(pci) {
+        Ok(reservation) => reservation,
+        Err(code) => {
+            return Err(ScrubFailure {
+                code,
+                retirement_confirmed: false,
+            });
+        }
+    };
+    let prior_unconfirmed = reservation.scrub_unconfirmed();
+    let pre_scrub_failure = |code: i32| ScrubFailure {
+        code,
+        retirement_confirmed: !prior_unconfirmed,
+    };
     // SAFETY: the lease owns the live GPU reference and the register lock
     // excludes concurrent BAR0 users.
-    let mut guard = unsafe { lease.lock_register_io()? };
-    let pci = guard.pci_token();
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(code) => return Err(pre_scrub_failure(code)),
+    };
     let mut io = ScrubIo { guard: &mut guard, error: -5 };
-    let required = scrub::scrub_required(&mut io);
-    if !required.map_err(|_| io.error)? {
+    let required = match scrub::scrub_required(&mut io) {
+        Ok(required) => required,
+        Err(_) => return Err(pre_scrub_failure(io.error)),
+    };
+    if !required {
+        if prior_unconfirmed {
+            // Without running the scrubber this attempt cannot confirm the
+            // earlier attempt's NVDEC retirement.
+            return Err(ScrubFailure {
+                code: -16,
+                retirement_confirmed: false,
+            });
+        }
         return Ok(());
     }
     drop(guard);
     // SAFETY: the caller supplies the live lease token and is sleepable; the
     // firmware buffer is owned by `blob` until it drops.
-    let blob = unsafe { FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "nvdec/scrubber"))? };
+    let blob = match unsafe { FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "nvdec/scrubber")) } {
+        Ok(blob) => blob,
+        Err(code) => return Err(pre_scrub_failure(code)),
+    };
     // SAFETY: the lease owns the live GPU reference and the register lock
     // excludes concurrent BAR0 users.
-    let mut guard = unsafe { lease.lock_register_io()? };
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(code) => return Err(pre_scrub_failure(code)),
+    };
     let mut io = ScrubIo { guard: &mut guard, error: -5 };
     let result = scrub::scrub(&mut io, blob.bytes());
-    let (code, error, retirement_confirmed) = match result {
-        Ok(()) => (0, 0, true),
+    let (code, error, retirement_confirmed, nvdec_touched) = match result {
+        Ok(()) => (0, 0, true, true),
         Err(failure) => {
             let retirement_confirmed = failure.retirement_confirmed;
             let (code, error) = match failure.error {
@@ -1065,16 +1099,28 @@ pub(crate) unsafe fn scrub_protected_video(
                 }
                 Error::StillLocked => (6, -5),
             };
-            (code, error, retirement_confirmed)
+            (code, error, retirement_confirmed, failure.nvdec_touched)
         }
     };
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0230, code) };
     if error == 0 {
+        reservation.set_scrub_unconfirmed(false);
         Ok(())
     } else {
+        let resolved = retirement_confirmed && nvdec_touched;
+        let confirmed_for_caller = if prior_unconfirmed {
+            resolved
+        } else {
+            retirement_confirmed
+        };
+        if resolved {
+            reservation.set_scrub_unconfirmed(false);
+        } else if nvdec_touched && !retirement_confirmed {
+            reservation.set_scrub_unconfirmed(true);
+        }
         Err(ScrubFailure {
             code: error,
-            retirement_confirmed,
+            retirement_confirmed: confirmed_for_caller,
         })
     }
 }
@@ -2131,6 +2177,9 @@ struct FirmwareSlot {
     retained: *mut u8,
     original_selector: Option<u32>,
     original_wpr_selector: Option<u32>,
+    /// A prior NVDEC scrub failed without confirmed retirement; NVDEC may
+    /// still run until a later scrub or reset proves it stopped.
+    scrub_unconfirmed: bool,
 }
 
 impl FirmwareSlot {
@@ -2138,6 +2187,7 @@ impl FirmwareSlot {
         !self.retained.is_null()
             || self.original_selector.is_some()
             || self.original_wpr_selector.is_some()
+            || self.scrub_unconfirmed
     }
 }
 
@@ -2146,6 +2196,7 @@ const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
     retained: core::ptr::null_mut(),
     original_selector: None,
     original_wpr_selector: None,
+    scrub_unconfirmed: false,
 };
 
 static FIRMWARE_RESERVATIONS: FirmwareReservations =
@@ -2198,6 +2249,44 @@ impl FirmwareReservation {
             slots[index].bdf = Some(bdf);
             Ok(Self(index))
         })
+    }
+
+    /// Claims the slot for a scrub attempt. A slot that only records an
+    /// earlier unconfirmed scrub is reused so a confirmed retirement can
+    /// clear it; any other quarantine refuses the scrub without touching
+    /// NVDEC. The slot keeps its module pin when the attempt leaves it
+    /// quarantined.
+    fn claim_scrub(pci: *mut c_void) -> Result<Self, i32> {
+        let bdf = pci_bdf(pci).ok_or(-19)?;
+        with_reservations(|slots| {
+            if let Some(index) = slots.iter().position(|slot| slot.bdf == Some(bdf)) {
+                let slot = &slots[index];
+                if !slot.retained.is_null()
+                    || slot.original_selector.is_some()
+                    || slot.original_wpr_selector.is_some()
+                {
+                    return Err(-16);
+                }
+                return Ok(Self(index));
+            }
+            let index = slots.iter().position(|slot| slot.bdf.is_none()).ok_or(-16)?;
+            // SAFETY: the reservation pins the running module until its slot is
+            // released or kept quarantined; module context is live on this call.
+            if !unsafe { nv_rs_gpu_module_get() } {
+                return Err(-19);
+            }
+            slots[index] = EMPTY_SLOT;
+            slots[index].bdf = Some(bdf);
+            Ok(Self(index))
+        })
+    }
+
+    fn scrub_unconfirmed(&self) -> bool {
+        with_reservations(|slots| slots[self.0].scrub_unconfirmed)
+    }
+
+    fn set_scrub_unconfirmed(&self, unconfirmed: bool) {
+        with_reservations(|slots| slots[self.0].scrub_unconfirmed = unconfirmed);
     }
 
     fn retain_selector(&self, original: u32) {
@@ -2604,6 +2693,26 @@ fn acr_framebuffer_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_unconfirmed_slot_counts_as_quarantine() {
+        let mut slot = EMPTY_SLOT;
+        assert!(!slot.quarantined());
+        slot.scrub_unconfirmed = true;
+        assert!(slot.quarantined());
+        slot.scrub_unconfirmed = false;
+        assert!(!slot.quarantined());
+        let source = include_str!("gp107_firmware.rs");
+        assert!(source.contains("let prior_unconfirmed = reservation.scrub_unconfirmed();"));
+        assert!(source.contains("let resolved = retirement_confirmed && nvdec_touched;"));
+        assert!(source.contains("reservation.set_scrub_unconfirmed(true);"));
+        assert!(source.contains("reservation.set_scrub_unconfirmed(false);"));
+        assert!(source.contains("|| self.scrub_unconfirmed"));
+        assert!(
+            source.contains("if !required {\n        if prior_unconfirmed {"),
+            "an unconfirmed obligation cannot be cleared without running the scrubber"
+        );
+    }
 
     #[test]
     fn wpr_restoration_preserves_the_first_saved_selector() {

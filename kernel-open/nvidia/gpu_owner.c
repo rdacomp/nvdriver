@@ -2559,8 +2559,13 @@ bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gp
     }
     mutex_unlock(&owner->runtime_lock);
     if (stopped && *lost)
-        nv_rs_uvm_iface_gpu_dma_retired(gpu_id);
+        nv_rs_uvm_iface_gpu_dma_retired(gpu_id, owner ? owner->key.generation : 0);
     return stopped;
+}
+
+u64 nv_rs_gpu_owner_generation(const struct nv_rs_gpu_owner *owner)
+{
+    return owner ? owner->key.generation : 0;
 }
 
 bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent)

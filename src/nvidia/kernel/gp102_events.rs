@@ -99,6 +99,8 @@ struct Entry {
     lost: AtomicBool,
     /// Stopped with its interrupt closed; the slot is freed by `release_stopped`.
     closed: AtomicBool,
+    /// A previous `nv_rs_irq_close` failed and the handle is kept for retry.
+    close_pending: AtomicBool,
     pending: AtomicU32,
     stall_pending: AtomicBool,
     stall_deferred: AtomicBool,
@@ -143,6 +145,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     on: AtomicBool::new(false),
     lost: AtomicBool::new(false),
     closed: AtomicBool::new(false),
+    close_pending: AtomicBool::new(false),
     pending: AtomicU32::new(0),
     stall_pending: AtomicBool::new(false),
     stall_deferred: AtomicBool::new(false),
@@ -642,6 +645,7 @@ fn reset(e: &Entry) {
     e.stuck.store(0, Ordering::Relaxed);
     e.foreign.store(0, Ordering::Relaxed);
     e.flags.store(0, Ordering::Relaxed);
+    e.close_pending.store(false, Ordering::Relaxed);
     e.seen.store(0, Ordering::Relaxed);
     e.registered.store(0, Ordering::Relaxed);
     e.irqs.store(0, Ordering::Relaxed);
@@ -677,8 +681,26 @@ pub(crate) fn start(pci: *mut c_void) {
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(ENODEV)) };
         return;
     }
-    if find(pci).is_some() {
-        return;
+    if let Some(e) = find(pci) {
+        if !e.close_pending.load(Ordering::Acquire) {
+            return;
+        }
+        // A previous close failed and retained the handle: retry it before
+        // reusing the slot so events can be rearmed on the next open.
+        let irq = e.irq.load(Ordering::Acquire);
+        if !irq.is_null() {
+            // SAFETY: `irq` was published by `start` and never closed because
+            // the previous `nv_rs_irq_close` failed.
+            let closed = unsafe { nv_rs_irq_close(irq) };
+            if closed != 0 {
+                // SAFETY: `pci` is the live device pointer and the note only records it.
+                unsafe { nv_rs_bringup_note(pci, note::START, errno_note(closed)) };
+                return;
+            }
+            e.irq.store(core::ptr::null_mut(), Ordering::Release);
+        }
+        e.close_pending.store(false, Ordering::Release);
+        release(e);
     }
     let Some(e) = claim(pci) else {
         // SAFETY: `pci` is the live device pointer and the note only records it.
@@ -750,7 +772,8 @@ pub(crate) fn start(pci: *mut c_void) {
         // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
         // The vector was live for a moment, so the deferred worker may be looking at the slot.
-        // A failed close keeps the handle on the slot so a later `stop` retries it.
+        // A failed close keeps the handle on the slot so a later `start`/`stop` retries it.
+        e.close_pending.store(closed != 0, Ordering::Release);
         e.closed.store(closed == 0, Ordering::Release);
         return;
     }
@@ -769,16 +792,16 @@ pub(crate) fn start(pci: *mut c_void) {
 /// `abandoned` is set when the runtime stop gave the device up (frozen BAR0 after a PCIe error,
 /// or lost): the interrupt is still closed and the slot released, but BAR0 is left alone.
 #[inline(never)]
-pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
+pub(crate) fn stop(pci: *mut c_void, abandoned: bool) -> i32 {
     if pci.is_null() {
-        return;
+        return 0;
     }
     let Some(e) = find(pci) else {
-        return;
+        return 0;
     };
     if e.closed.load(Ordering::Acquire) {
         // Already closed when arming failed in `start`.
-        return;
+        return 0;
     }
     e.lost.store(abandoned, Ordering::Release);
     e.on.store(false, Ordering::SeqCst);
@@ -793,6 +816,7 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     if closed == 0 {
         e.irq.store(core::ptr::null_mut(), Ordering::Release);
     }
+    e.close_pending.store(closed != 0, Ordering::Release);
     let mut io = Io::new(pci);
     if !abandoned {
         e.clear_owned(&mut io);
@@ -833,6 +857,7 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
         e.stall_serviced.load(Ordering::Relaxed),
     );
     e.closed.store(closed == 0, Ordering::Release);
+    closed
 }
 
 /// Frees the slot of a GP102 whose events were stopped. The caller holds `nv_rs_rmapi_lock`,
@@ -953,6 +978,16 @@ mod tests {
                 "if closed == 0 {\n        e.irq.store(core::ptr::null_mut(), Ordering::Release);\n    }"
             ),
             "a failed close leaves the handle on the slot for a later retry"
+        );
+        assert!(
+            stop.contains("e.close_pending.store(closed != 0, Ordering::Release);")
+                && stop.ends_with("e.closed.store(closed == 0, Ordering::Release);\n    closed\n}\n"),
+            "stop returns the close failure and marks the retained handle for retry"
+        );
+        assert!(
+            start.contains("if !e.close_pending.load(Ordering::Acquire)")
+                && start.contains("e.close_pending.store(false, Ordering::Release);\n        release(e);"),
+            "the next start retries a retained close before claiming a slot"
         );
     }
 }

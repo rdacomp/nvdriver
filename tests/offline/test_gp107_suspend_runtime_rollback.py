@@ -33,6 +33,12 @@ FIXTURE = r"""
 #include <string.h>
 
 typedef uint32_t u32;
+typedef uint64_t u64;
+
+struct nv_rs_gpu_key {
+    u32 index, reserved;
+    u64 generation;
+};
 
 struct mutex {
     bool locked;
@@ -58,6 +64,7 @@ struct nv_rs_pci {
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
+    struct nv_rs_gpu_key key;
     bool gp107;
     struct mutex diagnostic_open;
     struct mutex runtime_lock;
@@ -172,9 +179,10 @@ static bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner)
     (void)owner;
     return g_quiesce_ok;
 }
-static void nv_rs_uvm_iface_gpu_dma_retired(u32 gpu_id)
+static void nv_rs_uvm_iface_gpu_dma_retired(u32 gpu_id, u64 device_lifetime)
 {
     (void)gpu_id;
+    (void)device_lifetime;
 }
 """
 

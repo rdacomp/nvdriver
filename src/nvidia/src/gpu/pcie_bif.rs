@@ -484,7 +484,7 @@ impl PcieBifState {
     /// Deliberately omitted from the full `_nv017105` sequence (stock divergence SD-64):
     /// the `NV_XVE_PRIV_XV_0` bits 7/8 force-and-restore (the controls are already set on
     /// this board and the helper has no BIF policy callbacks to restore them) and the
-    /// `0x137450 = 3` write when `gpu_4de5` is absent.
+    /// `0x137450 = 3` write when `gpu_4de5` is present.
     pub fn force_link_speed_with_pex(
         &self,
         io: &mut impl RegisterIo,

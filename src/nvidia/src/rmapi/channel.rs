@@ -2279,7 +2279,7 @@ pub fn release_userd_orphan<A: RmAlloc>(
 ) {
     match userd.aperture {
         Aperture::Video => {
-            if !channels.userd_orphan(userd.gpu, userd.base) {
+            if !channels.has_video_userd(userd.gpu, userd.base) {
                 memory.drop_video_orphan(userd.gpu, userd.base);
             }
         }
@@ -4547,6 +4547,7 @@ impl<A: RmAlloc> Table<A> {
         let mut result = status::OK;
         for channel in self.channels.iter_mut().flatten().filter(|channel| {
             !channel.retire_pending
+                && !channel.uvm_stopped
                 && channel.client == client
                 && channel.group == group
                 && channel.restore_enable_pending
@@ -5831,6 +5832,9 @@ impl<A: RmAlloc> Table<A> {
             (ch.gpu, ch.group, ch.id, ch.instance)
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
+        let main_installed = entries[..entry_count]
+            .iter()
+            .any(|entry| entry.buffer_id == 0 && entry.gpu_virt_addr != 0);
         let result = engine.promote_ctx(gpu_id, group_id, ch_id, ch_inst, &entries[..entry_count]);
         if result == status::OK && has_main {
             let mut restore_pending = false;
@@ -5843,12 +5847,15 @@ impl<A: RmAlloc> Table<A> {
                     slot.bound = true;
                     // The context block written is the promoted channel's instance; an
                     // evicted sibling keeps its fence until its own context promotion.
-                    if index == ch_index {
-                        if slot.eviction_fenced && !slot.enabled {
+                    // A zero-address MAIN entry is initialization-only: keep the fence
+                    // and never record an enable obligation for it.
+                    if index == ch_index && main_installed {
+                        if slot.eviction_fenced && !slot.enabled && !slot.uvm_stopped {
                             // Promotion released the fence without enabling the channel: a
                             // later normal schedule must restore the enable even when a
                             // pending retry already cleared `schedule_pending` while the
-                            // fence suppressed it.
+                            // fence suppressed it. A UVM-stopped member keeps no
+                            // obligation until its successful UVM rebind.
                             slot.restore_enable_pending = true;
                             restore_pending = true;
                         }
@@ -6080,15 +6087,11 @@ impl<A: RmAlloc> Table<A> {
                 if !group_still_owned {
                     engine.method_buffers_free(ch.gpu, gid);
                 }
-                if ch.userd_aperture == Aperture::Video
-                    || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
-                {
+                // When no memory table is in scope, the early queue push above
+                // already recorded the USERD; release immediately otherwise.
+                if release_userd && let Some(target) = memory_os.as_deref_mut() {
                     let userd = RetiredUserd::of(&ch);
-                    if let Some(target) = memory_os.as_deref_mut() {
-                        release_userd_orphan(self, target.memory, target.os, engine, &userd);
-                    } else {
-                        let _ = self.retired_userds.try_push(userd);
-                    }
+                    release_userd_orphan(self, target.memory, target.os, engine, &userd);
                 }
             }
         }
@@ -6742,6 +6745,32 @@ impl<A: RmAlloc> Table<A> {
             channel.restore_enable_pending = false;
             channel.enabled = false;
             channel.enable_staged = false;
+        }
+    }
+
+    /// Record a successful UVM `PROMOTE_CTX` for one channel (`bind_channel_context`
+    /// calls the engine hook directly instead of `Table::promote_ctx`). A nonzero
+    /// MAIN address installs the context pointer, so it releases the eviction
+    /// fence and records the enable obligation for a non-stopped channel; a
+    /// zero-address initialization-only request leaves the fence in place.
+    pub fn record_uvm_context_promoted(&mut self, client: u32, handle: u32, main_installed: bool) {
+        if !main_installed {
+            return;
+        }
+        let (group, restore_pending) = {
+            let Some(member) = self.channel_mut(client, handle) else {
+                return;
+            };
+            member.bound = true;
+            let restore_pending = member.eviction_fenced && !member.enabled && !member.uvm_stopped;
+            if restore_pending {
+                member.restore_enable_pending = true;
+            }
+            member.eviction_fenced = false;
+            (member.group, restore_pending)
+        };
+        if restore_pending && let Some(group) = self.group_mut(client, group) {
+            group.compute_preemption_restore_pending = true;
         }
     }
 
@@ -10366,6 +10395,7 @@ mod unit_tests {
         put(&mut promote, 12, client);
         put(&mut promote, 16, ch_a);
         put(&mut promote, 40, 1);
+        put(&mut promote, 56, 0x1000);
         assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
         let promoted = table.channel(client, ch_a).unwrap();
         assert!(promoted.bound && !promoted.eviction_fenced);
@@ -10420,6 +10450,7 @@ mod unit_tests {
         put(&mut promote, 12, client);
         put(&mut promote, 16, ch_a);
         put(&mut promote, 40, 1);
+        put(&mut promote, 56, 0x1000);
         assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
         let promoted = table.channel(client, ch_a).unwrap();
         assert!(
@@ -10490,6 +10521,7 @@ mod unit_tests {
         put(&mut promote, 12, client);
         put(&mut promote, 16, first);
         put(&mut promote, 40, 1);
+        put(&mut promote, 56, 0x1000);
         assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
         assert!(!table.channel(client, first).unwrap().eviction_fenced);
         assert!(table.channel(client, second).unwrap().eviction_fenced);
@@ -10499,6 +10531,140 @@ mod unit_tests {
                 .channel(client, second)
                 .unwrap()
                 .restore_enable_pending
+        );
+    }
+
+    /// A zero-address MAIN promotion keeps the eviction fence and records no
+    /// enable obligation; initialization-only binding is preserved.
+    #[test]
+    fn promote_ctx_zero_address_main_keeps_the_eviction_fence() {
+        let (client, group, ch_a) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch_a);
+        let mut engine = ScheduleRetryEngine::new(None);
+        let mut evict = [0u8; 20];
+        put(&mut evict, 12, client);
+        put(&mut evict, 16, ch_a);
+        assert_eq!(table.evict_ctx(&mut engine, client, &evict), status::OK);
+        assert!(table.channel(client, ch_a).unwrap().eviction_fenced);
+
+        let mut promote = [0u8; 560];
+        put(&mut promote, 12, client);
+        put(&mut promote, 16, ch_a);
+        put(&mut promote, 40, 1);
+        assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
+        let promoted = table.channel(client, ch_a).unwrap();
+        assert!(promoted.bound, "initialization-only MAIN still binds");
+        assert!(
+            promoted.eviction_fenced,
+            "zero-address MAIN installs no pointer"
+        );
+        assert!(!promoted.restore_enable_pending);
+        assert!(
+            !table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+    }
+
+    /// An RM promotion of a UVM-stopped member releases the fence but creates
+    /// no enable obligation; compute-preemption restoration skips it, and a
+    /// successful UVM rebind establishes the restoration.
+    #[test]
+    fn promote_ctx_skips_stopped_member_until_uvm_rebind() {
+        let (client, group, ch_a) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch_a);
+        table.channel_mut(client, ch_a).unwrap().on_runlist = true;
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
+        let obj_slot = table.objects.alloc_slot().unwrap();
+        table.objects[obj_slot] = Some(Object {
+            client,
+            handle: 0xc1c0_0001,
+            channel: ch_a,
+            class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
+        });
+        let mut evict = [0u8; 20];
+        put(&mut evict, 12, client);
+        put(&mut evict, 16, ch_a);
+        assert_eq!(table.evict_ctx(&mut engine, client, &evict), status::OK);
+        table.mark_gp107_context_stopped(client, ch_a);
+        assert!(table.channel(client, ch_a).unwrap().uvm_stopped);
+
+        let mut promote = [0u8; 560];
+        put(&mut promote, 12, client);
+        put(&mut promote, 16, ch_a);
+        put(&mut promote, 40, 1);
+        put(&mut promote, 56, 0x1000);
+        assert_eq!(table.promote_ctx(&mut engine, client, &promote), status::OK);
+        let promoted = table.channel(client, ch_a).unwrap();
+        assert!(promoted.bound && !promoted.eviction_fenced);
+        assert!(!promoted.restore_enable_pending);
+
+        // Even a pre-existing obligation must not enable a UVM-stopped member.
+        table
+            .channel_mut(client, ch_a)
+            .unwrap()
+            .restore_enable_pending = true;
+        table
+            .group_mut(client, group)
+            .unwrap()
+            .compute_preemption_restore_pending = true;
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+        put(&mut params, 12, 0);
+        let enables = engine.enables;
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(engine.enables, enables, "stopped member stays disabled");
+        assert!(!table.channel(client, ch_a).unwrap().enabled);
+        assert!(table.channel(client, ch_a).unwrap().uvm_stopped);
+
+        // A successful UVM rebind establishes the enable restoration.
+        assert!(table.set_context_bound(client, ch_a, true));
+        let rebound = table.channel(client, ch_a).unwrap();
+        assert!(!rebound.uvm_stopped && rebound.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+    }
+
+    /// A UVM bind promotes the context through the engine hook directly; a
+    /// nonzero MAIN releases the eviction fence and preserves the enable
+    /// obligation, while zero-address initialization keeps the fence.
+    #[test]
+    fn uvm_context_promotion_releases_fence_only_for_nonzero_main() {
+        let (client, group, ch_a) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch_a);
+        let mut engine = ScheduleRetryEngine::new(None);
+        let mut evict = [0u8; 20];
+        put(&mut evict, 12, client);
+        put(&mut evict, 16, ch_a);
+        assert_eq!(table.evict_ctx(&mut engine, client, &evict), status::OK);
+        table.record_uvm_context_promoted(client, ch_a, false);
+        assert!(table.channel(client, ch_a).unwrap().eviction_fenced);
+        assert!(!table.channel(client, ch_a).unwrap().restore_enable_pending);
+
+        table.record_uvm_context_promoted(client, ch_a, true);
+        let promoted = table.channel(client, ch_a).unwrap();
+        assert!(promoted.bound && !promoted.eviction_fenced);
+        assert!(promoted.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
         );
     }
 }
