@@ -2812,7 +2812,10 @@ pub fn copy_vbios_thermal_channel(dst: &mut VbiosThermalChannel, src: &VbiosTher
 #[inline]
 fn apply_channel_hw_scaling(raw: i32, scaling: i16, offset_hw: i16) -> i32 {
     let prod = i64::from(raw) * i64::from(scaling);
-    let scaled = (prod + 0x80) >> 8;
+    let mut scaled = prod >> 8;
+    if (prod & 0x80) != 0 {
+        scaled += if prod < 0 { -1 } else { 1 };
+    }
     (scaled as i32).saturating_add(i32::from(offset_hw))
 }
 
@@ -10311,6 +10314,15 @@ mod tests {
         assert_eq!(p40_ch.entries[1].offset_hw_fxp, 0x0100);
         assert_eq!(p40_ch.entries[1].min_temp_fxp, (-256 << 8) * 2 + 0x0100);
         assert_eq!(p40_ch.entries[1].max_temp_fxp, 0xfff8 * 2 + 0x0100);
+        // Stock `_nv016161rm` (`0xa779c2..0xa77a25`) sign-dependent rounding when bit 7 of the
+        // product is set (`prod < 0` rounds away from zero by -1, matching `scale_bound`).
+        assert_eq!(apply_channel_hw_scaling(1, -0x80, 0), -2);
+        assert_eq!(apply_channel_hw_scaling(-1, 0x80, 0), -2);
+        assert_eq!(apply_channel_hw_scaling(1, 0x80, 0), 1);
+        assert_eq!(
+            apply_channel_hw_scaling(-0x101, 0x80, 0x0100),
+            (-0x81 - 1) + 0x0100
+        );
         let p40_regs = ThermalEventRegs {
             offset_204a0: 0x0000_0a00,
             ..p4_regs
