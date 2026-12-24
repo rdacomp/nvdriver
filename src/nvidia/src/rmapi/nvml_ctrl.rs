@@ -3193,6 +3193,7 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
 
 fn thermal_channel_status_inner(
     temp_celsius: i32,
+    zero_when_empty: bool,
     eff_mask: impl FnOnce(u32) -> u32,
     offset_sw_for: impl Fn(usize) -> i32,
     params: &mut [u8],
@@ -3201,7 +3202,7 @@ fn thermal_channel_status_inner(
         return status::INVALID_PARAM_STRUCT;
     }
     let eff = eff_mask(get(params, 4));
-    if eff == 0 {
+    if zero_when_empty && eff == 0 {
         zero_slice(params);
         return status::OK;
     }
@@ -3228,7 +3229,7 @@ fn thermal_channel_status_inner(
 /// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
 #[inline(never)]
 pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
-    thermal_channel_status_inner(temp_celsius, |req_mask| req_mask, |_| 0, params)
+    thermal_channel_status_inner(temp_celsius, false, |req_mask| req_mask, |_| 0, params)
 }
 
 /// 0x2080853b (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes) driven by the decoded
@@ -3245,6 +3246,7 @@ pub fn thermal_channel_status_with_regs(
     };
     thermal_channel_status_inner(
         temp_celsius,
+        true,
         |req_mask| req_mask & vc.channel_mask,
         |ch| resolve_channel_offset_sw_fxp(&vc.entries[ch], thermal_event_regs),
         params,
@@ -10323,8 +10325,8 @@ mod tests {
         assert_eq!(word(&info, 0x074), 0x0100);
         assert_eq!(word(&info, 0x078), 0x0a00);
 
-        // Status: zero objMask returns all zeroes (even when temp_celsius <= 0, both with and
-        // without a decoded VBIOS table), while non-zero active masks require temp_celsius > 0;
+        // Status: zero effective objMask returns all zeroes (even when temp_celsius <= 0) when a
+        // decoded VBIOS table is present, while non-zero active masks require temp_celsius > 0;
         // req_mask=0x1000_0003 filters to 0x3 with Ch1 +11 C / +10 C offset.
         let mut stat0 = [0xaa; 1832];
         stat0[4..8].copy_from_slice(&0u32.to_le_bytes());
@@ -10333,11 +10335,6 @@ mod tests {
             status::OK
         );
         assert!(stat0.iter().all(|&b| b == 0));
-
-        let mut stat0_fallback = [0xaa; 1832];
-        stat0_fallback[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(thermal_channel_status(0, &mut stat0_fallback), status::OK);
-        assert!(stat0_fallback.iter().all(|&b| b == 0));
 
         let mut stat0_active = [0xAAu8; 1832];
         stat0_active[4..8].copy_from_slice(&0x3u32.to_le_bytes());
@@ -10365,6 +10362,25 @@ mod tests {
         );
         assert_eq!(word(&stat0_valid, 0x00), 0);
         assert_eq!(word(&stat0_valid, 0x04), 0);
+
+        // GP100 empty-mask responses must match legacy behavior:
+        // temp > 0 with mask=0 returns OK and sets word[0]=1; temp <= 0 returns NOT_SUPPORTED
+        // without touching the caller buffer.
+        let mut gp100_empty_zero_temp = [0xaa; 1832];
+        gp100_empty_zero_temp[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status(0, &mut gp100_empty_zero_temp),
+            status::NOT_SUPPORTED
+        );
+        assert!(gp100_empty_zero_temp[..4].iter().all(|&b| b == 0xAA));
+        assert_eq!(word(&gp100_empty_zero_temp, 0x04), 0);
+        assert!(gp100_empty_zero_temp[8..].iter().all(|&b| b == 0xAA));
+
+        let mut gp100_empty_ok = [0xaa; 1832];
+        gp100_empty_ok[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(thermal_channel_status(37, &mut gp100_empty_ok), status::OK);
+        assert_eq!(word(&gp100_empty_ok, 0x00), 1);
+        assert_eq!(word(&gp100_empty_ok, 0x04), 0);
 
         let mut stat3 = [0u8; 1832];
         stat3[4..8].copy_from_slice(&0x1000_0003u32.to_le_bytes());
