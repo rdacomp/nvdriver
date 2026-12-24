@@ -801,6 +801,26 @@ a new entry starts at SD-26.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
+### SD-100: a channel's own GPFIFO schedule does part of what stock does
+- **Stock:** `_nv019339rm` (internal control of 0xa06f0103) clears physical +0x3b0 (the delayed scheduling flag) for
+  each parameter set except [1, 1, 1], and passes a list of one channel to `_nv028267rm`, with the skip and disable
+  forms included. The disable forms do nothing to a channel that is not on the runlist, and answer OK.
+- **nvdriver:** in a group that runs, the plain form [1, 0, 0] starts the one delayed channel. In a group that is not
+  in use, the call schedules the whole group. It also does so when the submission of a group schedule was not confirmed:
+  that schedule is completed in the same submission, with the enable that a sibling still misses. The other forms start
+  nothing in a group that is in use, and get the answer of the group schedule (OK for a group that runs). While a fault
+  recovery of the group is not confirmed, the plain form also answers OK and starts nothing. A call that is refused or
+  starts nothing before the first engine step keeps the flag, because the flag also records that the channel's free has
+  no engine work to undo. A start that was tried clears it, also when the start fails, and the free then does the full
+  stop.
+- **Why:** the partial work of the skip forms was not traced. One group schedule at a time keeps one retry state.
+- **Stock's likely reason:** guess: bSkipSubmit and bSkipEnable let a client split one start into steps.
+- **Suspect it when:** a client that sets NVOS04 flags bit 6 uses a skip form and its channel does not run, a disable
+  form does not end the delay, a sibling runs before its own schedule, or a schedule after a fault answers OK and the
+  channel does not run.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-100`).
+- **Status:** open.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
