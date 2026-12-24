@@ -44,6 +44,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/wait_bit.h>
 
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
 #include <linux/aperture.h>
@@ -498,6 +499,8 @@ struct nv_rs_gem_object {
 	bool kms_disowned;
 	/* NVKMS memory backing */
 	struct nv_rs_kms_memory *kms_mem;
+	/* Kernel mappings of an in-kernel client's video memory in use (nv_rs_gem_vmap); the removal waits for them. */
+	atomic_t console_vmaps;
 	struct nv_rs_kms_bar1_revoker bar1_revoker;
 	bool bar1_revoker_attached;
 	void __iomem *prime_bar1_io;
@@ -1000,6 +1003,7 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 			rc = nv_rs_kms_mem_kernel_map(nv_gem->nv_dev, mem);
 			if (rc)
 				return rc;
+			atomic_inc(&nv_gem->console_vmaps);
 			iosys_map_set_vaddr_iomem(map, (void __iomem __force *)mem->kmap_addr);
 			return 0;
 		}
@@ -1021,7 +1025,11 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 
 static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
-	(void)obj;
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
+	/* only an in-kernel client's video memory is mapped as I/O memory */
+	if (map->is_iomem && atomic_dec_and_test(&nv_gem->console_vmaps))
+		wake_up_var(&nv_gem->console_vmaps);
 	iosys_map_clear(map);
 }
 #endif
@@ -5505,10 +5513,12 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
  * find. Called after drm_dev_unplug() and the display shutdown: no section sees the device any more once the running
  * ones are waited for, every GEM object gives back its KMS memory, then the device is closed.
  *
- * No kernel BAR1 mapping of video memory can outlive this: nv_rs_gem_vmap() refuses one (#1525), and the removal
- * revokes the static BAR1 kernel mappings of the modeset side (kms_revoke_bar1). System memory that an exported
- * DMA-BUF's importer or a kernel vmap may still use is disowned instead of freed: it stays with the GEM object until
- * its final release, as stock keeps a GEM object's pages until then (nvidia-drm-gem-nvkms-memory.c:39-76).
+ * No kernel BAR1 mapping of video memory can outlive this: nv_rs_gem_vmap() refuses one (#1525) except to an in-kernel
+ * client, whose running draw is waited for (while a program holds /dev/fb0 open, drm_dev_unplug() leaves the console's
+ * damage worker alive), and the removal revokes the static BAR1 kernel mappings of the modeset side (kms_revoke_bar1).
+ * System memory that an exported DMA-BUF's importer or a kernel vmap may still use is disowned instead of freed: it
+ * stays with the GEM object until its final release, as stock keeps a GEM object's pages until then
+ * (nvidia-drm-gem-nvkms-memory.c:39-76).
  */
 static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 {
@@ -5535,6 +5545,10 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 			nv_kms.disown_memory(kms, nv_gem->kms_mem);
 			nv_gem->kms_disowned = true;
 		} else {
+			/* no new one starts: nv_rs_gem_vmap() finds no device */
+			if (!wait_var_event_timeout(&nv_gem->console_vmaps, !atomic_read(&nv_gem->console_vmaps),
+						    5 * HZ))
+				pr_err("nvidia_rs_drm: console buffer still mapped 5 s after the GPU's removal\n");
 			nv_rs_gem_release_kms(nv_gem, kms);
 		}
 		list_del_init(&nv_gem->dev_link);
