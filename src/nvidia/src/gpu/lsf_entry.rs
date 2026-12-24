@@ -187,6 +187,8 @@ impl Segments {
             .and_then(|n| n.checked_add(6))
             .filter(|index| index.checked_mul(4).is_some_and(|end| end < record.len()))
             .ok_or(Error::Descriptor)?;
+        // Stock divergence SD-93: the original wraps these 32-bit segment totals;
+        // refuse an overflow instead of admitting a wrapped small image size.
         let bootloader_code_size = word(1)?;
         let mut ucode_size = bootloader_code_size;
         let mut data_size = word(3)?;

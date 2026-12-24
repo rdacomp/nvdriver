@@ -244,6 +244,12 @@ timeout() {
         mkdir -p "/sys/bus/pci/devices/$bdf/sriov_numvfs"
         touch /work/vfs-broken
       fi
+      if [ -n "${WRONG_MINOR_AFTER_BIND:-}" ] &&
+         [ "$bdf" = "$WRONG_MINOR_AFTER_BIND" ] &&
+         grep -q "^bind:$bdf$" /work/events; then
+        echo 9
+        return 0
+      fi
       if [ -f "/work/minors/$bdf" ]; then cat "/work/minors/$bdf"; else echo 0; fi ;;
     *) printf 'unexpected:timeout %s\n' "$*" >> /work/events; return 98 ;;
   esac
@@ -571,6 +577,12 @@ sudo() {
         IFS=: read -r u g m < "$f"
         printf '%s:%s:666\n' "$u" "$g" > "$f"
       done ;;
+    journalctl)
+      [ "${LOGS_UNREADABLE:-0}" != 1 ] || return 1
+      journalctl "$@"; return $? ;;
+    dmesg)
+      [ "${LOGS_UNREADABLE:-0}" != 1 ] || return 1
+      dmesg "$@"; return $? ;;
     install) printf 'install:%s\n' "$*" >> /work/events; return 1 ;;
     *) printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
   esac
@@ -604,7 +616,8 @@ class InstallPrepareRollback(unittest.TestCase):
                  fail_bind='', unbound_devices=(), publish_alias_on_bind='',
                  replace_recovered_binding_on_check='', work_dir=None,
                  vf_counts=None, vf_driver_bound=(), enable_vfs_on_unbind='',
-                 fail_persistenced_start='0', extra_env=None):
+                 fail_persistenced_start='0', extra_env=None,
+                 logs_unreadable='0', wrong_minor_after_bind=''):
         if work_dir is None:
             ctx = tempfile.TemporaryDirectory()
         else:
@@ -814,6 +827,8 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'FAIL_PERSISTENCED_START',
                        fail_persistenced_start,
                        '--setenv', 'FAIL_UDEV_SETTLE', fail_udev_settle,
+                       '--setenv', 'LOGS_UNREADABLE', logs_unreadable,
+                       '--setenv', 'WRONG_MINOR_AFTER_BIND', wrong_minor_after_bind,
                        '--setenv', 'NVDRIVER_NODE_POLICY_STATE_DIR',
                        '/work/device-node-policy',
                        '--setenv', 'NVDRIVER_POLICY_LOCK', '/work/policy.lock']
@@ -2959,6 +2974,74 @@ class InstallPrepareRollback(unittest.TestCase):
         self.assertNotIn('reboot is required', proc.stderr)
         # master stops the calibrator before unloading (nvdriver-tune.service)
         self.assertEqual(events, ['systemctl:stop nvdriver-tune.service', 'prepare:0000:01:00.0'])
+
+    def test_prepare_failure_reports_unknown_when_logs_are_unreadable(self):
+        proc, events = self.exercise(
+            fail_prepare='1', logs_unreadable='1', persistenced_active='1',
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'Could not confirm removal preparation for '
+            '/sys/bus/pci/drivers/nvidia_rs/0000:01:00.0: the kernel log is '
+            "unreadable, so the driver's retirement state is unknown.",
+            proc.stderr,
+        )
+        self.assertIn('reboot before binding this GPU again', proc.stderr)
+        self.assertIn('retry installation', proc.stderr)
+        self.assertIn(
+            'Keep nvidia-persistenced stopped while removal preparation is unknown',
+            proc.stderr,
+        )
+        self.assertNotIn('It may be draining; retry installation.', proc.stderr)
+        self.assertNotIn('bind:0000:01:00.0', events)
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_settles_udev_after_an_unverified_rebind(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600')},
+            recreate_policy_nodes='1',
+            fail_bind_with_device='0000:01:00.0',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        settle = 'udevadm:settle --timeout=30'
+        self.assertIn(settle, events)
+        self.assertLess(events.index('bind:0000:01:00.0'), events.index(settle))
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
+
+    def test_rollback_settles_udev_when_post_bind_minor_verification_fails(self):
+        proc, events, states, _ = self.exercise(
+            devices=('0000:01:00.0',),
+            legacy=('0000:01:00.0',),
+            fail_unbind_after_effect='0000:01:00.0',
+            persistenced_active='1',
+            aliases='1',
+            policy_nodes={
+                'nvidia0': ('1000', '1001', '600'),
+                'nvidia-rs-rmapi-gpu0': ('1000', '1001', '600'),
+            },
+            recreate_policy_nodes='1',
+            wrong_minor_after_bind='0000:01:00.0',
+            return_policy=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            'PCI bind assigned GPU minor 9 to 0000:01:00.0, expected 0.',
+            proc.stderr,
+        )
+        settle = 'udevadm:settle --timeout=30'
+        self.assertIn(settle, events)
+        self.assertLess(events.index('bind:0000:01:00.0'), events.index(settle))
+        self.assertIn(
+            'Could not restore /dev/nvidia0: 0000:01:00.0 no longer has its original GPU minor.',
+            proc.stderr,
+        )
+        self.assertFalse([e for e in events if e.startswith('alias-bind:')])
+        self.assertNotIn('systemctl:start nvidia-persistenced', events)
 
     def test_reboot_required_tells_how_to_restart_persistenced_after_the_reboot(self):
         proc, events = self.exercise(fail_prepare='1', reboot_bdf='0000:01:00.0',

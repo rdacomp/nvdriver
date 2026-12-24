@@ -7984,13 +7984,23 @@ impl LiveEngine {
     /// Release a retired channel from the NVENC0 scheduler hold. When no
     /// recorded channel remains and no overflow hold is pending, re-enable
     /// the held runlist bits through [`Self::clear_sched_disable_mask`]; a
-    /// failed clear stays pending for a later retirement or `deactivate`.
+    /// failed clear stays pending for a later retirement, a runlist-2
+    /// submission, or `deactivate`.
     fn release_encoder_sched_hold(&mut self, channel: u32) {
         for slot in self.encoder_sched_hold_channels.iter_mut() {
             if *slot == channel {
                 *slot = u32::MAX;
             }
         }
+        self.retry_encoder_sched_hold_clear();
+    }
+
+    /// Retry a failed clear of the last NVENC0 scheduler hold. The channel
+    /// slot was cleared before the attempt, so a stale hold can never re-bind
+    /// a retired channel; this runs from the runlist-2 submission path so a
+    /// failed clear does not leave other NVENC0 channels disabled until the
+    /// next retirement.
+    fn retry_encoder_sched_hold_clear(&mut self) -> bool {
         if self.encoder_sched_hold_mask == 0
             || self.encoder_sched_hold_overflow
             || self
@@ -7998,10 +8008,13 @@ impl LiveEngine {
                 .iter()
                 .any(|&held| held != u32::MAX)
         {
-            return;
+            return false;
         }
         if self.clear_sched_disable_mask(self.encoder_sched_hold_mask) {
             self.encoder_sched_hold_mask = 0;
+            true
+        } else {
+            false
         }
     }
 
@@ -11711,6 +11724,10 @@ impl Engine for LiveEngine {
         self.runlist_flip[rl] ^= 1;
         // Wait for PFIFO to finish parsing the new runlist before CCSR unbind.
         let st = self.runlist_wait(gpu, runlist);
+        if st == status::OK && runlist == 2 {
+            // A failed last-hold clear is retried on the next runlist-2 event.
+            self.retry_encoder_sched_hold_clear();
+        }
         if st == status::OK
             && (self.scrub_ce.pending_sched_restore_mask & (1u32 << rl)) != 0
             && !(runlist == 0 && is_gr_reset_in_flight(self.pci))
@@ -22952,6 +22969,7 @@ mod tests {
                 let reg = test_iface_registry();
                 let mut gpu = UvmGpuDescriptor::tesla_v100_32gb(uuid);
                 gpu.gpu_id = Self::GPU_ID;
+                gpu.device_lifetime = 1;
                 gpu.bar0_vaddr = 0x1000_0000;
                 reg.add_probed_gpu(gpu).unwrap();
                 let (sess, _) = reg.session_create().unwrap();
@@ -28209,6 +28227,7 @@ mod tests {
         fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
             Ok(nv_rs_core::rmapi::channel::SpaceInfo {
                 handle,
+                identity: u64::from(handle),
                 space: nv_rs_core::rmapi::vaspace::VaSpace {
                     externally_owned: true,
                     ..nv_rs_core::rmapi::vaspace::VaSpace::DEVICE_DEFAULT
@@ -28987,6 +29006,44 @@ mod tests {
 
         Engine::channel_retired(&mut eng, 74, 9);
         assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn failed_last_encoder_hold_clear_retries_on_runlist_two_submission() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        eng.runlist_bufs[2] = [0x4_0000, 0x6_0000];
+        let rl_bit = 1 << 2;
+        mock.with(|m| m.sched_disabled = rl_bit);
+        eng.record_encoder_sched_hold(9, rl_bit);
+        // The last hold clear fails its readback once, leaving the hold mask
+        // set with no recorded channel.
+        mock.with(|m| {
+            m.read_seq
+                .insert(SCHED_DISABLE_REG, [rl_bit, rl_bit].into());
+        });
+        Engine::channel_retired(&mut eng, 74, 9);
+        assert_eq!(eng.encoder_sched_hold_mask, rl_bit);
+        assert_eq!(eng.encoder_sched_hold_channels[0], u32::MAX);
+        let clear_writes = |mock: &MockPraminGuard| {
+            mock.with(|m| {
+                m.reg_writes
+                    .iter()
+                    .filter(|&&(off, _)| off == SCHED_DISABLE_REG)
+                    .count()
+            })
+        };
+        let after_retirement = clear_writes(&mock);
+
+        // The next runlist-2 submission retries the clear without any new
+        // channel event.
+        assert_eq!(eng.runlist_submit(74, 2), status::OK);
+        assert_eq!(eng.encoder_sched_hold_mask, 0);
+        assert_eq!(clear_writes(&mock), after_retirement + 1);
         assert_eq!(mock.with(|m| m.sched_disabled), 0);
         eng.clear_and_free();
     }

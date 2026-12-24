@@ -24,7 +24,7 @@
     ],
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      520
+      488
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -39,15 +39,15 @@
       376
     ],
     [
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      376
+    ],
+    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
       360
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
-      344
-    ],
-    [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       344
     ],
     [
@@ -63,16 +63,12 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::ga10x_kchan::channel",
-      312
-    ],
-    [
       "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
-      296
+      "nv_rs_codegen_audit::ga10x_kchan::channel",
+      312
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push_with",
@@ -83,6 +79,10 @@
       296
     ],
     [
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
+      280
+    ],
+    [
       "<nv_rs_codegen_audit::device_software::Stored>::construct",
       280
     ],
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "ade95fa37efaa802161d352c6527595ae136129d265f2bff19e12676da225cc5",
+  "object_sha256": "faa1110b5da379a68e54e1fe24cec6e23fe5c8fcaa63be1ba6c6d561d7938678",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -430,6 +430,7 @@
     "                 U nv_rs_rmapi_os_page_dma",
     "                 U nv_rs_rmapi_os_page_dma_batch",
     "                 U nv_rs_rmapi_os_page_dma_peek_batch",
+    "                 U nv_rs_rmapi_os_page_structs",
     "                 U nv_rs_rmapi_os_pages_uc",
     "                 U nv_rs_rmapi_os_pages_wb",
     "                 U nv_rs_rmapi_os_pages_wc",

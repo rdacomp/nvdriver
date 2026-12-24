@@ -1841,17 +1841,21 @@ impl FanLoadAccounting {
     ///
     /// `submitted` is `Transport::last_execute_published` (the doorbell store
     /// completed); `unanswered` is `Transport::last_execute_unanswered` (the
-    /// published request timed out before its reply). `Ok(true)` publishes the
-    /// hwmon summary. `Ok(false)` is a rejected load, or a published LOAD whose
-    /// reply timed out, with the transport still usable; in the unanswered
-    /// case `fan_loaded` stays set because the firmware may still load the
-    /// policy. `Err` aborts the caller; `fan_loaded` may already be set.
+    /// published request timed out before its reply); `irregular` is
+    /// `ExecuteOutcome::irregular` (an MSGQ frame failed number or checksum
+    /// framing). `Ok(true)` publishes the hwmon summary. `Ok(false)` is a
+    /// rejected load, or a published LOAD whose reply timed out or failed
+    /// framing, with the transport still usable; in the unanswered and
+    /// irregular cases `fan_loaded` stays set because the firmware may still
+    /// apply the policy. `Err` aborts the caller; `fan_loaded` may already be
+    /// set.
     pub fn after_load(
         &mut self,
         executed: Result<NvStatus, NvStatus>,
         submitted: bool,
         unanswered: bool,
         transport_failed: bool,
+        irregular: bool,
     ) -> Result<bool, NvStatus> {
         match executed {
             Err(status) => {
@@ -1860,9 +1864,15 @@ impl FanLoadAccounting {
                 }
                 Err(status)
             }
-            Ok(status) if status == NvStatus::OK => {
+            Ok(status) if status == NvStatus::OK && !irregular => {
                 self.fan_loaded = true;
                 Ok(true)
+            }
+            Ok(status) if status == NvStatus::OK && submitted => {
+                // Framing failed, so the OK is not an acknowledgement. The
+                // policy may be loaded: keep ownership, publish nothing.
+                self.fan_loaded = true;
+                Ok(false)
             }
             Ok(status) if transport_failed => Err(status),
             Ok(status) if status == NvStatus(0x65) && submitted && unanswered => {
@@ -1879,16 +1889,26 @@ impl FanLoadAccounting {
         }
     }
 
-    /// Record `release_fan`'s unload. An acknowledged unload clears
-    /// `fan_loaded`. Any error keeps the policy and sets `reset_on_stop`.
-    pub fn after_release(&mut self, unload: Result<(), NvStatus>) -> Result<(), NvStatus> {
+    /// Record `release_fan`'s unload. An acknowledged, cleanly framed unload
+    /// clears `fan_loaded`. Any error or an irregular unload OK keeps the
+    /// policy and sets `reset_on_stop`; an irregular OK returns
+    /// `INVALID_STATE` (0x40) because framing failed.
+    pub fn after_release(
+        &mut self,
+        unload: Result<(), NvStatus>,
+        irregular: bool,
+    ) -> Result<(), NvStatus> {
         if !self.fan_loaded {
             return Ok(());
         }
         match unload {
-            Ok(()) => {
+            Ok(()) if !irregular => {
                 self.fan_loaded = false;
                 Ok(())
+            }
+            Ok(()) => {
+                self.reset_on_stop = true;
+                Err(NvStatus(0x40))
             }
             Err(status) => {
                 self.reset_on_stop = true;
@@ -2768,35 +2788,50 @@ mod tests {
     fn published_load_timeout_keeps_fan_ownership_without_publishing_summary() {
         let mut accounting = FanLoadAccounting::default();
         assert_eq!(
-            accounting.after_load(Ok(NvStatus(0x65)), true, true, false),
+            accounting.after_load(Ok(NvStatus(0x65)), true, true, false, false),
             Ok(false)
         );
         assert!(accounting.fan_loaded);
         assert!(!accounting.reset_on_stop);
-        assert_eq!(accounting.after_release(Ok(())), Ok(()));
+        assert_eq!(accounting.after_release(Ok(()), false), Ok(()));
         assert!(!accounting.fan_loaded);
 
         // A clean firmware rejection still drops ownership.
         let mut rejected = FanLoadAccounting::default();
         assert_eq!(
-            rejected.after_load(Ok(NvStatus::NOT_SUPPORTED), true, false, false),
+            rejected.after_load(Ok(NvStatus::NOT_SUPPORTED), true, false, false, false),
             Ok(false)
         );
         assert!(!rejected.fan_loaded);
         // An acknowledged firmware timeout status is a clean rejection.
         let mut acknowledged = FanLoadAccounting::default();
         assert_eq!(
-            acknowledged.after_load(Ok(NvStatus(0x65)), true, false, false),
+            acknowledged.after_load(Ok(NvStatus(0x65)), true, false, false, false),
             Ok(false)
         );
         assert!(!acknowledged.fan_loaded);
         // A timeout before publication is not a pending LOAD.
         let mut unpublished = FanLoadAccounting::default();
         assert_eq!(
-            unpublished.after_load(Ok(NvStatus(0x65)), false, true, false),
+            unpublished.after_load(Ok(NvStatus(0x65)), false, true, false, false),
             Ok(false)
         );
         assert!(!unpublished.fan_loaded);
+
+        // A LOAD whose reply frame failed MSGQ framing is not acknowledged:
+        // ownership stays set, nothing is published, and an irregular OK
+        // unload keeps ownership and asks stop to reset the Falcon.
+        let mut irregular = FanLoadAccounting::default();
+        assert_eq!(
+            irregular.after_load(Ok(NvStatus::OK), true, false, false, true),
+            Ok(false)
+        );
+        assert!(irregular.fan_loaded);
+        assert_eq!(irregular.after_release(Ok(()), true), Err(NvStatus(0x40)));
+        assert!(irregular.fan_loaded);
+        assert!(irregular.reset_on_stop);
+        assert_eq!(irregular.after_release(Ok(()), false), Ok(()));
+        assert!(!irregular.fan_loaded);
     }
 
     fn clamped_pwm_bounds_tables() -> FanTables {

@@ -57,10 +57,14 @@ impl From<NvStatus> for Error {
 /// A failed scrubber run and whether NVDEC is confirmed stopped. Retirement is confirmed
 /// after a completed boot (the falcon halted) or when a failed boot's cleanup reset was
 /// written; it is unconfirmed when both failed, because the falcon may still be running.
+/// `nvdec_touched` is false when the run failed before booting or resetting NVDEC
+/// (image parse, TOP-engine lookup, or a pre-scrub read); such a failure confirms only
+/// that this call left NVDEC alone, not that an earlier attempt's falcon stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub error: Error,
     pub retirement_confirmed: bool,
+    pub nvdec_touched: bool,
 }
 
 impl Failure {
@@ -68,6 +72,15 @@ impl Failure {
         Self {
             error,
             retirement_confirmed: true,
+            nvdec_touched: false,
+        }
+    }
+
+    const fn after_boot(error: Error, retirement_confirmed: bool) -> Self {
+        Self {
+            error,
+            retirement_confirmed,
+            nvdec_touched: true,
         }
     }
 }
@@ -393,16 +406,13 @@ pub fn scrub<I: Io>(io: &mut I, blob: &[u8]) -> Result<(), Failure> {
     };
     let retirement_confirmed = boot_result.is_ok() || reset_written;
     if let Err(error) = super::level_guard::first_error([boot_result, reset_result]) {
-        return Err(Failure {
-            error,
-            retirement_confirmed,
-        });
+        return Err(Failure::after_boot(error, retirement_confirmed));
     }
     let locked = scrub_required(io)
         .map_err(Error::Register)
-        .map_err(Failure::confirmed)?;
+        .map_err(|error| Failure::after_boot(error, true))?;
     if locked {
-        return Err(Failure::confirmed(Error::StillLocked));
+        return Err(Failure::after_boot(Error::StillLocked, true));
     }
     Ok(())
 }
@@ -635,6 +645,7 @@ mod tests {
         Err(Failure {
             error,
             retirement_confirmed: true,
+            nvdec_touched: true,
         })
     }
 
@@ -642,6 +653,15 @@ mod tests {
         Err(Failure {
             error,
             retirement_confirmed: false,
+            nvdec_touched: true,
+        })
+    }
+
+    fn preboot_confirmed(error: Error) -> Result<(), Failure> {
+        Err(Failure {
+            error,
+            retirement_confirmed: true,
+            nvdec_touched: false,
         })
     }
 
@@ -720,7 +740,10 @@ mod tests {
         // An engine without a reset bit is not one this loader can reset.
         device.top[5] = 0x0020_0012;
         assert_eq!(top_engine(&mut device, TOP_NVDEC), Ok(None));
-        assert_eq!(scrub(&mut device, &blob(0x200)), confirmed(Error::NoEngine));
+        assert_eq!(
+            scrub(&mut device, &blob(0x200)),
+            preboot_confirmed(Error::NoEngine)
+        );
         assert!(device.writes.is_empty());
     }
 
@@ -950,7 +973,10 @@ mod tests {
     #[test]
     fn failures_are_reported_and_nothing_is_written_for_a_bad_image() {
         let mut device = Device::new();
-        assert_eq!(scrub(&mut device, &[0u8; 64]), confirmed(Error::Image));
+        assert_eq!(
+            scrub(&mut device, &[0u8; 64]),
+            preboot_confirmed(Error::Image)
+        );
         assert!(device.writes.is_empty());
 
         device.mailbox = 0x1d;

@@ -14506,7 +14506,8 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         fenced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
 
         if (fenced)
-            nv_rs_uvm_iface_gpu_dma_retired(remove_gpu_id);
+            nv_rs_uvm_iface_gpu_dma_retired(remove_gpu_id,
+                owner ? nv_rs_gpu_owner_generation(owner) : 0);
         dma_quiesced = fenced && retired;
         /* As for the other chips below: the HBM slot is reclaimed only after a clean stop. */
         if (!retired)

@@ -1490,6 +1490,7 @@ impl BoardGroups {
             outcome.published,
             transport.last_execute_unanswered(),
             transport.has_failed(),
+            outcome.irregular,
         );
         *fan_loaded = accounting.fan_loaded;
         if let Ok(true) = publish {
@@ -1502,14 +1503,21 @@ impl BoardGroups {
     /// acknowledged the unload: until then the uploaded curve may still be running.
     fn unload_fan(
         io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport,
-    ) -> Result<(), NvStatus> {
-        let status = transport.execute_gp10x_fan_load(io, false).status?;
+    ) -> (Result<(), NvStatus>, bool) {
+        let outcome = transport.execute_gp10x_fan_load(io, false);
+        let irregular = outcome.irregular;
+        let status = match outcome.status {
+            Ok(status) => status,
+            Err(status) => return (Err(status), irregular),
+        };
         io.note(0x4c47_0224, status.0);
         if status != NvStatus::OK {
-            return Err(status);
+            return (Err(status), irregular);
         }
-        crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
-        Ok(())
+        if !irregular {
+            crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
+        }
+        (Ok(()), irregular)
     }
 
     fn note_fan_pwm(io: &mut PmuIo<'_, '_>, note_div: u32, note_duty: u32) {
@@ -3219,12 +3227,12 @@ impl Session {
         if !accounting.fan_loaded {
             return;
         }
-        let released = if self.transport.has_failed() {
-            Err(INVALID_STATE)
+        let (released, irregular) = if self.transport.has_failed() {
+            (Err(INVALID_STATE), false)
         } else {
             BoardGroups::unload_fan(io, &mut self.transport)
         };
-        if let Err(status) = accounting.after_release(released) {
+        if let Err(status) = accounting.after_release(released, irregular) {
             io.note(0x4c47_0233, status.0);
         }
         self.fan_loaded = accounting.fan_loaded;

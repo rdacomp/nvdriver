@@ -541,6 +541,7 @@ fn gp107_private_short_fan_load_rejection_is_not_an_acknowledgement() {
                     outcome.published,
                     transport.last_execute_unanswered(),
                     transport.has_failed(),
+                    outcome.irregular,
                 ),
                 Ok(false)
             );
@@ -554,7 +555,9 @@ fn gp107_private_short_fan_load_rejection_is_not_an_acknowledgement() {
                 Ok(status) if status == NvStatus::OK => Ok(()),
                 Ok(status) | Err(status) => Err(status),
             };
-            assert!(accounting.after_release(release).is_err());
+            assert!(accounting
+                .after_release(release, outcome.irregular)
+                .is_err());
             assert!(accounting.fan_loaded);
             assert!(accounting.reset_on_stop);
         }
@@ -1267,17 +1270,19 @@ fn irq_clear_after_retired_fan_load_keeps_fan_loaded_and_reset_on_stop() {
         outcome.published,
         transport.last_execute_unanswered(),
         transport.has_failed(),
+        outcome.irregular,
     );
     assert!(accounting.fan_loaded);
     assert!(publish.is_err());
 
     let tail = io.0.registers[&MSGQ_TAIL];
     io.0.replies.push((2, tail, 2, 0, 0, 0, 4));
-    let unload = match transport.execute_gp10x_fan_load(&mut io, false).status {
+    let unload_outcome = transport.execute_gp10x_fan_load(&mut io, false);
+    let unload = match unload_outcome.status {
         Ok(status) if status == NvStatus::OK => Ok(()),
         Ok(status) | Err(status) => Err(status),
     };
-    let release = accounting.after_release(unload);
+    let release = accounting.after_release(unload, unload_outcome.irregular);
     assert!(accounting.fan_loaded);
     assert!(accounting.reset_on_stop);
     assert!(release.is_err());
@@ -5425,7 +5430,7 @@ fn an_async_request_returns_after_posting_and_retires_on_its_reply() {
     assert_eq!(command_free(&transport), before - 0x40);
     assert!(transport.async_record(1).is_some());
 
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0xaau8; 0x20];
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert!(scratch.iter().all(|byte| *byte == 0xaa));
@@ -5452,7 +5457,7 @@ fn a_posted_async_request_is_unretired_until_its_reply_retires() {
         "the posted async transition has no retired reply yet"
     );
 
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0xaau8; 0x20];
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert!(
@@ -5490,13 +5495,14 @@ fn a_retired_async_reply_records_its_firmware_status() {
     assert!(scratch.iter().all(|byte| *byte == 0xaa));
 }
 
-/// An irregular asynchronous reply naming the outstanding sequence still
-/// retires the request memory, but its status is not recorded as a confirmed
-/// completion: a corrupted frame must not clear a restore obligation.
+/// An irregular asynchronous reply naming the outstanding sequence is not
+/// retired: the corrupt sequence byte may alias another request, so the
+/// command memory and reservation stay held until a clean reply or shutdown.
 #[test]
-fn an_irregular_async_reply_retires_without_confirming_its_status() {
+fn an_irregular_async_reply_keeps_the_request_reserved() {
     for (number, bad) in [(2u16, 0u16), (1, 1)] {
         let (mut model, mut transport) = ready();
+        let before = command_free(&transport);
         let mut request = hshub_update();
         request[0] = 2;
         assert_eq!(
@@ -5514,8 +5520,13 @@ fn an_irregular_async_reply_retires_without_confirming_its_status() {
         let mut scratch = [0xaau8; 0x20];
         assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
         assert!(
-            transport.async_record(1).is_none(),
-            "an irregular reply still releases the request slot"
+            transport.async_record(1).is_some(),
+            "an irregular reply keeps the request slot reserved"
+        );
+        assert_eq!(
+            command_free(&transport),
+            before - 0x40,
+            "the command memory stays reserved for the named request"
         );
         assert_eq!(transport.irregular_messages, 1);
         assert_eq!(
@@ -5525,7 +5536,61 @@ fn an_irregular_async_reply_retires_without_confirming_its_status() {
         );
         assert_eq!(transport.last_async_status(), 0xff);
         assert_eq!(transport.async_retired(), 0);
+
+        // A trustworthy reply for the same sequence still retires it and
+        // releases its command memory.
+        let next_number = transport.next_number;
+        inject_reply(&mut model, 1, next_number);
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+        assert!(transport.async_record(1).is_none());
+        assert_eq!(command_free(&transport), before);
+        assert_eq!(transport.retired_async_status(1), Some(0x2a));
     }
+}
+
+/// With A and B outstanding, a checksum-corrupt reply naming B does not free
+/// B's reservation: a later command uses a new sequence and never reuses B's
+/// command memory while a clean reply could still belong to it.
+#[test]
+fn an_irregular_async_reply_naming_b_keeps_the_ab_reservations() {
+    let (mut model, mut transport) = ready();
+    let base = command_free(&transport);
+    for _ in 0..2 {
+        let mut request = hshub_update();
+        request[0] = 2;
+        assert_eq!(
+            transport.execute(&mut model, &mut request),
+            Ok(NvStatus::OK)
+        );
+    }
+    assert_eq!(transport.last_published_sequence(), Some(2));
+    let before = command_free(&transport);
+    assert_eq!(before, base - 2 * 0x40);
+    // Bad-checksum frame whose sequence byte names B (2).
+    let tail = model.registers[&MSGQ_TAIL];
+    let at = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
+    model.surface[at..at + MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&reply_message(2, (1, tail, 1, 0, 0, 1, 4)));
+    model.registers.insert(MSGQ_HEAD, (tail + 1) % ELEMENTS);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(transport.async_record(1).is_some());
+    assert!(
+        transport.async_record(2).is_some(),
+        "B's reservation must survive an irregular frame naming B"
+    );
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.async_retired(), 0);
+
+    // A third async command gets a fresh sequence and memory.
+    let mut third = hshub_update();
+    third[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut third), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(3));
+    assert!(transport.async_record(3).is_some());
+    assert_eq!(command_free(&transport), before - 0x40);
+    assert!(transport.async_record(1).is_some());
+    assert!(transport.async_record(2).is_some());
 }
 
 /// A stale async completion advances the global retirement count and sets
@@ -5646,7 +5711,7 @@ fn async_reply_status_read_failure_still_retires_the_command() {
     );
     assert!(transport.async_record(1).is_some());
     model.fail_async_status_read = true;
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(
         transport.receive(&mut model, &mut scratch),
@@ -5673,7 +5738,7 @@ fn async_reply_retire_head_failure_still_frees_the_async_slot() {
         Ok(NvStatus::OK)
     );
     model.fail_retire_head = true;
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(
         transport.receive(&mut model, &mut scratch),
@@ -5699,7 +5764,7 @@ fn async_reply_preserves_the_first_error_and_completes_cleanup() {
     );
     model.fail_async_status_read = true;
     model.fail_retire_head = true;
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(
         transport.receive(&mut model, &mut scratch),
@@ -5748,7 +5813,7 @@ fn an_async_reply_during_a_later_wait_retires_only_the_async_slot() {
 
     model.passes = 0;
     model.reply_sequence = Some(1);
-    model.replies = vec![(1, 1, 2, 0, 0, 0, 4), (2, 2, 3, 0, 0, 0, 4)];
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4), (2, 2, 2, 0, 0, 0, 4)];
     let mut rpc = hshub_update();
     assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
     assert!(transport.async_record(1).is_none());
@@ -5772,7 +5837,7 @@ fn sequence_allocation_skips_an_outstanding_async_slot() {
     assert!(transport.async_record(1).is_some());
     assert!(transport.async_record(2).is_some());
 
-    inject_reply(&mut model, 1, 2);
+    inject_reply(&mut model, 1, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
     assert!(transport.async_record(1).is_none());
@@ -5807,7 +5872,7 @@ fn unknown_reply_with_async_slots_outstanding_is_refused() {
         transport.execute(&mut model, &mut request),
         Ok(NvStatus::OK)
     );
-    inject_reply(&mut model, 7, 2);
+    inject_reply(&mut model, 7, 1);
     let mut scratch = [0u8; 0x20];
     assert_eq!(
         transport.receive(&mut model, &mut scratch),

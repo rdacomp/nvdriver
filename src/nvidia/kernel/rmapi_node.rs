@@ -3455,6 +3455,12 @@ pub(crate) unsafe fn bind_channel_context(
                 if st != nv_rs_core::rmapi::status::OK {
                     return (st, info.gpu);
                 }
+                let main_installed = entries[..count]
+                    .iter()
+                    .any(|entry| entry.buffer_id == 0 && entry.gpu_virt_addr != 0);
+                node.classes
+                    .channels
+                    .record_uvm_context_promoted(client, handle, main_installed);
             }
         }
         node.classes.channels.set_context_bound(client, handle, true);
@@ -3958,7 +3964,7 @@ pub(crate) unsafe fn recover_pci_runtime_locked(
     if recovered {
         unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
         if gp107_retired {
-            unsafe { crate::uvm_interface_ffi::retire_gpu_channels_locked(gpu_id) };
+            unsafe { crate::uvm_interface_ffi::retire_gpu_channels_locked(gpu_id, generation) };
         } else {
             #[cfg(not(feature = "host"))]
             crate::uvm_interface_ffi::notify_backing_retirement();
@@ -4379,6 +4385,7 @@ unsafe fn finish_runtime_activation(
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
+                crate::gpu_registry::generation_for_pci(pci).unwrap_or(0),
                 pci_device_id,
                 clamped_vram,
                 pdev_cookie,
@@ -5538,6 +5545,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,
+            crate::gpu_registry::generation_for_pci(pci).unwrap_or(0),
             legacy_pci_dev_id,
             total_vram,
             legacy_family,
@@ -5642,6 +5650,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
     // serializes node and engine access while the RM API lock is released.
     unsafe {
         let gpu_id = nv_rs_pci_gpu_id(pci);
+        let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
@@ -5705,7 +5714,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
             if gp107 {
-                crate::uvm_interface_ffi::retire_gpu_channels_locked(gpu_id);
+                crate::uvm_interface_ffi::retire_gpu_channels_locked(gpu_id, generation);
             }
             return Ok(());
         }

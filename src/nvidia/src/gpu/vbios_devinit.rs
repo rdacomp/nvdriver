@@ -601,7 +601,7 @@ pub fn pack_devinit_buffers(
             .ok_or(Error::BadUcodeDesc)?;
         if (off as usize)
             .checked_add(sec_code_size as usize)
-            .is_none_or(|end| end > code_buf.len())
+            .is_none_or(|end| end > code_sz)
         {
             return Err(Error::BadUcodeDesc);
         }
@@ -2012,6 +2012,17 @@ mod tests {
         outside.imem_sec_base = 0x1_0000;
         assert_eq!(
             pack_devinit_buffers(&rom, &outside, &mut code_buf, &mut data_buf),
+            Err(Error::BadUcodeDesc)
+        );
+
+        // A large staging buffer must not admit a secure range outside the
+        // emitted code image (`code_sz = 0x200` here).
+        let mut large_code = [0u8; 0x1_0000];
+        let mut large_data = [0u8; 0x1_0000];
+        let mut past_image = img;
+        past_image.imem_sec_base = 0x1000;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &past_image, &mut large_code, &mut large_data),
             Err(Error::BadUcodeDesc)
         );
     }

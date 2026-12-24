@@ -10131,7 +10131,7 @@ mod tests {
         assert!(table.find(0, pin).is_some());
 
         // Dropping the pin leaves the unnamed USERD reservation intact.
-        table.unpin_object(pin, &mut NoOs);
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
         assert!(table.find(0, 0).is_some());
         assert!(table.has_backing_ref(5, backing));
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
