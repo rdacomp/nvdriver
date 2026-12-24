@@ -30,6 +30,10 @@ reload_driver() {
   systemctl --no-block start nvidia-persistenced 2>/dev/null || true
 }
 
+# One run at a time, and none beside the desktop scripts (nv_rs_desktop_lock): a second run would save the first one's
+# half-programmed BAR1 as the state to go back to.
+exec 9> /run/nvidia-rs-desktop.lock && flock -n 9 || { echo "FATAL: another run or a desktop script is active"; exit 1; }
+
 echo "== stopping GPU users, unloading driver =="
 systemctl stop nvidia-persistenced 2>/dev/null
 fuser -k /dev/nvidia* 2>/dev/null
@@ -75,6 +79,7 @@ fi
 
 echo "== programming Resizable BAR control (BAR1 -> max supported) =="
 # From here to the rescan a GPU has memory decode off: Ctrl+C, a closed terminal or pipe must not stop in between.
+# PIPE stays ignored after that: a message nobody reads must not keep the driver from being loaded again.
 trap '' INT TERM HUP PIPE
 # $gpus: only the GPUs whose root ports were checked above and are removed below
 python3 - $gpus <<'PY'
@@ -181,7 +186,7 @@ if [ $rc -ne 0 ] && [ $rc -ne 3 ]; then
   exit 1
 elif [ $rc -eq 3 ]; then
   echo "ABORT: ReBAR programming failed, nothing removed. Reloading ${DRIVER_MOD} at the old BAR size."
-  trap - INT TERM HUP PIPE
+  trap - INT TERM HUP
   reload_driver
   exit 1
 fi
@@ -196,7 +201,7 @@ sleep 2
 
 echo "== rescanning PCI bus =="
 echo 1 > /sys/bus/pci/rescan || { echo "  RESCAN FAILED"; bad=1 stuck=1; }
-trap - INT TERM HUP PIPE
+trap - INT TERM HUP
 sleep 3
 
 echo "== verifying BAR1 assignment =="
