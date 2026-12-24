@@ -2840,6 +2840,14 @@ pub struct Object {
     pub duped: bool,
 }
 
+impl Object {
+    /// Whether this object is a client-0 kernel pin from [`Table::pin_object`].
+    #[inline]
+    pub const fn is_pin(&self) -> bool {
+        self.client == 0 && (self.handle & 0xf000_0000) == PIN_HANDLES
+    }
+}
+
 /// Whether a GPU map of `backing` with `flags` gets read-only PTEs. `flags` are NVOS46 flags
 /// (`NV_ESC_RM_MAP_MEMORY_DMA`, and the `0x00fe` MAP op `dmaFlags`, ctrl00fe.h:47); ACCESS is
 /// bits 1:0 (0 READ_WRITE, 1 READ_ONLY, 2 WRITE_ONLY). Pinned user pages without write access
@@ -6558,6 +6566,19 @@ impl<A: RmAlloc> Table<A> {
         self.objects.has_room()
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        self.remove_with_video_userd(client, handle, false)
+    }
+
+    /// Remove a named object while optionally keeping its contiguous USERD extent.
+    /// Not inlined: callers such as `Bound::destruct` must stay within the kernel's
+    /// 1,024-byte stack frame.
+    #[inline(never)]
+    pub fn remove_with_video_userd(
+        &mut self,
+        client: u32,
+        handle: u32,
+        retain_video_userd: bool,
+    ) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
         let need_dma_scan = self.dma_refs_disabled
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
@@ -6571,14 +6592,39 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let slot = obj_slot?;
-        let removed = self.objects.clear_slot(slot)?;
+        let removed = self.objects[slot]?;
         self.obj_index.remove(client, handle, slot);
+        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
+            self.dma_refs[slot] = 0;
+        }
+        if retain_video_userd
+            && !self.objects.iter().enumerate().any(|(index, object)| {
+                index != slot
+                    && object.is_some_and(|obj| {
+                        // A kernel pin does not carry USERD retention: when only
+                        // pins remain, keep an unnamed record until the channel
+                        // releases its USERD so unpin cannot free the extent.
+                        !obj.is_pin()
+                            && backing_shares_resource(
+                                obj.gpu,
+                                obj.backing,
+                                removed.gpu,
+                                removed.backing,
+                            )
+                    })
+            })
+        {
+            // Reuse the existing slot so allocation failure cannot expose live USERD.
+            let retained = self.objects[slot].as_mut()?;
+            retained.client = 0;
+            retained.handle = 0;
+            self.obj_index.insert(0, 0, slot);
+            return Some(removed);
+        }
+        self.objects.clear_slot(slot)?;
         if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
             self.backing_index.remove(k0, k1, slot);
             self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
-        }
-        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
-            self.dma_refs[slot] = 0;
         }
         self.video_cache_on_remove(removed.gpu, removed.backing);
         self.unlink_virt_object_slot(slot, &removed);
@@ -8866,13 +8912,21 @@ mod tests {
                 (2, 0x0100_0000, VideoShare::Duped),
             ]
         );
-        // the owner frees its handle: the duplicate is then the only holder
-        table.remove(1, 2).unwrap();
+        // The owner frees its handle while a channel still uses the backing for USERD.
+        table.remove_with_video_userd(1, 2, true).unwrap();
         let mut seen = std::vec::Vec::new();
         table
             .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
             .unwrap();
         assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
+        assert!(table.find(0, 0).is_none());
+
+        // The channel can outlive the last handle. Retain the allocation until it stops.
+        table.remove_with_video_userd(2, 3, true).unwrap();
+        assert!(table.has_backing_ref(7, shared));
+        assert_eq!(table.find(0, 0).unwrap().backing, shared);
+        table.drop_video_orphan(7, 0x2000_0000);
+        assert!(!table.has_backing_ref(7, shared));
     }
 
     #[test]
@@ -10035,6 +10089,54 @@ mod tests {
             resolve(0, Space::Framebuffer, false),
             Err(status::INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn a_pinned_video_userd_keeps_the_extent_until_the_channel_drops_it() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        let mut blk = make_video_block(0x0020_0000, 3, 0, 0);
+        let granted = table.video_alloc(5, &mut blk, &region).unwrap();
+        let backing = Backing::Video {
+            offset: granted.offset,
+            bytes: granted.size,
+            page: granted.page,
+            pte_kind: granted.pte_kind,
+            scatter_id: granted.scatter_id,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 2,
+                gpu: 5,
+                size: granted.size,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let pin = table.pin_object(1, 2).unwrap();
+        // Removing the named object while a channel still uses the extent as
+        // USERD keeps an orphan even though the pin survives.
+        let removed = table.remove_with_video_userd(1, 2, true).unwrap();
+        assert_eq!(removed.backing, backing);
+        assert!(table.find(0, 0).is_some());
+        assert!(table.find(0, pin).is_some());
+
+        // Dropping the pin leaves the unnamed USERD reservation intact.
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
+        assert!(table.find(0, 0).is_some());
+        assert!(table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
+
+        // The channel retirement drops the orphan and releases the reservation.
+        table.drop_video_orphan(5, granted.offset);
+        assert!(!table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0));
     }
 
     #[test]

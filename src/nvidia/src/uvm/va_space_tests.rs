@@ -465,6 +465,7 @@ impl Backend for Mock {
         }
         let mut info = ChannelInfo {
             token: 0x9000 + u64::from(channel.object),
+            engine_lifetime: 0,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource::default(); MAX_CHANNEL_RESOURCES],
@@ -529,6 +530,7 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
@@ -538,7 +540,10 @@ impl Backend for Mock {
             .collect();
         Ok(self.step(
             "bind_channel",
-            format!("bind_channel {channel:x} {}", pairs.join(",")),
+            format!(
+                "bind_channel {gpu_va_space:x} {channel:x} {}",
+                pairs.join(",")
+            ),
         ))
     }
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
@@ -2540,6 +2545,27 @@ fn a_channel_is_retained_only_in_the_rm_va_space_of_its_gpu_va_space() {
 }
 
 #[test]
+fn channel_binding_uses_the_second_gpu_va_space_token() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    mock.taken();
+    mock.channels = vec![(0x84, None, vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_B, 0x84, 0x20000, 0x1000),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 102 84",
+            "map_channel_resource 102 0 20000",
+            "bind_channel 102 9084 0@20000",
+        ]
+    );
+}
+
+#[test]
 fn channels_follow_uvm_register_channel() {
     let (mut file, mut mock) = ready();
     // A copy-engine channel has no resources: base and length are not looked at.
@@ -2554,7 +2580,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken(),
-        ["retain_channel 101 84", "bind_channel 9084 "]
+        ["retain_channel 101 84", "bind_channel 101 9084 "]
     );
     assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
     // find_user_channel: the same (client, channel) pair again is NV_ERR_INVALID_CHANNEL.
@@ -2650,7 +2676,7 @@ fn channels_follow_uvm_register_channel() {
             "map_channel_resource 101 2 205620000",
             "map_channel_resource 101 4 205630000",
             "map_channel_resource 101 0 205601000",
-            "bind_channel 9060 2@205620000,4@205630000,0@205601000",
+            "bind_channel 101 9060 2@205620000,4@205630000,0@205601000",
         ]
     );
     let extents: Vec<(u64, u64)> = file
@@ -2685,7 +2711,7 @@ fn channels_follow_uvm_register_channel() {
         mock.taken(),
         [
             "retain_channel 101 66",
-            "bind_channel 9066 2@205620000,4@205630000,0@205601000"
+            "bind_channel 101 9066 2@205620000,4@205630000,0@205601000"
         ]
     );
     // Another group, or a channel outside a group, gets ranges of its own.
@@ -2702,7 +2728,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken()[4],
-        "bind_channel 9072 2@205650000,4@205660000,0@205604000"
+        "bind_channel 101 9072 2@205650000,4@205660000,0@205604000"
     );
     assert_eq!(
         register_channel(
@@ -2717,7 +2743,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken()[4],
-        "bind_channel 9070 2@205680000,4@205690000,0@205607000"
+        "bind_channel 101 9070 2@205680000,4@205690000,0@205607000"
     );
     // Channel ranges cannot be freed or mapped over by the caller.
     assert_eq!(
@@ -7534,6 +7560,7 @@ mod policy_tests {
         }
         fn bind_channel(
             &mut self,
+            _gpu_va_space: u64,
             _channel: u64,
             _bindings: &[(u32, u64)],
         ) -> Result<NvStatus, Unavailable> {
@@ -9717,7 +9744,7 @@ fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
             "map_channel_resource 101 4 205620000",
             "map_channel_resource 101 0 205601000",
             "flush_channel_resources 101",
-            "bind_channel 9060 2@205610000,4@205620000,0@205601000",
+            "bind_channel 101 9060 2@205610000,4@205620000,0@205601000",
         ]
     );
 
@@ -9737,7 +9764,7 @@ fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
         mock.taken(),
         [
             "retain_channel 101 66",
-            "bind_channel 9066 2@205610000,4@205620000,0@205601000",
+            "bind_channel 101 9066 2@205610000,4@205620000,0@205601000",
         ]
     );
 

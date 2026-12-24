@@ -163,13 +163,32 @@ impl Fixture {
             Self { pci, raw }
         }
     }
+    fn settled(&self, device: u16) -> bool {
+        // SAFETY: the test fixture retains the driver's base reference and this call is serialized.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            let settled = gp104_devinit_settled(&mut guard, device);
+            drop(guard);
+            drop(lease);
+            settled
+        }
+    }
     fn run(&self, device: u16, allow: bool) -> Result<Option<u64>, i32> {
         // SAFETY: the test fixture retains the driver's base reference and this call is serialized.
         unsafe {
             let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
             let mut guard = lease.lock_register_io().unwrap();
+            let chip = match device {
+                0x1b06 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102,
+                0x1c03 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106,
+                0x1c81 | 0x1cb3 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107,
+                0x1d01 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108,
+                _ => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104,
+            };
             let result = gp104_runtime_vram(
                 &mut guard,
+                chip,
                 device,
                 allow,
                 &Err(crate::firmware_pack::Error::Request(-123)),
@@ -940,4 +959,20 @@ fn verified_models_ignore_option_for_all_states_and_markers() {
             }
         }
     }
+}
+
+#[test]
+fn fresh_posted_gp104_board_reconciles_bus_windows_when_settling() {
+    let fixture = Fixture::new(0x1bb3, DevinitProgress::Fresh, 2, false);
+    assert!(fixture.settled(0x1bb3));
+    mmio_set(0x122310, 0);
+    let writes = mmio_writes();
+    assert!(
+        fixture.settled(0x1bb3),
+        "reconciling the bus windows settles the fresh posted board"
+    );
+    assert!(mmio_writes() > writes, "the incomplete bus window is rewritten");
+    let writes = mmio_writes();
+    assert!(fixture.run(0x1bb3, true).is_ok());
+    assert_eq!(mmio_writes(), writes, "runtime_vram keeps the settled bus state");
 }

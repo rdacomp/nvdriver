@@ -11,15 +11,6 @@
 #include <string.h>
 
 /* Minimal no-op adapters for the first-open stage fixture. */
-u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
-bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
-{
-    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
-}
-u32 nv_rs_force_pcie_gen(void) { return 0; }
-size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
 bool nv_rs_nvlink_enabled(void) { return false; }
@@ -309,7 +300,50 @@ void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
+/* Fixed PCIe generation override fixture for apply_opt_in_pcie_gen_override. */
+u32 nv_rs_force_pcie_gen(void) { return 3; }
+size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return 0;
+}
+bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
+{
+    (void)pci;
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return false;
+}
+u32 nv_rs_pci_upstream_max_gen(void *pci)
+{
+    (void)pci;
+    return 3;
+}
+u32 nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    (void)pci;
+    return 1;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 target_gen)
+{
+    (void)pci;
+    (void)target_gen;
+    return 0;
+}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
+/* gp10x_mclk_p0 module parameter (gpu_owner.c): off in the host fixture. */
+u32 nv_rs_gp10x_mclk_p0(void) { return 0; }
+/* GP102 power-limit rejection logging (gpu_owner.c): no-op in the host fixture. */
+void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
+{
+    (void)gpu_id;
+    (void)req_mw;
+    (void)min_mw;
+    (void)max_mw;
+}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
@@ -651,6 +685,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
@@ -670,6 +705,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
 static bool gsp_regs_on;
+static bool irq_write_fail;
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -677,8 +713,13 @@ static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    irq_write_fail = false;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
+}
+void fixture_irq_write_fail(bool fail)
+{
+    irq_write_fail = fail;
 }
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
@@ -726,6 +767,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (pci)
         abort();
     if (gsp_regs_on) {
+        if (irq_write_fail)
+            return -5;
         if (offset == 0x00070000u)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)
@@ -816,6 +859,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_runtime_request_clock, void *, u32, u32, u32, u32, bool)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
