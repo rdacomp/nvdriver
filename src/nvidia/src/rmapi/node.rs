@@ -5922,6 +5922,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// video memory object so `0x3d05` (`EXPORT_OBJECT_TO_FD`) / `0x3d06` (`IMPORT_OBJECT_FROM_FD`)
     /// can share it with Wayland/GBM clients without double-freeing the external VRAM pool.
     #[allow(clippy::too_many_arguments)]
+    /// Returns `true` when `(client, handle)` is already owned by the generic RM memory table
+    /// as a video memory object on `gpu_id` backing `[offset, offset + bytes)`.
+    pub fn has_video_memory_handle(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        self.classes.memory.find(client, handle).is_some_and(|m| {
+            m.gpu == gpu_id
+                && matches!(
+                    m.backing,
+                    Backing::Video {
+                        offset: cur_off,
+                        bytes: cur_bytes,
+                        scatter_id,
+                        ..
+                    } if cur_off == offset && cur_bytes >= bytes && scatter_id == 0
+                )
+        })
+    }
+
     pub fn register_external_video_memory(
         &mut self,
         client: u32,
@@ -6870,17 +6894,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word.
+    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose full attach-register sweep has
+    /// not completed yet or whose display fuse cached a PCIe bus-loss / PRI fault word.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && facts
-                        .display_fuse
-                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+                    && (!facts.attach_registers_loaded
+                        || facts
+                            .display_fuse
+                            .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse)))
             })
     }
 
@@ -6895,6 +6920,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .ok_or(system::ENOENT)?;
+        facts.attach_registers_loaded = true;
         facts.display_fuse = Some(DisplayFuse {
             jtag: values[0],
             fuse: values[1],
