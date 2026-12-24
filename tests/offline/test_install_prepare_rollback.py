@@ -59,6 +59,18 @@ recreate_policy_nodes() {
   fi
   printf 'recreate-policy-nodes\n' >> /work/events
 }
+# A udev add event queued by a bind can be processed after the installer exits.
+deliver_pending_udev_add() {
+  [ -f /work/udev-pending ] || return 0
+  printf 'udevadm:late-add\n' >> /work/events
+  local f u g m
+  for f in /work/nodepolicy/_dev_nvidia-rs-rmapi-gpu*; do
+    [ -f "$f" ] || continue
+    IFS=: read -r u g m < "$f"
+    printf '%s:%s:666\n' "$u" "$g" > "$f"
+  done
+  rm -f /work/udev-pending
+}
 if [ "${NO_ACL_TOOLS:-0}" = 1 ]; then
   command() {
     if [ "$1" = -v ] && { [ "$2" = getfacl ] || [ "$2" = setfacl ]; }; then
@@ -522,6 +534,7 @@ sudo() {
           ;;
         */bind)
           printf 'bind:%s\n' "$data" >> /work/events
+          touch /work/udev-pending
           if [ "${FAIL_BIND:-}" = "$data" ]; then
             return 1
           fi
@@ -576,7 +589,8 @@ sudo() {
         local u g m
         IFS=: read -r u g m < "$f"
         printf '%s:%s:666\n' "$u" "$g" > "$f"
-      done ;;
+      done
+      rm -f /work/udev-pending ;;
     journalctl)
       [ "${LOGS_UNREADABLE:-0}" != 1 ] || return 1
       journalctl "$@"; return $? ;;
@@ -609,6 +623,7 @@ class InstallPrepareRollback(unittest.TestCase):
                  policy_nodes=None, policy_acls=None, recreated_acls=None,
                  recreate_policy_nodes='0', no_acl_tools='0',
                  fail_chmod='0', fail_bind_with_device='', return_policy=False,
+                 late_udev_after_exit='0',
                  replace_drm_after_lock='', replace_drm_before_mode='', drm_bdf=None,
                  fail_udev_settle='0',
                  pci_attributes=None, fail_persistenced_show='0',
@@ -834,7 +849,14 @@ class InstallPrepareRollback(unittest.TestCase):
                        '--setenv', 'NVDRIVER_POLICY_LOCK', '/work/policy.lock']
             for name, value in (extra_env or {}).items():
                 command += ['--setenv', name, value]
-            command += ['/bin/bash', '/work/install.sh']
+            if late_udev_after_exit == '1':
+                command += [
+                    '/bin/bash', '-c',
+                    '/bin/bash /work/install.sh; rc=$?; '
+                    'deliver_pending_udev_add; exit $rc',
+                ]
+            else:
+                command += ['/bin/bash', '/work/install.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
             self.assertFalse([e for e in events if e.startswith('unexpected:')],
@@ -2756,6 +2778,40 @@ class InstallPrepareRollback(unittest.TestCase):
             self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:600')
             self.assertIn('systemctl:start nvidia-persistenced', events)
             self.assertFalse((work / 'device-node-policy').exists())
+
+        # A failed bind that was still issued queues a udev add event. It must
+        # be settled before the EXIT trap restricts the recreated nodes, so a
+        # later add event cannot widen a node the trap locked down.
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            snapshot_dir = work / 'device-node-policy'
+            snapshot_dir.mkdir()
+            snapshot = snapshot_dir / 'snapshot'
+            snapshot.write_text(
+                'version|1\n'
+                f'/dev/nvidia-rs-rmapi-gpu0|1000:1001:600|none|-|'
+                f'/sys/bus/pci/drivers/nvidia_rs/0000:01:00.0||0000:01:00.0|{identity}\n'
+                f'binding|0000:01:00.0|0|{identity}\n'
+            )
+            proc, events, states, _ = self.exercise(
+                devices=(),
+                unbound_devices=('0000:01:00.0',),
+                persistenced_active='1',
+                aliases='0',
+                policy_nodes={'nvidia-rs-rmapi-gpu0': ('1000', '1001', '0000')},
+                recreate_policy_nodes='1',
+                fail_bind_with_device='0000:01:00.0',
+                late_udev_after_exit='1',
+                return_policy=True,
+                work_dir=work,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('bind:0000:01:00.0', events)
+            settle = 'udevadm:settle --timeout=30'
+            self.assertIn(settle, events)
+            self.assertLess(events.index('bind:0000:01:00.0'), events.index(settle))
+            self.assertNotIn('udevadm:late-add', events)
+            self.assertEqual(states['_dev_nvidia-rs-rmapi-gpu0'], '1000:1001:0000')
 
     def test_retry_restarts_persistenced_owed_by_retained_obligation(self):
         with tempfile.TemporaryDirectory() as td:

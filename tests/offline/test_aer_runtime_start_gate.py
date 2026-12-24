@@ -144,7 +144,7 @@ static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner
     mutex_unlock(&owner->diagnostic_open);
 }
 
-static bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
+static bool nv_rs_gp107_runtime_open_quarantined(struct nv_rs_pci *pci)
 {
     (void)pci;
     return false;

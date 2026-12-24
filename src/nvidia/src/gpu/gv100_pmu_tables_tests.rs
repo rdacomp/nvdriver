@@ -1333,7 +1333,7 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
 
-    // In-range rows must still identify the Total GPU policy (type 0x21, channel 0).
+    // In-range rows must still identify the Total GPU policy (class 1, channel 0).
     rom[t + 0x0a] = 2;
     rom[p2] = 0x03;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
@@ -1342,6 +1342,19 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     rom[p2 + 1] = 1;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
+    // Raw type 0x01 is also a class-1 Total GPU policy row (the serializer's
+    // synthetic example); channel 0 is still required.
+    rom[p2] = 0x01;
+    rom[p2 + 1] = 0;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        pwr_policy_tgp_limits(&vb),
+        Some((100_000, 250_000, 250_000))
+    );
+    rom[p2 + 1] = 1;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_tgp_limits(&vb), None);
+    rom[p2] = 0x21;
     rom[p2 + 1] = 0;
 
     // Inverted bounds (min > rated) return None.
@@ -1369,6 +1382,13 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     rom[p0] = 0x03;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
+    // The single-entry fallback accepts both class-1 raw types on channel 0.
+    rom[p0] = 0x01;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        pwr_policy_tgp_limits(&vb),
+        Some((100_000, 250_000, 250_000))
+    );
     rom[p0] = 0x21;
     rom[t + 3] = 4;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();

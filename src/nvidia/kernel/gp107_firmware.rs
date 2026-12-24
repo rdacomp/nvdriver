@@ -2183,11 +2183,14 @@ struct FirmwareSlot {
 }
 
 impl FirmwareSlot {
-    fn quarantined(&self) -> bool {
+    fn retains_firmware(&self) -> bool {
         !self.retained.is_null()
             || self.original_selector.is_some()
             || self.original_wpr_selector.is_some()
-            || self.scrub_unconfirmed
+    }
+
+    fn quarantined(&self) -> bool {
+        self.retains_firmware() || self.scrub_unconfirmed
     }
 }
 
@@ -2224,6 +2227,20 @@ pub(crate) fn is_quarantined(pci: *mut c_void) -> bool {
     pci_bdf(pci).is_some_and(|bdf| {
         with_reservations(|slots| {
             slots.iter().any(|slot| slot.bdf == Some(bdf) && slot.quarantined())
+        })
+    })
+}
+
+/// True when a retained firmware obligation other than an unconfirmed NVDEC
+/// scrub keeps the GPU quarantined. A scrub-only quarantine is admitted by the
+/// owner's open and runtime-start gates so a later signed-runtime start can
+/// retry the scrub and clear it once retirement is confirmed.
+pub(crate) fn blocks_runtime_start(pci: *mut c_void) -> bool {
+    pci_bdf(pci).is_some_and(|bdf| {
+        with_reservations(|slots| {
+            slots
+                .iter()
+                .any(|slot| slot.bdf == Some(bdf) && slot.retains_firmware())
         })
     })
 }
@@ -2698,9 +2715,18 @@ mod tests {
     fn scrub_unconfirmed_slot_counts_as_quarantine() {
         let mut slot = EMPTY_SLOT;
         assert!(!slot.quarantined());
+        assert!(!slot.retains_firmware());
         slot.scrub_unconfirmed = true;
         assert!(slot.quarantined());
+        assert!(
+            !slot.retains_firmware(),
+            "a scrub-only quarantine is admitted for the signed-runtime retry"
+        );
+        slot.original_selector = Some(1);
+        assert!(slot.retains_firmware());
+        assert!(slot.quarantined());
         slot.scrub_unconfirmed = false;
+        slot.original_selector = None;
         assert!(!slot.quarantined());
         let source = include_str!("gp107_firmware.rs");
         assert!(source.contains("let prior_unconfirmed = reservation.scrub_unconfirmed();"));

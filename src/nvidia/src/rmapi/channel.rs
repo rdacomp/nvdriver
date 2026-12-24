@@ -2166,6 +2166,18 @@ impl Channel {
         self.enable_staged = false;
         self.restore_enable_pending = true;
     }
+
+    /// Applies the disable-reference rule before an enable: consumes one pending
+    /// disable reference and returns whether one was consumed (so a schedule
+    /// rollback can restore it). The channel may be enabled only once none
+    /// remain.
+    fn consume_disable_reference(&mut self) -> bool {
+        if self.disables == 0 {
+            return false;
+        }
+        self.disables -= 1;
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4545,6 +4557,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         }
         let mut result = status::OK;
+        let mut pending = false;
         for channel in self.channels.iter_mut().flatten().filter(|channel| {
             !channel.retire_pending
                 && !channel.uvm_stopped
@@ -4552,6 +4565,14 @@ impl<A: RmAlloc> Table<A> {
                 && channel.group == group
                 && channel.restore_enable_pending
         }) {
+            channel.consume_disable_reference();
+            if channel.disables != 0 {
+                // Remaining disable references still forbid enabling the
+                // physical channel; keep the restore pending so a later
+                // schedule consumes them one at a time.
+                pending = true;
+                continue;
+            }
             let restored = engine.enable(channel.gpu, channel.id);
             if restored == status::OK {
                 channel.enabled = true;
@@ -4562,7 +4583,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if let Some(group) = self.group_mut(client, group) {
-            group.compute_preemption_restore_pending = result != status::OK;
+            group.compute_preemption_restore_pending = result != status::OK || pending;
         }
         result
     }
@@ -4725,10 +4746,9 @@ impl<A: RmAlloc> Table<A> {
             }
             if need_enable {
                 // `_nv027689rm`: a pending disable only loses one count.
-                if channel.disables > 0 {
+                if channel.consume_disable_reference() {
                     set_bit(&mut did_dec_disable, touched);
                 }
-                channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
                     let result = engine.enable(channel.gpu, channel.id);
                     if result != status::OK {
@@ -6400,7 +6420,10 @@ impl<A: RmAlloc> Table<A> {
                             failed_restore = true;
                         }
                     } else if can_restore_pending && member.restore_enable_pending {
-                        if engine.enable(gpu, member.id) == status::OK {
+                        member.consume_disable_reference();
+                        if member.disables != 0 {
+                            failed_restore = true;
+                        } else if engine.enable(gpu, member.id) == status::OK {
                             member.enabled = true;
                             member.enable_staged = true;
                             member.restore_enable_pending = false;
@@ -10662,6 +10685,66 @@ mod unit_tests {
         assert!(promoted.restore_enable_pending);
         assert!(
             table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+    }
+
+    #[test]
+    fn gp107_enable_restore_consumes_disable_references_before_enabling() {
+        let (client, group, ch_a) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let resolver = DummyResolver;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch_a);
+        {
+            let channel = table.channel_mut(client, ch_a).unwrap();
+            channel.disables = 2;
+            channel.enabled = false;
+            channel.enable_staged = false;
+            channel.restore_enable_pending = true;
+            channel.bound = true;
+            channel.on_runlist = true;
+        }
+        {
+            let state = table.group_mut(client, group).unwrap();
+            state.in_use = true;
+            state.compute_preemption_restore_pending = true;
+        }
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.gp107_ramfc = true;
+
+        // The restore consumes one reference and leaves the channel disabled
+        // while another reference still forbids enabling it.
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        let channel = table.channel(client, ch_a).unwrap();
+        assert_eq!(channel.disables, 1);
+        assert!(!channel.enabled);
+        assert!(channel.restore_enable_pending);
+        assert_eq!(engine.enables, 0);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+
+        // The next schedule consumes the last reference and only then enables.
+        assert_eq!(
+            table.schedule(&mut engine, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        let channel = table.channel(client, ch_a).unwrap();
+        assert_eq!(channel.disables, 0);
+        assert!(channel.enabled);
+        assert!(channel.enable_staged);
+        assert!(!channel.restore_enable_pending);
+        assert_eq!(engine.enables, 1);
+        assert!(
+            !table
                 .group(client, group)
                 .unwrap()
                 .compute_preemption_restore_pending

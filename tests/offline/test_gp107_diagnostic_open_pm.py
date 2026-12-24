@@ -86,6 +86,7 @@ struct nv_rs_pci {
     bool restart_runtime;
     bool pm_resuming_current;
     bool quarantined;
+    bool scrub_only;
     bool fail_power_get;
     int power_get_calls;
     int resume_calls;
@@ -226,9 +227,9 @@ static void nv_rs_pci_put(struct nv_rs_pci *pci)
     pci->refs--;
 }
 
-static bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
+static bool nv_rs_gp107_runtime_open_quarantined(struct nv_rs_pci *pci)
 {
-    return pci && pci->quarantined;
+    return pci && pci->quarantined && !pci->scrub_only;
 }
 
 static bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci)
@@ -558,6 +559,20 @@ int main(void)
     owner.aer_recovering = true;
     assert(call_open_gpu(&owner) == -EIO);
     assert(pci.power_get_calls == 0 && pci.power_refs == 0 && pci.refs == 1);
+    /* A quarantine caused only by an unconfirmed NVDEC scrub is admitted:
+     * the owner gate lets the retry reach the signed-runtime start, while a
+     * retained firmware obligation still refuses. */
+    reset_state(&owner, &pci);
+    pci.quarantined = true;
+    pci.scrub_only = true;
+    g_first_open_hook = hook_verify_non_gp107_first_open;
+    assert(call_open_gpu(&owner) == 0);
+    assert(g_first_open_calls == 1);
+    reset_state(&owner, &pci);
+    pci.quarantined = true;
+    pci.scrub_only = true;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == 0);
+    assert(g_worker_start_calls == 1);
 
     reset_state(&owner, &pci);
     pci.suspended = true;
@@ -686,6 +701,9 @@ class Gp107DiagnosticOpenPmTest(unittest.TestCase):
             extract_function(source, "int", "open_gpu"),
             extract_function(source, "int", "release_gpu"),
         ))
+        self.assertNotIn("nv_rs_gp107_runtime_quarantined", extracted)
+        self.assertEqual(
+            3, extracted.count("nv_rs_gp107_runtime_open_quarantined"))
         out = ROOT / "target/pci-bridge"
         out.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out) as work:

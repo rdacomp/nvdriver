@@ -24,7 +24,7 @@
     ],
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      488
+      616
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -39,27 +39,27 @@
       376
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      376
-    ],
-    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
       360
-    ],
-    [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
-      344
     ],
     [
       "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
     [
-      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
-      328
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      344
+    ],
+    [
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
+      344
     ],
     [
       "nv_rs_codegen_audit::ga10x_kchan::build_inner",
+      328
+    ],
+    [
+      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
       328
     ],
     [
@@ -71,16 +71,16 @@
       312
     ],
     [
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
+      296
+    ],
+    [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push_with",
       296
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::send_gmc_until",
       296
-    ],
-    [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
-      280
     ],
     [
       "<nv_rs_codegen_audit::device_software::Stored>::construct",
@@ -91,7 +91,7 @@
       280
     ]
   ],
-  "object_sha256": "faa1110b5da379a68e54e1fe24cec6e23fe5c8fcaa63be1ba6c6d561d7938678",
+  "object_sha256": "7240affe48ba5f82f01577ae2ccb0ef51738d420ef26a09386decc8cf2371fed",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

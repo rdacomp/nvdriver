@@ -257,10 +257,11 @@ pub enum PcieOverrideError {
 /// Applies an opt-in PCIe link-speed override with upstream bridge coordination:
 /// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
 /// - Clamps to `min(device_max, upstream_max)`.
-/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, and
-///   restores the saved upstream target if link retraining or the Pascal PEX fallback fails,
-///   retrying the restore once, verifying the target reads back, and reporting
-///   [`PcieOverrideError::UpstreamTarget`] when restoration is unconfirmed.
+/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, raising it
+///   only when the saved target is a valid generation in `1..=5`, and restores the saved
+///   upstream target if link retraining or the Pascal PEX fallback fails, retrying the restore
+///   once, verifying the target reads back, and reporting [`PcieOverrideError::UpstreamTarget`]
+///   when restoration is unconfirmed.
 /// - On Pascal (`pex_fallback`), a retrain that leaves the link below `effective` is followed
 ///   by the PEX link-training command (`_nv017105`), which is what actually switches the
 ///   GP102 PHY. The original endpoint target replaced by the config-mirror retrain is
@@ -272,7 +273,9 @@ pub enum PcieOverrideError {
 ///   command register must read idle (otherwise [`PcieOverrideError::PexTrainingUnconfirmed`])
 ///   and the negotiated speed must match the pre-attempt baseline
 ///   ([`PcieOverrideError::LinkChanged`] or [`PcieOverrideError::LinkStatusUnreadable`]
-///   otherwise).
+///   otherwise). On Pascal, the matching-speed retry, mirror-only success and clean mirror
+///   rollback exits also confirm the PEX command is idle and resample the speed before
+///   reporting success or a clean rollback.
 /// - Clears a pending link-speed control hold before reporting an already-at-target
 ///   transition or a failed mirror retrain that rolls back cleanly, retrying a failed
 ///   restore write once. An unreadable control word does not establish a pending hold
@@ -305,7 +308,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         return Ok(None);
     }
     let bif = PcieBifState::new(device_max);
-    let before = match bif.read_link_status(io) {
+    let mut before = match bif.read_link_status(io) {
         Ok(status) => status.speed,
         Err(_) => return Ok(None),
     };
@@ -317,12 +320,34 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         // not fail a path (e.g. GA10x/Volta) that needs no transition. A failed
         // cleanup write is retried once.
         clear_pending_link_speed_control_hold(io)?;
-        return Ok(Some((before, effective, before)));
+        if pex_fallback {
+            // A timed-out PEX command from an earlier attempt can still be busy
+            // while the sampled speed already matches: confirm completion and
+            // resample before accepting the matching speed as restored.
+            confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+            let settled = match bif.read_link_status(io) {
+                Ok(status) => status.speed,
+                Err(status) => return Err(PcieOverrideError::LinkStatusUnreadable(status)),
+            };
+            if settled >= effective {
+                return Ok(Some((before, effective, settled)));
+            }
+            before = settled;
+        } else {
+            return Ok(Some((before, effective, before)));
+        }
     }
     let prev_upstream = get_upstream_tls();
-    let set_rc = set_upstream_tls(effective as u32);
+    // Raising a bridge whose current target could not be read could leave it
+    // with no restorable baseline; skip the raise instead.
+    let upstream_restorable = (1..=5).contains(&prev_upstream);
+    let set_rc = if upstream_restorable {
+        set_upstream_tls(effective as u32)
+    } else {
+        0
+    };
     let mut restore_upstream = || -> Result<(), i32> {
-        if set_rc != 0 || !(1..=5).contains(&prev_upstream) || prev_upstream == effective as u32 {
+        if set_rc != 0 || !upstream_restorable || prev_upstream == effective as u32 {
             return Ok(());
         }
         // A zero return from the kernel helper also covers a bridge that is
@@ -343,7 +368,19 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     };
     match bif.force_link_speed_with_retrain_checked(io, requested, upstream_max, &mut delay_us) {
         Ok(outcome) => {
-            let (before, after) = (outcome.before, outcome.after);
+            let after = if pex_fallback && outcome.after >= effective {
+                // A pending PEX command can still complete and move the link
+                // after the mirror retrain reached the target: confirm it is
+                // idle and resample before reporting the transition.
+                confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+                match bif.read_link_status(io) {
+                    Ok(status) => status.speed,
+                    Err(status) => return Err(PcieOverrideError::LinkStatusUnreadable(status)),
+                }
+            } else {
+                outcome.after
+            };
+            let (before, after) = (outcome.before, after);
             if !pex_fallback || after >= effective {
                 return Ok(Some((before, effective, after)));
             }
@@ -395,7 +432,22 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
                     // pending; clear a readable hold before reporting a clean
                     // rollback instead of leaving the obligation for a later call.
                     clear_pending_link_speed_control_hold(io)?;
-                    Ok(None)
+                    if pex_fallback {
+                        // A pending PEX command can still complete and move the
+                        // link after the clean rollback: confirm it is idle and
+                        // recheck the baseline before reporting the rollback.
+                        confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+                        match bif.read_link_status(io) {
+                            Ok(status) if status.speed == before => Ok(None),
+                            Ok(status) => Err(PcieOverrideError::LinkChanged {
+                                before,
+                                observed: status.speed,
+                            }),
+                            Err(status) => Err(PcieOverrideError::LinkStatusUnreadable(status)),
+                        }
+                    } else {
+                        Ok(None)
+                    }
                 }
                 RetrainFailure::Rollback { retrain, rollback } => {
                     Err(PcieOverrideError::EndpointTarget { retrain, rollback })
@@ -2846,5 +2898,201 @@ mod tests {
             1,
             "no retrain started without clearing the hold"
         );
+    }
+
+    /// Pascal override fixture whose config-mirror retrain completes at once
+    /// and whose PEX command register can be busy or complete on read.
+    struct PascalPexRetryRegs {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        pex_reads: u32,
+        complete_on_read: Option<u32>,
+        completed: bool,
+    }
+
+    impl PascalPexRetryRegs {
+        fn new(lcs: u32, pex: u32, complete_on_read: Option<u32>) -> Self {
+            Self {
+                lcs,
+                lcs2: 1,
+                link_control: 0x0064_0003,
+                pex,
+                pex_reads: 0,
+                complete_on_read,
+                completed: false,
+            }
+        }
+    }
+
+    impl RegisterIo for PascalPexRetryRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex_reads += 1;
+                    if self.complete_on_read == Some(self.pex_reads) && !self.completed {
+                        self.completed = true;
+                        self.lcs = (self.lcs & !(0xf << 16)) | (1 << 16);
+                    }
+                    self.pex
+                }
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                        self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                    } else {
+                        self.lcs = value;
+                    }
+                }
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pascal_matching_speed_retry_rejects_a_busy_pex_command() {
+        let mut regs = PascalPexRetryRegs::new((16 << 20) | (3 << 16), 1, None);
+        let mut bridge_tls = 1u32;
+        let mut writes = 0u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                writes += 1;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+        );
+        assert_eq!(bridge_tls, 1, "no bridge raise on a matching-speed retry");
+        assert_eq!(writes, 0);
+        assert_eq!(regs.pex_reads, 1, "the PEX command register must be read");
+    }
+
+    #[test]
+    fn pascal_matching_speed_retry_resamples_after_pex_completion() {
+        // The PEX command completes during the idle check and lowers the link to
+        // Gen1; the override must retrain rather than report Gen3 as restored.
+        let mut regs = PascalPexRetryRegs::new((16 << 20) | (3 << 16), 0, Some(1));
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(bridge_tls, 3, "the resampled baseline is retrained");
+        assert_eq!(regs.pex_reads, 2, "the post-retrain PEX idle check ran too");
+    }
+
+    #[test]
+    fn pascal_mirror_success_and_clean_rollback_reject_a_busy_pex_command() {
+        // Mirror retrain reaches Gen3, but the pending PEX command is still busy.
+        let mut regs = PascalPexRetryRegs::new((16 << 20) | (1 << 16), 1, None);
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+        );
+        assert_eq!(
+            bridge_tls, 3,
+            "the trained link keeps its raised bridge target"
+        );
+
+        // A clean mirror rollback must also confirm the PEX command is idle.
+        let mut clean = PascalPexRetryRegs::new((16 << 20) | (1 << 16), 1, None);
+        clean.lcs2 = 0xbadf_1100;
+        let mut clean_bridge = 1u32;
+        let clean_res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                clean_bridge = v;
+                0
+            },
+            true,
+            &mut clean,
+            |_| {},
+        );
+        assert_eq!(
+            clean_res,
+            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+        );
+        assert_eq!(clean_bridge, 1);
+    }
+
+    #[test]
+    fn override_skips_raising_an_unrestorable_upstream_target() {
+        let mut regs = FailingSpeedControl {
+            inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
+            fail_writes: &[1],
+            speed_writes: 0,
+            fail_pex_read: false,
+        };
+        let mut bridge_tls = 0u32;
+        let mut set_calls = 0u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 0,
+            |v| {
+                bridge_tls = v;
+                set_calls += 1;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert_eq!(set_calls, 0, "no unrestorable upstream target is raised");
+        assert_eq!(bridge_tls, 0, "the unreadable bridge baseline is untouched");
     }
 }

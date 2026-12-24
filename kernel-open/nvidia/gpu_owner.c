@@ -2259,7 +2259,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     if (smp_load_acquire(&owner->runtime_draining) ||
         (owner->gp107 && (READ_ONCE(owner->runtime_stopping) ||
-                         nv_rs_gp107_runtime_quarantined(pci)))) {
+                         nv_rs_gp107_runtime_open_quarantined(pci)))) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -3193,7 +3193,7 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
         return -ENODEV;
     if (smp_load_acquire(&owner->runtime_draining))
         return -EBUSY;
-    if (nv_rs_gp107_runtime_quarantined(owner->pci))
+    if (nv_rs_gp107_runtime_open_quarantined(owner->pci))
         return -EIO;
 
     if (owner->gp107) {
@@ -3263,7 +3263,7 @@ static int open_gpu(struct inode *inode, struct file *file)
     if (!pci)
         return -ENODEV;
     if (owner->gp107) {
-        if (nv_rs_gp107_runtime_quarantined(pci)) {
+        if (nv_rs_gp107_runtime_open_quarantined(pci)) {
             nv_rs_pci_put(pci);
             return -EIO;
         }

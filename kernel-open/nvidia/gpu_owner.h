@@ -207,6 +207,9 @@ u64 nv_rs_gpu_owner_generation(const struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner);
 bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
 bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
+/* Quarantine predicate for open and runtime-start admission: an unconfirmed
+ * NVDEC scrub alone is admitted so a signed-runtime start can retry it. */
+bool nv_rs_gp107_runtime_open_quarantined(struct nv_rs_pci *pci);
 /* True when a finished stop left the runtime quarantined. *out_error is the
  * stored runtime_error. A non-zero stop status stays retryable and returns false. */
 bool nv_rs_gp107_prepare_remove_quarantine_error(int stop_status, bool quarantined,

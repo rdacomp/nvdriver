@@ -2323,17 +2323,20 @@ impl Session {
         let mut pwr_mon_buf = ImageBuffer::allocate(pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let mut load = gp10x_boost3::build_pmgr_load_rpc();
-        let load_res = self.transport.execute(io, &mut load);
+        let outcome = self.transport.execute_outcome(io, &mut load);
+        let load_res = outcome.status;
         if let Ok(status) = load_res {
             io.note(0x4c47_0273, status.0);
         }
-        let published = self.transport.last_execute_published();
-        // A published LOAD that timed out unanswered may still complete in
-        // firmware: keep PMGR ownership so teardown unloads it or resets the
-        // Falcon instead of skipping PMGR_UNLOAD.
+        let published = outcome.published;
+        // A published LOAD that timed out unanswered, or whose reply frame
+        // failed MSGQ framing, may still complete in firmware: keep PMGR
+        // ownership so teardown unloads it or resets the Falcon instead of
+        // skipping PMGR_UNLOAD.
         let unanswered = self.transport.last_execute_unanswered();
         let unhealthy = self.transport_unhealthy();
-        self.pmgr.record_load(load_res, published, unanswered, unhealthy)?;
+        self.pmgr
+            .record_load(load_res, published, unanswered, unhealthy, outcome.irregular)?;
 
         let queried = Self::query_pmgr_power_mw(
             io,
@@ -2373,12 +2376,18 @@ impl Session {
         if !self.pmgr.is_owned() {
             return Ok(());
         }
-        let attempt = if self.transport.has_failed() {
-            Err(INVALID_STATE)
+        let (attempt, irregular) = if self.transport.has_failed() {
+            (Err(INVALID_STATE), false)
         } else {
-            Self::unload_pmgr_power(io, &mut self.transport)
+            let outcome = Self::unload_pmgr_power(io, &mut self.transport);
+            let attempt = match outcome.status {
+                Ok(status) if status == NvStatus::OK => Ok(()),
+                Ok(status) => Err(status),
+                Err(status) => Err(status),
+            };
+            (attempt, outcome.irregular)
         };
-        let result = self.pmgr.record_unload(attempt);
+        let result = self.pmgr.record_unload(attempt, irregular);
         if result.is_err() {
             self.reset_on_stop = true;
         }
@@ -2389,11 +2398,13 @@ impl Session {
     fn unload_pmgr_power(
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
-    ) -> Result<(), NvStatus> {
+    ) -> pmu_fbq::ExecuteOutcome {
         let mut unload = gp10x_boost3::build_pmgr_unload_rpc();
-        let status = transport.execute(io, &mut unload)?;
-        io.note(0x4c47_0275, status.0);
-        if status == NvStatus::OK { Ok(()) } else { Err(status) }
+        let outcome = transport.execute_outcome(io, &mut unload);
+        if let Ok(status) = outcome.status {
+            io.note(0x4c47_0275, status.0);
+        }
+        outcome
     }
 
     /// Reads one board-power sample. Tries the stock `PMGR` fn `0x08`
@@ -3639,6 +3650,17 @@ const fn terminal_rail_before_baseline_fll(rail_changed: bool, mclk_restore_fail
     rail_changed && !mclk_restore_failed
 }
 
+/// Whether the FLL-only fallback must request and verify its rail. A fallback
+/// below the baseline changes the rail; a failed first attempt that carried a
+/// lower rail can already have lowered the hardware rail even when the
+/// fallback rail equals the boot baseline.
+const fn deep_park_fallback_requires_rail(
+    fallback_rail_changed: bool,
+    first_rail_changed: bool,
+) -> bool {
+    fallback_rail_changed || first_rail_changed
+}
+
 /// Applies one PCIe link-speed restore attempt. Clears the saved target only
 /// after a settled successful readback at or above it; every error keeps the
 /// saved target for a later retry.
@@ -3714,10 +3736,10 @@ fn clear_deep_park_after_verified_boost(
 }
 
 /// Clears the pending voltage-restore flag after a deep-park attempt verified
-/// a rail below the baseline. The verified park owns the rail restore on wake
-/// (`restore_gp102` forces both restore flags from `deep_idle`). A successful
-/// fallback at the baseline rail leaves the flag unchanged because an earlier
-/// failed attempt may have moved the rail.
+/// its rail request (its own lower rail, or the baseline rail after an earlier
+/// attempt may have moved it). The verified park owns the rail restore on wake
+/// (`restore_gp102` forces both restore flags from `deep_idle`). A baseline-rail
+/// park that issued no rail request leaves the flag unchanged.
 fn clear_verified_deep_park_voltage(voltage_changed: &mut bool, rail_changed: bool) {
     if rail_changed {
         *voltage_changed = false;
@@ -4530,17 +4552,24 @@ impl ClockHardware {
                 // refused video client leaves the previous deep park intact.
                 if let Some(fallback) = fallback_point {
                     let fallback_rail_changed = fallback.rail != baseline.rail;
+                    // A failed first attempt can have lowered the hardware rail
+                    // before its readback failed; the fallback rail must be
+                    // requested and verified even when it equals the boot
+                    // baseline, or the baseline rail is recorded from FLL
+                    // verification alone while the rail stays lower.
+                    let verify_fallback_rail =
+                        deep_park_fallback_requires_rail(fallback_rail_changed, rail_changed);
                     let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                         self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                     let retried: Result<(), NvStatus> = (|| {
                         self.upward_restore_pending = true;
-                        if fallback_rail_changed
+                        if verify_fallback_rail
                             && fallback.rail.target_uv < baseline.rail.target_uv
                         {
                             self.deep_rail_lowered = true;
                         }
                         BoardGroups::request_fll(io, transport, fallback, false, packet)?;
-                        if fallback_rail_changed {
+                        if verify_fallback_rail {
                             BoardGroups::set_logic_voltage(
                                 io,
                                 transport,
@@ -4551,7 +4580,7 @@ impl ClockHardware {
                             )?;
                         }
                         BoardGroups::verify_fll(io, fll, fallback.clocks, gp102)?;
-                        if fallback_rail_changed {
+                        if verify_fallback_rail {
                             let duty = self.vid.expected_duty(fallback.rail.target_uv)?;
                             BoardGroups::verify_voltage(
                                 io,
@@ -4566,7 +4595,7 @@ impl ClockHardware {
                     if retried.is_ok() {
                         clear_verified_deep_park_voltage(
                             &mut self.voltage_changed,
-                            fallback_rail_changed,
+                            verify_fallback_rail,
                         );
                         io.note(0x4c47_02e4, fallback.rail.target_uv);
                         if fallback_clears_video_client(video.is_some(), video_moved) {
@@ -4595,12 +4624,13 @@ impl ClockHardware {
                         return Ok(Some(active?));
                     }
                 }
-                // The descending request may have applied clocks and/or the lower rail
-                // before its readback failed: return to the verified boot baseline and
-                // report the failure. Clocks rise back to the baseline, so the baseline
-                // request uses the ascending order.
+                // The descending request or its fallback may have applied clocks
+                // and/or a lower rail before its readback failed: return to the
+                // verified boot baseline and report the failure. Clocks rise back
+                // to the baseline, so the baseline request uses the ascending order.
+                let rail_uncertain = self.deep_rail_lowered;
                 let rail_ready =
-                    if terminal_rail_before_baseline_fll(rail_changed, self.mclk_restore_failed) {
+                    if terminal_rail_before_baseline_fll(rail_uncertain, self.mclk_restore_failed) {
                         BoardGroups::raise_baseline_rail(
                             io,
                             transport,
@@ -4611,7 +4641,7 @@ impl ClockHardware {
                         )
                         .is_ok()
                     } else {
-                        !rail_changed
+                        !rail_uncertain
                     };
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
@@ -4620,7 +4650,7 @@ impl ClockHardware {
                 } else {
                     Err(INVALID_STATE)
                 };
-                let rail_verified = !rail_changed
+                let rail_verified = !rail_uncertain
                     || match self.vid.expected_duty(baseline.rail.target_uv) {
                         Ok(duty) => BoardGroups::verify_voltage(
                             io,
@@ -5652,10 +5682,14 @@ impl ClockHardware {
         }
         match outcome {
             gp10x_boost3::FailClosedOutcome::AlreadyAtRated => {
+                // A transition failure can leave the cached rail unverified
+                // even when the unverified point is not above the rated point;
+                // withhold it instead of publishing it as a measured sample.
+                let volt_uv = (!rail_unverified).then_some(hw.current.rail.target_uv);
                 publish_boost3_live(
                     pci,
                     assume_power,
-                    Some(hw.current.rail.target_uv),
+                    volt_uv,
                     power_mw.unwrap_or(0),
                     eff_power_cap_mw,
                     Some(hw.current.clocks.gpc_khz / 2000),
@@ -7867,7 +7901,7 @@ mod tests {
         clear_verified_deep_park_voltage(&mut voltage_changed, false);
         assert!(
             voltage_changed,
-            "a baseline-rail fallback keeps an earlier failed attempt's obligation"
+            "a baseline-rail park with no rail request keeps an earlier obligation"
         );
     }
 
@@ -7972,6 +8006,17 @@ mod tests {
             ),
             "an unverified rail after a failed transition is withheld from telemetry"
         );
+        let already = step
+            .split_once("FailClosedOutcome::AlreadyAtRated => {")
+            .expect("AlreadyAtRated arm")
+            .1;
+        let already = &already[..already.find("FailClosedOutcome::SteppedToRated").expect("next arm")];
+        assert!(
+            already.contains(
+                "let volt_uv = (!rail_unverified).then_some(hw.current.rail.target_uv);"
+            ) && already.contains("volt_uv,"),
+            "an unverified rail is also withheld from the AlreadyAtRated publication"
+        );
     }
 
     #[test]
@@ -8026,6 +8071,36 @@ mod tests {
         assert!(!terminal_rail_before_baseline_fll(true, true));
         assert!(!terminal_rail_before_baseline_fll(false, false));
         assert!(!terminal_rail_before_baseline_fll(false, true));
+    }
+
+    #[test]
+    fn fll_only_fallback_verifies_the_rail_after_a_lowered_first_attempt() {
+        // A fallback at the boot rail still needs a rail request/readback when
+        // the failed first attempt carried a lower rail and may have applied it.
+        assert!(deep_park_fallback_requires_rail(false, true));
+        assert!(deep_park_fallback_requires_rail(true, false));
+        assert!(deep_park_fallback_requires_rail(true, true));
+        assert!(!deep_park_fallback_requires_rail(false, false));
+        let source = include_str!("gp107_pmu.rs");
+        let start = source.find("fn enter_deep_idle(").expect("deep idle entry");
+        let body = &source[start..];
+        let end = body
+            .find("\n    fn park_host_divider(")
+            .expect("next function");
+        let body = &body[..end];
+        let fallback = body
+            .split_once("if let Some(fallback) = fallback_point {")
+            .expect("fallback arm")
+            .1;
+        assert_eq!(
+            fallback.matches("if verify_fallback_rail {").count(),
+            2,
+            "the fallback requests and verifies its rail under the shared guard"
+        );
+        assert!(
+            body.contains("let rail_uncertain = self.deep_rail_lowered;"),
+            "terminal recovery treats a fallback rail change as uncertain too"
+        );
     }
 
     #[test]

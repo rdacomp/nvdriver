@@ -998,6 +998,13 @@ recover_retained_binding() {
   # restore_gpu_binding verifies the PCI identity, the next free minor and the
   # resulting binding before the recovered device joins this run's snapshot.
   if ! restore_gpu_binding "$dev" "$minor"; then
+    if [ "${bind_issued:-0}" = 1 ]; then
+      # The bind write can queue a udev add event even when its verification
+      # failed; drain it before the EXIT trap restricts the recreated nodes.
+      if ! settle_restored_node_udev; then
+        echo "ABORT: could not wait for udev to process the device nodes recreated for $bdf." >&2
+      fi
+    fi
     if [ -n "$alias" ]; then
       echo "ABORT: the retained device alias /dev/$alias could not be recovered to $bdf." >&2
     else

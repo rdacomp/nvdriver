@@ -2876,6 +2876,21 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
     }
 }
 
+/// Quarantine predicate for open and runtime-start admission: an unconfirmed
+/// NVDEC scrub alone is admitted so a later signed-runtime start can retry the
+/// scrub and clear it; retained firmware obligations still refuse.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_runtime_open_quarantined(_pci: *mut core::ffi::c_void) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gp107_firmware::blocks_runtime_start(_pci)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
 /// Writes the owner's stored `runtime_error` when a finished stop left the
 /// runtime quarantined. A non-zero stop status is not quarantine.
 #[unsafe(no_mangle)]
@@ -3229,6 +3244,12 @@ fn try_gp107_signed_runtime(
     }
     let pci = lease.pci_token();
     if !unsafe { nv_rs_runtime_is_current(pci) } {
+        // A diagnostic open outside the runtime worker cannot retry the
+        // NVDEC scrub; keep a quarantine refusal before legacy bring-up can
+        // touch the board.
+        if gddr5x_timings_quarantined(pci) {
+            return Err(-16);
+        }
         return Ok(false);
     }
     let device = lease.device()?;
@@ -3289,8 +3310,8 @@ fn try_gp107_signed_runtime(
         return Ok(false);
     };
     // This signed runtime returns before the legacy bring-up that applies the opt-in PCIe
-    // link-speed (#168) and Pascal GDDR5X timing (#171) overrides. Apply them on the posted
-    // board before the runtime firmware takes ownership of the GPU.
+    // link-speed (#168) and Pascal GDDR5X timing (#171) overrides. Apply the PCIe override
+    // before the runtime firmware takes ownership of the GPU.
     {
         let mut guard = unsafe { lease.lock_register_io()? };
         match apply_opt_in_pcie_gen_override(
@@ -3310,10 +3331,9 @@ fn try_gp107_signed_runtime(
             Ok(None) => {}
             Err(error) => return Err(error),
         }
-        if profile.id.is_pascal() {
-            apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
-        }
     }
+    // Retry the NVDEC scrub before the timed quarantine gate so a prior
+    // unconfirmed scrub can still retire on a later signed-runtime start.
     if let Err(error) = unsafe { gp107_firmware::scrub_protected_video(lease, profile.id) } {
         // Only a confirmed NVDEC retirement proves the scrubber is no longer a
         // memory user; an unconfirmed one retains the baseline with no timing
@@ -3322,6 +3342,10 @@ fn try_gp107_signed_runtime(
             restore_signed_gddr5x_timings(lease, profile.id);
         }
         return Err(error.code);
+    }
+    if profile.id.is_pascal() {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
     }
     let protected = match shadow.checked_add(0x40000) {
         Some(protected) => protected,
@@ -3332,7 +3356,10 @@ fn try_gp107_signed_runtime(
     };
     let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
         Ok(graphics) => graphics,
-        Err(-2) => return Ok(false),
+        Err(-2) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Ok(false);
+        }
         Err(error) => {
             restore_signed_gddr5x_timings(lease, profile.id);
             return Err(error);
@@ -3354,7 +3381,10 @@ fn try_gp107_signed_runtime(
     }
     let firmware = match unsafe { gp107_firmware::prepare(profile.id, pci, shadow, protected, debug) } {
         Ok(firmware) => firmware,
-        Err(-2) => return Ok(false),
+        Err(-2) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Ok(false);
+        }
         Err(error) => {
             restore_signed_gddr5x_timings(lease, profile.id);
             return Err(error);
@@ -4876,8 +4906,8 @@ mod pm_verify_tests {
             body[..run]
                 .matches("restore_signed_gddr5x_timings(lease, profile.id)")
                 .count(),
-            5,
-            "every pre-firmware signed-startup error path reaches the timing baseline restore"
+            7,
+            "every pre-firmware signed-startup error and legacy fallback path reaches the timing baseline restore"
         );
         assert!(
             body.contains(
@@ -4895,6 +4925,35 @@ mod pm_verify_tests {
                 "if result.is_err() {\n        restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);\n    }"
             ),
             "a run_runtime failure restores only when the callback did not own the GPU"
+        );
+    }
+
+    #[test]
+    fn signed_runtime_retries_scrub_before_the_timing_quarantine_gate() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn try_gp107_signed_runtime(")
+            .expect("signed runtime entry");
+        let body = &source[start..];
+        let end = body
+            .find("\nfn boot_maxwell_pascal_pre_gsp_inner(")
+            .expect("next function");
+        let body = &body[..end];
+        let scrub = body
+            .find("gp107_firmware::scrub_protected_video(lease, profile.id)")
+            .expect("scrub attempt");
+        let timing = body
+            .find("apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?")
+            .expect("timing apply");
+        assert!(
+            scrub < timing,
+            "the scrub retry must run before the Pascal timing quarantine gate"
+        );
+        assert!(
+            body.contains(
+                "if gddr5x_timings_quarantined(pci) {\n            return Err(-16);\n        }"
+            ),
+            "a diagnostic open cannot run legacy bring-up while quarantine is unconfirmed"
         );
     }
 
