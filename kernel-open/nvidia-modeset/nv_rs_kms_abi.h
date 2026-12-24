@@ -192,6 +192,9 @@ struct nv_rs_kms_memory {
 	u8  no_scanout;
 	u64 vram_offset;
 	u64 vram_token;
+	/* Pre-reserved descriptor for nv_rs_modeset_vram_park() so parking after an unconfirmed
+	 * RM FREE cannot fail for want of an allocation. */
+	void *vram_park_desc;
 	u64 bar1_phys;
 	u64 bar1_cookie;
 	struct mutex bar1_lock;
@@ -244,7 +247,7 @@ struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
 int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
@@ -345,7 +348,8 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      5U
+/* 6: nv_rs_kms_semsurf_cb_t passes the completion error. */
+#define NV_RS_KMS_ABI_VERSION      6U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

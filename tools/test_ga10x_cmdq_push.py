@@ -136,7 +136,7 @@ fn no_wait_on_full_queue_returns_at_once() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
     let start = now_ns();
-    assert_eq!(g.push_with(1, &[], 0, true), Err(ETIMEDOUT));
+    assert_eq!(g.push_until(1, &[], 0, None, true), Err(ETIMEDOUT));
     // two clock reads: the one that sets the deadline and this one, none from a wait
     assert_eq!(now_ns() - start, 800_000_000);
     g.assert_publication(0, 0);
@@ -146,7 +146,7 @@ fn no_wait_on_full_queue_returns_at_once() {
 #[test]
 fn no_wait_with_room_publishes() {
     let mut g = G::new();
-    g.push_with(1, &[], 0, true).unwrap();
+    g.push_until(1, &[], 0, None, true).unwrap();
     g.assert_publication(1, 1);
     assert_eq!(g.cmdq_seq, 8);
 }
@@ -221,6 +221,24 @@ fn oversize_payload_keeps_cmdq_seq() {
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
+
+#[test]
+fn deadline_that_passes_before_the_copy_publishes_nothing() {
+    // The clock moves 400 ms per reading. The queue has room, so without a deadline each push succeeds.
+    // 400 ms: passed on entry. 1200 ms: on entering the wait for room. 1600 ms: once the message is copied.
+    for ms in [400, 1200, 1600] {
+        CLOCK.with(|clock| clock.set(0));
+        let mut g = G::new();
+        assert_eq!(g.push_until(1, &[], 0, Some(ms * 1_000_000), false), Err(ETIMEDOUT), "{ms} ms");
+        g.assert_publication(0, 0);
+        assert_eq!(g.cmdq_seq, 7);
+    }
+    CLOCK.with(|clock| clock.set(0));
+    let mut g = G::new();
+    g.push_until(1, &[], 0, Some(1_601_000_000), false).unwrap();
+    g.assert_publication(1, 1);
+    assert_eq!(g.cmdq_seq, 8);
+}
 '''
 
 
@@ -244,7 +262,8 @@ def main():
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with")),
+        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(")
+                            for name in ("push", "push_until")),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:
@@ -254,7 +273,7 @@ def main():
         source = Path(directory) / "cmdq_push.rs"
         binary = Path(directory) / "cmdq_push_tests"
         source.write_text(harness, encoding="utf-8")
-        subprocess.run([args.rustc, "--edition=2021", "--test", "-Dwarnings",
+        subprocess.run([args.rustc, "--edition=2024", "--test", "-Dwarnings",
                         str(source), "-o", str(binary)], check=True, timeout=60)
         subprocess.run([str(binary)], check=True, timeout=10)
 
