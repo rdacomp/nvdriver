@@ -15080,6 +15080,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
             p2p: 0,
             device_read_only: false,

@@ -7913,6 +7913,7 @@ mod unit_tests {
                     kernel_mapped: false,
                     shared: false,
                     pte_kind: 0,
+                    spilled: false,
                 },
             })
             .unwrap();
